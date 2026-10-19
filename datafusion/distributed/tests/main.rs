@@ -4,7 +4,6 @@
 mod chaos;
 mod clickbench_correctness_test;
 mod clickbench_plans_test;
-mod copartitioned_join;
 mod custom_config_extension;
 mod custom_extension_codec;
 mod distributed_aggregation;
@@ -19,6 +18,7 @@ mod local_connections;
 mod metrics_collection;
 mod multi_task_collect_join_repros;
 mod passthrough_headers;
+mod partitioned_join;
 mod shuffle;
 mod sorted_data_source;
 mod stateful_data_cleanup;
