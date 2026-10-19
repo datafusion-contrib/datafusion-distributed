@@ -4,6 +4,7 @@
 mod chaos;
 mod clickbench_correctness_test;
 mod clickbench_plans_test;
+mod copartitioned_join;
 mod custom_config_extension;
 mod custom_extension_codec;
 mod distributed_aggregation;
@@ -14,7 +15,6 @@ mod empty_columns_between_workers;
 mod error_propagation;
 mod explain_analyze;
 mod introspection;
-mod join;
 mod local_connections;
 mod metrics_collection;
 mod multi_task_collect_join_repros;
