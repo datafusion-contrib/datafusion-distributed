@@ -18,14 +18,13 @@ use crate::{
     CoordinatorToWorkerDialer, CoordinatorToWorkerMsg, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
     DistributedGetterExt, DistributedTaskContext, DistributedWorkUnitFeedContext, LoadInfo,
     LocalWorkerContext, MaybeEncoded, SetPlanRequest, TaskCompletedDynamicFilters, TaskKey,
-    TaskMetrics, WorkUnitFeedDeclaration, WorkerToCoordinatorMsg, get_distributed_channel_resolver,
+    TaskMetrics, WorkUnitFeedDeclaration, WorkerLocation, WorkerToCoordinatorMsg,
+    get_distributed_channel_resolver,
 };
 use async_trait::async_trait;
 use datafusion::common::instant::Instant;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{
-    DataFusionError, HashSet, Result, exec_datafusion_err, internal_datafusion_err, internal_err,
-};
+use datafusion::common::{DataFusionError, HashSet, Result, internal_datafusion_err, internal_err};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr_common::metrics::{ExecutionPlanMetricsSet, Label, MetricBuilder};
 use datafusion::physical_plan::metrics::{Count, Gauge};
@@ -38,7 +37,6 @@ use futures::{StreamExt, TryStreamExt};
 use http::HeaderMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -140,35 +138,24 @@ pub(super) struct StageCoordinator<'a> {
 }
 
 pub(super) struct WorkerConnectionResult {
-    pub(super) per_task_worker_locations: Vec<Url>,
+    pub(super) per_task_worker_locations: Vec<WorkerLocation>,
     pub(super) per_task_load_info_streams: Vec<UnboundedReceiverStream<LoadInfo>>,
 }
 
 impl<'a> StageCoordinator<'a> {
     /// Initializes the connection to all the workers that will execute each task of the managed
     /// stage, returning:
-    /// - The URLs of the workers to which a successful connection was established.
-    /// - The incoming worker->coordinator [LoadInfo] stream for each established connection.
-    pub(super) async fn connect_to_workers(&self) -> Result<WorkerConnectionResult> {
-        let mut worker_url_rxs = Vec::with_capacity(self.task_count);
+    /// - The locations of the workers executing each task, which may still be pending while the
+    ///   task is being routed.
+    /// - The incoming worker->coordinator [LoadInfo] stream for each connection.
+    pub(super) fn connect_to_workers(&self) -> Result<WorkerConnectionResult> {
+        let mut per_task_worker_locations = Vec::with_capacity(self.task_count);
         let mut per_task_load_info_streams = Vec::with_capacity(self.task_count);
         for task_i in 0..self.task_count {
-            let (worker_url_rx, load_info_rx) = self.init_bidirectional_stream(task_i)?;
-            worker_url_rxs.push(worker_url_rx);
+            let (worker_location, load_info_rx) = self.init_bidirectional_stream(task_i)?;
+            per_task_worker_locations.push(worker_location);
             per_task_load_info_streams.push(UnboundedReceiverStream::new(load_info_rx));
         }
-
-        // Fails as soon as one task fails to route, without waiting for the other tasks.
-        let stage_id = self.stage_id;
-        let worker_url_futs = worker_url_rxs
-            .into_iter()
-            .enumerate()
-            .map(|(i, rx)| async move {
-                rx.await.map_err(|_| {
-                    exec_datafusion_err!("No worker was assigned for task {i} of stage {stage_id}")
-                })?
-            });
-        let per_task_worker_locations = try_join_all(worker_url_futs).await?;
 
         self.dynamic_filter_registry.seal_stage(self.stage_id)?;
 
@@ -181,14 +168,13 @@ impl<'a> StageCoordinator<'a> {
     /// Spawns a task that sends a plan to a specific worker and sets up the bidirectional stream.
     ///
     /// Its returns are:
-    /// - A receiver for the worker URL in which the task got allocated, resolved by
-    ///   [StageCoordinator::connect_to_workers]. It resolves only after the bidirectional stream
-    ///   is fully set up, or with the error that prevented it.
+    /// - The worker location in which the task got allocated. It resolves only after the
+    ///   bidirectional stream is fully set up, or with the error that prevented it.
     /// - The [LoadInfo] stream received from the worker.
     fn init_bidirectional_stream(
         &self,
         task_i: usize,
-    ) -> Result<(oneshot::Receiver<Result<Url>>, UnboundedReceiver<LoadInfo>)> {
+    ) -> Result<(WorkerLocation, UnboundedReceiver<LoadInfo>)> {
         let session_config = self.task_ctx.session_config();
 
         let TaskSpecializedPlan {
@@ -246,7 +232,7 @@ impl<'a> StageCoordinator<'a> {
             .exists(|p| Ok(p.downcast_ref::<SamplerExec>().is_some()))?;
 
         // Results to be threaded around.
-        let (worker_url_tx, worker_url_rx) = oneshot::channel();
+        let (worker_location, worker_location_tx) = WorkerLocation::new_pending();
         let (load_info_tx, load_info_rx) = unbounded_channel();
         // Completes this task's report waits however the task below ends, even if it's never polled.
         let mut reports = TaskReports {
@@ -259,9 +245,14 @@ impl<'a> StageCoordinator<'a> {
         // to it.
         let spawner = self.spawner.clone();
         self.spawner.spawn(async move {
-            // Everything that can fail is set up before the worker URL is reported, so that a
-            // failure reaches `connect_to_workers` instead of racing with it.
+            // Everything that can fail is set up before the worker location is reported, so that a
+            // failure reaches waiters instead of racing with them.
             let establish_connection_fut = async {
+                // The only WorkerLocations that we need resolved at this point are those reachable
+                // through the current task-specialized plan. We don't care if there's other parts
+                // of the stage plan that have not resolved yet.
+                WorkerLocation::ensure_all_resolved(&task_specialized_plan).await?;
+
                 let ev = RouteTaskEvent {
                     task_ctx: &task_ctx,
                     metrics: &metrics_set,
@@ -293,7 +284,11 @@ impl<'a> StageCoordinator<'a> {
             };
             let (response, coordinator_to_worker_tx) = match result {
                 Ok(v) => v,
-                Err(err) => return Ok(_ = worker_url_tx.send(Err(err))),
+                Err(err) => {
+                    let err = Arc::new(err);
+                    let _ = worker_location_tx.send(Err(DataFusionError::Shared(Arc::clone(&err))));
+                    return Err(DataFusionError::Shared(err));
+                }
             };
             let RouteTaskEventResponse {
                 url,
@@ -338,7 +333,7 @@ impl<'a> StageCoordinator<'a> {
                 Ok::<_, DataFusionError>(())
             });
 
-            if worker_url_tx.send(Ok(url)).is_err() {
+            if worker_location_tx.send(Ok(url)).is_err() {
                 // Another task of this stage failed, so the query is failing too.
                 return Ok(());
             }
@@ -358,7 +353,7 @@ impl<'a> StageCoordinator<'a> {
             .await
         });
 
-        Ok((worker_url_rx, load_info_rx))
+        Ok((worker_location, load_info_rx))
     }
 
     /// Recurses the plan looking for all the nodes containing WorkUnitFeeds and streams all the

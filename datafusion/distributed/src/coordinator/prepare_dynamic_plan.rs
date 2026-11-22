@@ -116,7 +116,7 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
             input_stage.tasks,
         );
 
-        let worker_connection_result = stage_coordinator.connect_to_workers().await?;
+        let worker_connection_result = stage_coordinator.connect_to_workers()?;
 
         let mut runtime_stats = RuntimeStatistics::default();
 
