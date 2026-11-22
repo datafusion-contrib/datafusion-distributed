@@ -5,21 +5,20 @@ use crate::distributed_planner::{
     InjectNetworkBoundaryContext, NetworkBoundaryBuilder, NetworkBoundaryBuilderResult,
     ProducerHead, calculate_cost, inject_network_boundaries,
 };
+use crate::events::StageBuiltHandlers;
 use crate::execution_plans::SamplerExec;
 use crate::stage::{LocalStage, RemoteStage};
 use crate::statistics::SamplingTopology;
 use crate::{
-    BytesCounterMetric, CoordinatorToWorkerMsg, NetworkBoundaryExt, NetworkCoalesceExec,
-    RuntimeStatistics, Stage, TaskCountAnnotation,
+    CoordinatorToWorkerMsg, NetworkBoundaryExt, NetworkCoalesceExec, RuntimeStatistics, Stage,
+    StageBuiltEvent, StageBuiltEventResponse, TaskCountAnnotation,
 };
 use async_trait::async_trait;
 use dashmap::DashMap;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, exec_err, plan_err};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-use datafusion::physical_plan::{
-    ExecutionPlan, ExecutionPlanProperties, StatisticsArgs, StatisticsContext,
-};
+use datafusion::physical_plan::{ExecutionPlan, StatisticsArgs, StatisticsContext};
 use futures::future::try_join_all;
 use std::any::TypeId;
 use std::num::NonZeroUsize;
@@ -61,8 +60,6 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
         nb_type: TypeId,
         nb_ctx: &'a InjectNetworkBoundaryContext<'a>,
     ) -> Result<NetworkBoundaryBuilderResult> {
-        let metrics = ExecutionPlanMetricsSet::default();
-
         all_remote_stages_below_sampled(&input_stage.plan).await?;
 
         // At this point, input_stage.plan has two kind of leaf nodes:
@@ -76,35 +73,29 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
         // - Network boundaries contain statistics collected from runtime information, gathered
         //   by the SamplerExec injected by this same function.
         let cost = calculate_cost(&input_stage.plan)?;
-        metrics.register(BytesCounterMetric::new_metric(
-            "cpu_cost",
-            *cost.cpu.get_value().unwrap_or(&0),
-        ));
-        metrics.register(BytesCounterMetric::new_metric(
-            "memory_cost",
-            *cost.memory.get_value().unwrap_or(&0),
-        ));
-        metrics.register(BytesCounterMetric::new_metric(
-            "network_cost",
-            *cost.network.get_value().unwrap_or(&0),
-        ));
-        let compute_based_task_count = *cost.cpu.get_value().unwrap_or(&0) as f64
-            / nb_ctx.d_cfg.dynamic_bytes_per_partition.max(1) as f64
-            / input_stage
-                .plan
-                .output_partitioning()
-                .partition_count()
-                .max(1) as f64;
-        let compute_based_task_count = compute_based_task_count.min(nb_ctx.max_tasks()? as f64);
-        let task_count = nb_ctx
-            .task_count(&input_stage.plan)?
-            .merge(TaskCountAnnotation::soft(compute_based_task_count))?;
+
+        let propagated_task_count = nb_ctx.task_count(&input_stage.plan)?;
+        let ev = StageBuiltEvent {
+            session_config: nb_ctx.cfg,
+            cost,
+            plan: input_stage.plan,
+        };
+        let StageBuiltEventResponse {
+            task_count,
+            plan,
+            metrics: stage_metrics,
+        } = StageBuiltHandlers::handle(ev)?;
+        let task_count = nb_ctx.cap_task_count(task_count.merge(propagated_task_count)?)?;
+        let metrics = ExecutionPlanMetricsSet::default();
+        for metric in stage_metrics.iter() {
+            metrics.register(Arc::clone(metric));
+        }
 
         // Propagate the final task_count inferred based on runtime statistics and compute cost.
         // Here is where leaf nodes are scaled up by ScaleUpLeafNodeHandler, and the
         // plan is finally left ready for distribution.
         input_stage.plan =
-            nb_ctx.propagate_task_count_until_network_boundaries(&input_stage.plan, task_count)?;
+            nb_ctx.propagate_task_count_until_network_boundaries(&plan, task_count)?;
         input_stage.tasks = task_count.as_usize();
         // In order to infer the compute the cost of the stage above this one, here a sampler
         // is injected to gather runtime statistics.
