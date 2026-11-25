@@ -40,6 +40,7 @@ mod tests {
     use prost::Message;
     use std::error::Error;
     use std::fmt::Formatter;
+    use std::future::pending;
     use std::sync::Arc;
     use std::time::Duration;
     use test_case::test_case;
@@ -106,6 +107,29 @@ mod tests {
             .await?
             .expect_err("worker channel error must fail the query");
         assert_contains!(error.to_string(), "injected worker channel error");
+        Ok(())
+    }
+
+    /// Task 0 of every stage fails to route while the remaining tasks never get routed. The
+    /// query must fail with the routing error instead of waiting for the pending tasks.
+    #[test_case(false; "static_planner")]
+    #[test_case(true; "adaptive_planner")]
+    #[tokio::test]
+    async fn routing_error_fails_query_despite_pending_routes(
+        adaptive: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let (ctx, _guard, _) = start_localhost_context(2, DefaultSessionBuilder).await;
+        let ctx = ctx
+            .with_distributed_dynamic_task_count(adaptive)?
+            .with_distributed_route_task_handler(FirstTaskFailsOthersPend);
+        register_parquet_tables(&ctx).await?;
+        let query = ctx
+            .sql(r#"SELECT "MinTemp" FROM weather WHERE "MinTemp" > 20.0"#)
+            .await?;
+        let error = timeout(Duration::from_secs(5), query.collect())
+            .await?
+            .expect_err("routing error must fail the query");
+        assert_contains!(error.to_string(), "injected routing error");
         Ok(())
     }
 
@@ -342,6 +366,21 @@ mod tests {
             _args: ScalarFunctionArgs,
         ) -> datafusion::common::Result<ColumnarValue> {
             panic!("panicking_udf invoked")
+        }
+    }
+
+    struct FirstTaskFailsOthersPend;
+
+    #[async_trait]
+    impl RouteTaskHandler for FirstTaskFailsOthersPend {
+        async fn handle(
+            &self,
+            event: RouteTaskEvent<'_>,
+        ) -> Option<Result<RouteTaskEventResponse, DataFusionError>> {
+            if event.task_key.task_number == 0 {
+                return Some(exec_err!("injected routing error"));
+            }
+            pending().await
         }
     }
 
