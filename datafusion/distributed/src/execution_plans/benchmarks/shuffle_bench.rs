@@ -6,7 +6,7 @@ use crate::execution_plans::{PRODUCER_SALT_DEFAULT, ShuffleMode};
 use crate::stage::RemoteStage;
 use crate::worker::WorkerConnectionPool;
 use crate::worker::test_utils::worker_handles::MemoryWorkerHandle;
-use crate::{DistributedExt, DistributedTaskContext, NetworkShuffleExec, Stage};
+use crate::{DistributedExt, DistributedTaskContext, NetworkShuffleExec, RuntimeStatistics, Stage};
 use arrow::datatypes::Schema;
 use arrow_ipc::CompressionType;
 use datafusion::common::Result;
@@ -217,7 +217,7 @@ impl ShuffleFixture {
             query_id,
             num: 0,
             workers: self.input_stage_workers.clone(),
-            runtime_stats: None,
+            runtime_stats: Arc::new(RuntimeStatistics::default()),
         });
 
         let mut join_set = JoinSet::default();

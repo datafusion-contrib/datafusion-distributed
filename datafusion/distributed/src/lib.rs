@@ -47,6 +47,7 @@ pub use metrics::{
 pub use protocol::LocalWorkerContext;
 
 mod events;
+mod statistics;
 #[cfg(any(feature = "integration", test))]
 pub mod test_utils;
 
@@ -67,6 +68,7 @@ pub use protocol::{
 pub use stage::{
     DistributedTaskContext, Stage, display_plan_ascii, display_plan_graphviz, explain_analyze,
 };
+pub use statistics::RuntimeStatistics;
 pub use work_unit_feed::{
     DistributedWorkUnitFeedContext, WorkUnit, WorkUnitFeed, WorkUnitFeedProto, WorkUnitFeedProvider,
 };

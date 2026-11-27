@@ -5,7 +5,9 @@ use crate::common::task_ctx_with_extension;
 use crate::execution_plans::{PRODUCER_SALT_DEFAULT, ShuffleMode};
 use crate::stage::RemoteStage;
 use crate::worker::test_utils::worker_handles::{MemoryWorkerHandle, TcpWorkerHandle};
-use crate::{DistributedExt, DistributedTaskContext, NetworkShuffleExec, Stage, grpc};
+use crate::{
+    DistributedExt, DistributedTaskContext, NetworkShuffleExec, RuntimeStatistics, Stage, grpc,
+};
 use arrow::datatypes::Schema;
 use arrow_ipc::CompressionType;
 use datafusion::common::Result;
@@ -266,7 +268,7 @@ impl TransportFixture {
             query_id,
             num: 0,
             workers: self.input_stage_tasks.clone(),
-            runtime_stats: None,
+            runtime_stats: Arc::new(RuntimeStatistics::default()),
         });
 
         let mut join_set = JoinSet::default();

@@ -3,8 +3,8 @@
 //! are not mistaken for the metrics of the nodes they are derived from.
 
 use crate::BytesCounterMetric;
-use crate::coordinator::ESTIMATED_OUTPUT_BYTES_METRIC;
 use crate::metrics::plan_dump::plan_dump_display::{DecodedPlan, DecodedStage};
+use crate::statistics::ESTIMATED_OUTPUT_BYTES_METRIC;
 use datafusion::physical_expr_common::metrics::{CustomMetricValue, MetricValue};
 use datafusion::physical_plan::metrics::{Count, Metric, MetricsSet};
 use std::any::Any;
