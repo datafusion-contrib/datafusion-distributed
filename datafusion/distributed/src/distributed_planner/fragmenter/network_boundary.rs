@@ -27,7 +27,7 @@ pub trait NetworkBoundary: ExecutionPlan {
     fn input_stage(&self) -> &Stage;
 
     /// Defines what head node should the producer stage feeding this [NetworkBoundary]
-    /// implementation have. This information is used during planning an executing for ensuring
+    /// implementation have. This information is used during planning and execution to ensure
     /// the head of a stage has the appropriate shape for consumption. Returns an error when that
     /// shape cannot be constructed from the boundary's partitioning.
     fn producer_head(&self, consumer_tasks: usize) -> Result<ProducerHead>;
