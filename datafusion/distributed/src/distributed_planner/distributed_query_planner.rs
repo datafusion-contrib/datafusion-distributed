@@ -1,7 +1,7 @@
 use crate::common::TreeNodeExt;
 use crate::distributed_planner::blacklisted_nodes::contains_blacklisted_node;
 use crate::distributed_planner::cardinality_based_network_boundary_builder::CardinalityBasedNetworkBoundaryBuilder;
-use crate::distributed_planner::fragmenter::inject_network_boundaries;
+use crate::distributed_planner::fragmenter::fragmentation_loop;
 use crate::distributed_planner::insert_broadcast::insert_broadcast_execs;
 use crate::distributed_planner::insert_children_isolator_union::insert_children_isolator_unions;
 use crate::distributed_planner::normalize_collect_joins::normalize_collect_joins;
@@ -31,7 +31,7 @@ use std::sync::Arc;
 /// The pipeline runs four passes in order:
 ///
 /// 1. **Pre-distribution shaping.** A [CoalescePartitionsExec] is wrapped on top of the plan
-///    when it has more than one output partition (so [inject_network_boundaries] later sees a
+///    when it has more than one output partition (so [fragmentation_loop] later sees a
 ///    partition-collecting parent and injects a `NetworkCoalesceExec` above its child). Then
 ///    [insert_broadcast_execs] adds `BroadcastExec` nodes on the build side of `CollectLeft`
 ///    hash joins so those build sides can later be wrapped in `NetworkBroadcastExec`.
@@ -39,7 +39,7 @@ use std::sync::Arc;
 ///    `ChildrenIsolatorUnionExec` placeholders whose task maps are finalized during boundary
 ///    injection.
 ///
-/// 2. **Boundary injection.** [inject_network_boundaries] walks the plan, computes a task count
+/// 2. **Boundary injection.** [fragmentation_loop] walks the plan, computes a task count
 ///    for each node, and inserts `NetworkShuffleExec` / `NetworkBroadcastExec` /
 ///    `NetworkCoalesceExec` above the nodes that delimit a stage (hash `RepartitionExec`s,
 ///    build-side `BroadcastExec`s, and any node sitting under a `CoalescePartitionsExec` /
@@ -156,8 +156,8 @@ pub fn create_distributed_plan(
         }
 
         // Compute per-node task counts and inject `Network*Exec` nodes at the stage boundaries.
-        plan = inject_network_boundaries(plan, CardinalityBasedNetworkBoundaryBuilder, session_cfg)
-            .await?;
+        plan =
+            fragmentation_loop(plan, CardinalityBasedNetworkBoundaryBuilder, session_cfg).await?;
 
         plan = prepare_network_boundaries(plan)?;
         if !plan.exists(|plan| Ok(plan.is_network_boundary()))? {
