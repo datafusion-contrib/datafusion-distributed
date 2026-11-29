@@ -1,15 +1,17 @@
-use crate::distributed_planner::fragmenter::apply_desired_task_count_handlers::assign_user_defined_task_counts;
+use crate::distributed_planner::fragmenter::annotation_hash_map::AnnotationHashMap;
+use crate::distributed_planner::fragmenter::apply_desired_task_count_handlers::apply_desired_task_count_handlers;
+use crate::distributed_planner::fragmenter::pending_network_boundary::PendingNetworkBoundaryContext;
+use crate::distributed_planner::fragmenter::seal_task_counts::seal_task_counts;
+use crate::distributed_planner::fragmenter::{NetworkBoundaryBuilder, PendingNetworkBoundaryExec};
 use crate::distributed_planner::insert_broadcast::is_left_broadcast_safe;
 use crate::events::{DesiredTaskCountEvent, TaskCountAnnotation, TaskCountRestriction};
 use crate::execution_plans::ChildrenIsolatorUnionExec;
-use crate::stage::LocalStage;
 use crate::worker_resolver::WorkerResolverExtension;
 use crate::{
-    BroadcastExec, DistributedConfig, NetworkBroadcastExec, NetworkCoalesceExec,
-    NetworkShuffleExec, Stage,
+    BroadcastExec, DistributedConfig, NetworkBoundaryExt, NetworkBroadcastExec,
+    NetworkCoalesceExec, NetworkShuffleExec, WorkerResolver,
 };
-use async_trait::async_trait;
-use datafusion::common::{HashMap, JoinType, Result, plan_err};
+use datafusion::common::{JoinType, Result, internal_err, plan_err};
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::joins::{
@@ -17,246 +19,242 @@ use datafusion::physical_plan::joins::{
 };
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use datafusion::physical_plan::{
-    ChildrenPropertiesMode, ExecutionPlan, PlanProperties, ReplaceChildrenOptions,
-};
+use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions};
 use datafusion::prelude::SessionConfig;
+use futures::FutureExt;
 use std::any::TypeId;
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
 use uuid::Uuid;
 
-/// Walks an [ExecutionPlan] and injects [NetworkShuffleExec], [NetworkBroadcastExec], and
-/// [NetworkCoalesceExec] nodes wherever a stage boundary is needed. The returned plan has the
-/// same shape as the input except for these inserted boundary nodes.
+/// Splits `plan` into stages by injecting [NetworkShuffleExec], [NetworkBroadcastExec] and
+/// [NetworkCoalesceExec] nodes wherever a stage boundary is needed. Apart from these boundaries
+/// and leaves scaled up for their task count, the returned plan has the same shape as the input.
 ///
-/// Per-node task counts are recorded in a side map on the [InjectNetworkBoundaryContext] (keyed by
-/// plan-pointer identity) rather than mutated into the plan itself. Later passes look them up via
-/// [InjectNetworkBoundaryContext::task_count].
+/// Task counts are recorded in an [AnnotationHashMap] keyed by node pointer, not in the plan
+/// itself. Task counts pre-assigned by user-defined handlers are recorded before the first walk.
 ///
-/// # The three-phase loop
+/// # The loop
 ///
-/// For every stage in the plan we run the same three phases. The bottom-up walk drives them:
-/// it climbs the plan, and each time it discovers that the current node would need a network
-/// boundary below itself, it pauses and runs phases 2 and 3 to "close" the stage that's just
-/// been delimited, then resumes climbing into the next stage above.
-///
-/// ## Phase 1 — bottom-up walk, until a stage gets delimited
-///
-/// - Starting from the leaves, we climb the plan, asking the [TaskEstimator] for a task count
-///   at each leaf and merging children's task counts at each inner node.
-/// - We keep going until the current node is one that requires a network boundary **above it**
-///   (e.g. currently a hash `RepartitionExec` (→ shuffle), a `BroadcastExec` (→ broadcast), or any
-///   other node whose parent is `CoalescePartitionsExec` / `SortPreservingMergeExec` (→ coalesce).
-/// - At that moment, that node and the subtree underneath it form the stage we've just delimited;
-///   the boundary will be injected above it in Phase 3.
+/// Stages are formed by a loop of synchronous walks. Take this plan:
 ///
 /// ```text
-///                ▲
-///                │   (climbing up...)
-///                │
-///                ╴   ⋯ a boundary will be injected on this edge in Phase 3 ⋯
-///                │
-///       ┌────────┴───────────┐   ← climb stops here.
-///       │   RepartitionExec  │     This node tops the producer
-///       │     (Hash, ...)    │     stage we just delimited.
-///       └────────▲───────────┘
-///                │
-///       ┌────────┴───────────┐
-///       │    AggregateExec   │
-///       │      (Partial)     │
-///       └────────▲───────────┘
-///                │
-///       ┌────────┴───────────┐
-///       │    DataSourceExec  │   ← TaskEstimator returned Desired(3)
-///       └────────────────────┘
-///
-///   children's task counts merge on the way up → reconciled value = T.
+/// SortPreservingMergeExec
+/// └─ SortExec
+///    └─ AggregateExec: FinalPartitioned
+///       └─ RepartitionExec: Hash([k])
+///          └─ AggregateExec: Partial
+///             └─ HashJoinExec
+///                ├─ RepartitionExec: Hash([a.k])
+///                │  └─ DataSourceExec: a
+///                └─ RepartitionExec: Hash([b.k])
+///                   └─ DataSourceExec: b
 /// ```
 ///
-/// ## Phase 2 — top-down propagation through the stage we just delimited
-///
-/// - Starting from the input of the boundary we're about to inject, we do a top-down walk over the
-///   just delimited stage.
-/// - The `T` task count reconciled from phase 1 is assigned to every node in the stage during
-///   this top-down walk.
-/// - Leaves go through [TaskEstimator::scale_up_leaf_node] which is called using `T` as the
-///   `task_count` argument. The default file-scan estimator wraps the leaf in a
-///   [DistributedLeafExec] that holds one per-task variant for each of the `T` tasks; the
-///   wrapper is transparent to network boundaries (it reports the same partition count as the
-///   original) and is replaced by its per-task variant in the task spawner before serialisation.
-/// - If the walk meets a network boundary that was already injected by an earlier iteration of this
-///   loop, it does **not** descend into it — that subtree belongs to a previously-formed stage and
-///   has already been finalised.
+/// A walk goes down to the leaves and back up, reconciling each node's task count with its
+/// children's. Right above a hash `RepartitionExec` or a `BroadcastExec`, and right below a
+/// `CoalescePartitionsExec` or `SortPreservingMergeExec`, it delimits a stage: the stage's subtree
+/// goes to the [NetworkBoundaryBuilder] with its reconciled task count, and is replaced by a
+/// [PendingNetworkBoundaryExec] while it builds. Nothing above a pending stage can be delimited
+/// yet, so the walk stops there:
 ///
 /// ```text
-///   ┌─────────────────────────────┐
-///   │     RepartitionExec(Hash)   │  ← root of the stage we just delimited
-///   └──────────────┬──────────────┘
-///                  │  propagate T down
-///                  ▼
-///   ┌─────────────────────────────┐
-///   │       AggregateExec         │  ← task count := T
-///   │         (Partial)           │
-///   └──────────────┬──────────────┘
-///                  │
-///                  ▼
-///   ┌─────────────────────────────┐
-///   │    DistributedLeafExec      │  ← wraps DataSourceExec; this is replaced
-///   │      (DataSourceExec)       │    with the per-task variant before sending
-///   └─────────────────────────────┘    to workers
+/// SortPreservingMergeExec                 ┐
+/// └─ SortExec                             │
+///    └─ AggregateExec: FinalPartitioned   │ // remainder: the part of the
+///       └─ RepartitionExec: Hash([k])     │ // plan not in any stage yet
+///          └─ AggregateExec: Partial      │
+///             └─ HashJoinExec             ┘ // <- stops, its inputs are pending
+///                ├─ Pending(Stage 1)
+///                └─ Pending(Stage 2)
+///
+/// Pending(Stage 1) ── // building...
+/// └─ RepartitionExec: Hash([a.k])
+///    └─ DataSourceExec: a
+///
+/// Pending(Stage 2) ── // building...
+/// └─ RepartitionExec: Hash([b.k])
+///    └─ DataSourceExec: b
 /// ```
 ///
-/// ## Phase 3 — inject the boundary and seed the next stage's starting task count
-///
-/// - Now we wrap the producer stage in the appropriate `Network*Exec` node and decide the task
-///   count above the boundary — i.e. the starting task count for the next stage up.
-/// - We compute a scale factor from the cardinality effects of the producer-stage nodes
-///   and apply it as `ceil(T_producer × sf)`.
-/// - That becomes the new node's recorded task count and feeds back into Phase 1 for the next stage.
+/// The loop then waits until any pending stage is ready, swaps its pending node for its network
+/// boundary, and walks again. That boundary carries the task count the builder picked for the
+/// stage above it, which the next walk reconciles from. Once Stages 1 and 2 are both ready, a
+/// walk goes past the join and delimits Stage 3, and so on until a walk finds nothing pending.
+/// That last walk seals the task count of the head stage, which runs on the coordinator:
 ///
 /// ```text
-///                       ▲
-///                       │   bottom-up walk resumes;
-///                       │   reconciled with siblings → Phase 1 for the next stage
-///                       │
-///         ┌─────────────┴────────────┐
-///         │   NetworkShuffleExec     │  ← task count = ceil(T_producer × sf)
-///         └─────────────▲────────────┘
-///                       │
-///         ┌─────────────┴────────────┐
-///         │ producer stage as input  │  ← entire subtree, every node already
-///         │      (LocalStage)        │     has its task count recorded by Phase 2
-///         └──────────────────────────┘
+/// SortPreservingMergeExec                                  ── // head stage
+/// └─ [Stage 4] NetworkCoalesceExec                         ┐
+///    └─ SortExec                                           │ // Stage 4
+///       └─ AggregateExec: FinalPartitioned                 ┘
+///          └─ [Stage 3] NetworkShuffleExec                 ┐
+///             └─ RepartitionExec: Hash([k])                │
+///                └─ AggregateExec: Partial                 │ // Stage 3
+///                   └─ HashJoinExec                        ┘
+///                      ├─ [Stage 1] NetworkShuffleExec     ┐
+///                      │  └─ RepartitionExec: Hash([a.k])  │ // Stage 1
+///                      │     └─ DataSourceExec: a          ┘
+///                      └─ [Stage 2] NetworkShuffleExec     ┐
+///                         └─ RepartitionExec: Hash([b.k])  │ // Stage 2
+///                            └─ DataSourceExec: b          ┘
 /// ```
 ///
-/// # Exit condition
-///
-/// When the bottom-up walk reaches the root, there is no parent that could trigger another
-/// boundary injection, so the head stage is closed by running one final Phase 2 pass over
-/// the whole plan. This guarantees every node (including head-stage nodes that never sat
-/// directly above a boundary) has a task count recorded.
-pub(crate) async fn inject_network_boundaries(
-    plan: Arc<dyn ExecutionPlan>,
-    nb_builder: impl NetworkBoundaryBuilder + Send + Sync,
+/// Builders that finish on their first poll, like the cardinality-based one used for static
+/// planning, have their pending node swapped right away within the same walk, so static planning
+/// delimits every stage in a single walk.
+pub(crate) async fn fragmentation_loop(
+    mut plan: Arc<dyn ExecutionPlan>,
+    nb_builder: impl NetworkBoundaryBuilder + Send + Sync + 'static,
     session_cfg: &SessionConfig,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let ctx = InjectNetworkBoundaryContext {
+    let mut ctx = FragmentationContext {
         cfg: session_cfg,
         d_cfg: DistributedConfig::from_session_config(session_cfg)?,
-        worker_resolver: WorkerResolverExtension::from_session_config(session_cfg),
-        nb_builder: &nb_builder,
-        task_counts: &Mutex::new(HashMap::new()),
+        nb_builder: Arc::new(nb_builder),
+        annotations: AnnotationHashMap::default(),
         query_id: Uuid::new_v4(),
         stage_id: &AtomicUsize::new(1),
+        max_tasks: max_tasks(session_cfg)?,
     };
-    assign_user_defined_task_counts(&plan, &ctx).await?;
 
-    _inject_network_boundaries(plan, None, &ctx).await
+    loop {
+        apply_desired_task_count_handlers(&plan, &mut ctx.annotations, session_cfg).await?;
+
+        let result = fragmentation_pass(plan, None, &mut ctx)?;
+        plan = result.plan;
+        if result.pending_stages.is_empty() {
+            return Ok(plan);
+        }
+
+        let futures = result.pending_stages.iter().map(|v| v.wait().boxed());
+        futures::future::select_all(futures).await;
+
+        plan = pending_nb_resolution_pass(plan, &mut ctx.annotations)?.plan;
+    }
 }
 
-type ConcurrentHashMap<K, V> = Mutex<HashMap<K, V>>;
-/// Concurrent hashmap used for annotation [ExecutionPlan]s based on their pointer address.
-/// A [Weak] reference to the original annotated [ExecutionPlan] is stored as value, otherwise,
-/// if the baking [Arc] is dropped, there's a chance the compiler decides to reuse it for some other
-/// new [Arc], leaving an invalid entry in the [ConcurrentHashMap]. By storing a [Weak] reference,
-/// we make sure the pointer address is not reused by the compiler for some other [Arc].
-type AnnotationHashMap = ConcurrentHashMap<usize, (TaskCountAnnotation, Weak<dyn ExecutionPlan>)>;
-
-#[derive(Clone)]
-pub(crate) struct InjectNetworkBoundaryContext<'a> {
-    pub(crate) d_cfg: &'a DistributedConfig,
-
-    pub(super) cfg: &'a SessionConfig,
-    worker_resolver: Arc<WorkerResolverExtension>,
-    nb_builder: &'a (dyn NetworkBoundaryBuilder + Send + Sync),
-    task_counts: &'a AnnotationHashMap,
+pub(crate) struct FragmentationContext<'a> {
+    cfg: &'a SessionConfig,
+    d_cfg: &'a DistributedConfig,
     query_id: Uuid,
+    nb_builder: Arc<dyn NetworkBoundaryBuilder + Send + Sync>,
+    annotations: AnnotationHashMap<TaskCountAnnotation>,
     stage_id: &'a AtomicUsize,
+    max_tasks: usize,
 }
 
-impl<'a> InjectNetworkBoundaryContext<'a> {
-    pub(crate) fn max_tasks(&self) -> Result<usize> {
-        Ok(match self.d_cfg.max_tasks_per_stage {
-            0 => self.worker_resolver.0.get_urls()?.len().max(1),
-            v => v,
-        })
-    }
-
-    pub(super) fn set_task_count(
-        &self,
-        plan: &Arc<dyn ExecutionPlan>,
-        task_count: TaskCountAnnotation,
-    ) {
-        self.task_counts
-            .lock()
-            .expect("task counts mutex poisoned")
-            .insert(plan_ptr_key(plan), (task_count, Arc::downgrade(plan)));
-    }
-
-    pub(super) fn plan_with_task_count(
-        &self,
-        plan: Arc<dyn ExecutionPlan>,
-        task_count: TaskCountAnnotation,
-    ) -> Arc<dyn ExecutionPlan> {
-        self.set_task_count(&plan, task_count);
-        plan
-    }
-
-    pub(crate) fn task_count(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<TaskCountAnnotation> {
-        let lock = self.task_counts.lock().expect("task counts mutex poisoned");
-        let Some((task_count, _)) = lock.get(&plan_ptr_key(plan)) else {
-            return plan_err!(
-                "Missing task count for node {}. This is a bug in Distributed DataFusion's planner, please report it.",
-                plan.name()
-            );
-        };
-        Ok(*task_count)
-    }
-
-    pub(crate) fn task_count_opt(
-        &self,
-        plan: &Arc<dyn ExecutionPlan>,
-    ) -> Option<TaskCountAnnotation> {
-        let lock = self.task_counts.lock().expect("task counts mutex poisoned");
-        let (task_count, _) = lock.get(&plan_ptr_key(plan))?;
-        Some(*task_count)
-    }
-
-    fn fetch_add_stage_id(&self) -> usize {
-        self.stage_id.fetch_add(1, Ordering::Acquire)
-    }
-}
-
-/// Identity key for a plan node. The pointer is only used as a hash-map key, never dereferenced,
-/// so casting it to `usize` is safe and makes the key `Send + Sync`.
-fn plan_ptr_key(plan: &Arc<dyn ExecutionPlan>) -> usize {
-    Arc::as_ptr(plan) as *const () as usize
-}
-
-/// WARNING: every return statement in this function must funnel through
-/// [InjectNetworkBoundaryContext::plan_with_task_count]
-/// (or [InjectNetworkBoundaryContext::set_task_count] on the way through) so the returned node has
-/// a recorded task count. Callers downstream depend on this invariant.
-async fn _inject_network_boundaries(
+struct FragmentationResult {
     plan: Arc<dyn ExecutionPlan>,
+    transformed: bool,
+    pending_stages: Vec<Arc<PendingNetworkBoundaryExec>>,
+}
+
+impl FragmentationResult {
+    fn new(plan: Arc<dyn ExecutionPlan>, transformed: bool) -> Self {
+        Self {
+            plan: Arc::clone(&plan),
+            transformed,
+            pending_stages: match Arc::downcast::<PendingNetworkBoundaryExec>(plan) {
+                Ok(v) => vec![v],
+                Err(_) => vec![],
+            },
+        }
+    }
+
+    fn not_transformed(plan: Arc<dyn ExecutionPlan>) -> Self {
+        Self::new(plan, false)
+    }
+
+    fn transformed(plan: Arc<dyn ExecutionPlan>) -> Self {
+        Self::new(plan, true)
+    }
+
+    fn with_pending_stages(mut self, pending_stages: Vec<Arc<PendingNetworkBoundaryExec>>) -> Self {
+        self.pending_stages = pending_stages;
+        self
+    }
+}
+
+/// One walk of [fragmentation_loop]. The returned pending stages are the ones it left in the plan:
+/// when there are none, every stage is delimited.
+///
+/// The walk doesn't go into network boundaries, since their stages are already formed. It climbs
+/// from them with the task count their builder picked, and delimits the next stage. Here, with
+/// Stages 1 and 2 already formed:
+///
+/// ```text
+/// // before the walk
+/// SortPreservingMergeExec
+/// └─ SortExec
+///    └─ AggregateExec: FinalPartitioned
+///       └─ RepartitionExec: Hash([k])            // <- delimits Stage 3 right above it
+///          └─ AggregateExec: Partial
+///             └─ HashJoinExec                    // <- reconciles the task counts of both inputs
+///                ├─ [Stage 1] NetworkShuffleExec // <- climbs from here, without going in
+///                │  └─ RepartitionExec: Hash([a.k])
+///                │     └─ DataSourceExec: a
+///                └─ [Stage 2] NetworkShuffleExec // <- climbs from here, without going in
+///                   └─ RepartitionExec: Hash([b.k])
+///                      └─ DataSourceExec: b
+///
+/// // after the walk
+/// SortPreservingMergeExec                 ┐
+/// └─ SortExec                             │ // remainder
+///    └─ AggregateExec: FinalPartitioned   ┘ // <- stops, its input is pending
+///       └─ Pending(Stage 3)
+///
+/// Pending(Stage 3) ── // building...
+/// └─ RepartitionExec: Hash([k])
+///    └─ AggregateExec: Partial
+///       └─ HashJoinExec
+///          ├─ [Stage 1] NetworkShuffleExec
+///          │  └─ RepartitionExec: Hash([a.k])
+///          │     └─ DataSourceExec: a
+///          └─ [Stage 2] NetworkShuffleExec
+///             └─ RepartitionExec: Hash([b.k])
+///                └─ DataSourceExec: b
+/// ```
+///
+/// WARNING: unless a pending stage is below it, every node this returns must have its task count
+/// recorded in the annotations, since its parent reconciles its own task count from it.
+fn fragmentation_pass(
+    mut plan: Arc<dyn ExecutionPlan>,
     parent: Option<&Arc<dyn ExecutionPlan>>,
-    nb_ctx: &InjectNetworkBoundaryContext<'_>,
-) -> Result<Arc<dyn ExecutionPlan>> {
+    nb_ctx: &mut FragmentationContext<'_>,
+) -> Result<FragmentationResult> {
+    if plan.is_network_boundary() || plan.is::<PendingNetworkBoundaryExec>() {
+        return Ok(FragmentationResult::not_transformed(plan));
+    }
+
     let broadcast_joins_enabled = nb_ctx.d_cfg.broadcast_joins;
 
-    let mut futures = Vec::with_capacity(plan.children().len());
+    let mut processed_children = Vec::with_capacity(plan.children().len());
+    let mut any_children_transformed = false;
+    let mut pending_stages = vec![];
     for child in plan.children() {
-        let child = Arc::clone(child);
-        futures.push(Box::pin(_inject_network_boundaries(
-            child,
-            Some(&plan),
-            nb_ctx,
-        )));
+        let result = fragmentation_pass(Arc::clone(child), Some(&plan), nb_ctx)?;
+        any_children_transformed |= result.transformed;
+        pending_stages.extend(result.pending_stages);
+        processed_children.push(result.plan);
     }
-    let processed_children = futures::future::try_join_all(futures).await?;
+
+    if any_children_transformed {
+        let prev_tc = nb_ctx.annotations.get(&plan);
+        plan = plan.replace_children(
+            processed_children.clone(),
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
+        if let Some(tc) = prev_tc {
+            nb_ctx.annotations.set(&plan, *tc)
+        }
+    }
+    // If there are pending stages, then no more stages can be created for now, as they would
+    // depend on stages that are pending.
+    if !pending_stages.is_empty() {
+        return Ok(FragmentationResult::transformed(plan).with_pending_stages(pending_stages));
+    }
 
     let ev = DesiredTaskCountEvent {
         plan: &plan,
@@ -264,19 +262,22 @@ async fn _inject_network_boundaries(
     };
 
     let mut task_count = if plan.children().is_empty() {
-        // Task counts for leaf nodes where already set by [assign_leaf_task_counts] as a prior
-        // step to network boundary injection.
-        nb_ctx
-            .task_count_opt(ev.plan)
-            .unwrap_or(TaskCountAnnotation::exact(NonZeroUsize::MIN, 0.0))
-    } else if plan.is::<ChildrenIsolatorUnionExec>() {
+        // Leaf task counts were already recorded by [apply_desired_task_count_handlers] before
+        // the first walk.
+        *nb_ctx
+            .annotations
+            .get(ev.plan)
+            .unwrap_or(&TaskCountAnnotation::exact(NonZeroUsize::MIN, 0.0))
+    } else if let Some(c_i_union) = plan.downcast_ref::<ChildrenIsolatorUnionExec>() {
         // In ChildrenIsolatorUnionExec, load estimates are summed because all the children are
         // executed concurrently. The largest child exact count or inherited minimum sets
         // the union's minimum task count.
         let mut load: f64 = 0.0;
         let mut min: Option<NonZeroUsize> = None;
+        let mut processed_children_annotations = Vec::with_capacity(processed_children.len());
         for child in &processed_children {
-            let child_count = nb_ctx.task_count(child)?;
+            let child_count = nb_ctx.annotations.try_get(child)?;
+            processed_children_annotations.push(*child_count);
             load += match child_count.restriction {
                 TaskCountRestriction::Exact(count) => child_count.soft.min(count.get() as f64),
                 _ => child_count
@@ -292,10 +293,24 @@ async fn _inject_network_boundaries(
         //
         // Max could be set as the sum of the child maxes, but we don't do that here to allow the
         // union to potentially scale up to meet the needs of a larger sibling
-        match min {
+        let task_count = match min {
             Some(value) => TaskCountAnnotation::min(value, load),
             None => TaskCountAnnotation::soft(load),
+        };
+        if c_i_union.child_annotations != processed_children_annotations {
+            // Store the children's task counts in the union itself. The final split happens later,
+            // when the stage's task count is propagated, and that can run inside a
+            // [NetworkBoundaryBuilder] with no access to these annotations. The split computed here
+            // is provisional, it only needs a task count that fits every child's minimum.
+            plan = Arc::new(ChildrenIsolatorUnionExec::from_children_and_annotations(
+                processed_children.clone(),
+                processed_children_annotations,
+                task_count.as_usize(),
+            )?);
+            // The union was rebuilt, so the parent must pick up the new node.
+            any_children_transformed = true;
         }
+        task_count
     } else if let Some(node) = plan.downcast_ref::<HashJoinExec>()
         && node.mode == PartitionMode::CollectLeft
         && (!broadcast_joins_enabled
@@ -312,7 +327,7 @@ async fn _inject_network_boundaries(
         // sides have one output partition).
         let mut task_count = TaskCountAnnotation::exact(NonZeroUsize::MIN, 0.0);
         for processed_child in &processed_children {
-            task_count = task_count.merge(nb_ctx.task_count(processed_child)?)?
+            task_count = task_count.merge(*nb_ctx.annotations.try_get(processed_child)?)?
         }
         task_count
     } else if let Some(node) = plan.downcast_ref::<NestedLoopJoinExec>()
@@ -329,7 +344,7 @@ async fn _inject_network_boundaries(
         // sides have one output partition).
         let mut task_count = TaskCountAnnotation::exact(NonZeroUsize::MIN, 0.0);
         for processed_child in &processed_children {
-            task_count = task_count.merge(nb_ctx.task_count(processed_child)?)?
+            task_count = task_count.merge(*nb_ctx.annotations.try_get(processed_child)?)?
         }
         task_count
     } else if plan.is::<CrossJoinExec>() && !broadcast_joins_enabled {
@@ -338,25 +353,22 @@ async fn _inject_network_boundaries(
         // broadcasts are unavailable.
         let mut task_count = TaskCountAnnotation::exact(NonZeroUsize::MIN, 0.0);
         for processed_child in &processed_children {
-            task_count = task_count.merge(nb_ctx.task_count(processed_child)?)?
+            task_count = task_count.merge(*nb_ctx.annotations.try_get(processed_child)?)?
         }
         task_count
     } else {
-        let mut task_count = nb_ctx
-            .task_count_opt(ev.plan)
-            .unwrap_or(TaskCountAnnotation::soft(0.0));
+        let mut task_count = *nb_ctx
+            .annotations
+            .get(ev.plan)
+            .unwrap_or(&TaskCountAnnotation::soft(0.0));
         for processed_child in &processed_children {
-            task_count = task_count.merge(nb_ctx.task_count(processed_child)?)?
+            task_count = task_count.merge(*nb_ctx.annotations.try_get(processed_child)?)?
         }
         task_count
     };
 
-    let plan = plan.replace_children(
-        processed_children,
-        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-    )?;
     // Cap the reconciled task count by the configured max-per-stage budget.
-    let max_tasks = nb_ctx.max_tasks()?;
+    let max_tasks = nb_ctx.max_tasks;
     if let Some(min) = task_count.get_min()
         && max_tasks < min.get()
     {
@@ -369,126 +381,200 @@ async fn _inject_network_boundaries(
     // Upon reaching a hash repartition, we need to introduce a network shuffle right above it.
     if let Some(r_exec) = plan.downcast_ref::<RepartitionExec>()
         && matches!(r_exec.partitioning(), Partitioning::Hash(_, _))
+        && !parent.is_some_and(|v| v.is_network_boundary())
     {
-        let input_stage = LocalStage {
-            query_id: nb_ctx.query_id,
-            num: nb_ctx.fetch_add_stage_id(),
-            plan: nb_ctx.plan_with_task_count(plan, task_count),
-            tasks: task_count.as_usize(),
-            metrics_set: Default::default(),
-        };
-        let result = nb_ctx
-            .nb_builder
-            .build(input_stage, TypeId::of::<NetworkShuffleExec>(), nb_ctx)
-            .await?;
-        let shuffle = Arc::new(NetworkShuffleExec::from_stage(
-            result.input_stage,
-            result.input_properties,
-        ));
-        Ok(nb_ctx.plan_with_task_count(shuffle, result.consumer_task_count))
+        let pending_nb = PendingNetworkBoundaryExec::new(
+            Arc::clone(&nb_ctx.nb_builder),
+            PendingNetworkBoundaryContext {
+                query_id: nb_ctx.query_id,
+                stage_id: nb_ctx.stage_id.fetch_add(1, Ordering::Acquire),
+                propagated_task_count: task_count,
+                plan: nb_ctx.annotations.with(plan, task_count),
+                nb_type: TypeId::of::<NetworkShuffleExec>(),
+                session_config: nb_ctx.cfg.clone(),
+            },
+        );
+        // If the builder already completed, this turns it into its network boundary right away.
+        Ok(FragmentationResult {
+            transformed: true,
+            ..pending_nb_resolution_pass(Arc::new(pending_nb), &mut nb_ctx.annotations)?
+        })
     }
     // Upon reaching a broadcast, we need to introduce a network broadcast right above it.
-    else if let Some(_b_exec) = plan.downcast_ref::<BroadcastExec>() {
-        let input_stage = LocalStage {
-            query_id: nb_ctx.query_id,
-            num: nb_ctx.fetch_add_stage_id(),
-            plan: nb_ctx.plan_with_task_count(plan, task_count),
-            tasks: task_count.as_usize(),
-            metrics_set: Default::default(),
-        };
-        let result = nb_ctx
-            .nb_builder
-            .build(input_stage, TypeId::of::<NetworkBroadcastExec>(), nb_ctx)
-            .await?;
-        let nb = Arc::new(NetworkBroadcastExec::from_stage(
-            result.input_stage,
-            result.input_properties,
-        ));
-        Ok(nb_ctx.plan_with_task_count(nb, result.consumer_task_count))
+    else if let Some(_b_exec) = plan.downcast_ref::<BroadcastExec>()
+        && !parent.is_some_and(|v| v.is_network_boundary())
+    {
+        let pending_nb = PendingNetworkBoundaryExec::new(
+            Arc::clone(&nb_ctx.nb_builder),
+            PendingNetworkBoundaryContext {
+                query_id: nb_ctx.query_id,
+                stage_id: nb_ctx.stage_id.fetch_add(1, Ordering::Acquire),
+                propagated_task_count: task_count,
+                plan: nb_ctx.annotations.with(plan, task_count),
+                nb_type: TypeId::of::<NetworkBroadcastExec>(),
+                session_config: nb_ctx.cfg.clone(),
+            },
+        );
+        // If the builder already completed, this turns it into its network boundary right away.
+        Ok(FragmentationResult {
+            transformed: true,
+            ..pending_nb_resolution_pass(Arc::new(pending_nb), &mut nb_ctx.annotations)?
+        })
     }
     // If the parent of the current node is either a `CoalescePartitionsExec` or a
     // `SortPreservingMergeExec`, a network boundary below it is necessary.
     else if let Some(parent) = parent
         && (parent.is::<CoalescePartitionsExec>() || parent.is::<SortPreservingMergeExec>())
+        && !plan.is_network_boundary()
     {
-        let input_stage = LocalStage {
-            query_id: nb_ctx.query_id,
-            num: nb_ctx.fetch_add_stage_id(),
-            plan: nb_ctx.plan_with_task_count(plan, task_count),
-            tasks: task_count.as_usize(),
-            metrics_set: Default::default(),
-        };
-        let result = nb_ctx
-            .nb_builder
-            .build(input_stage, TypeId::of::<NetworkCoalesceExec>(), nb_ctx)
-            .await?;
-        if result.consumer_task_count.restriction != TaskCountRestriction::Exact(NonZeroUsize::MIN)
-        {
-            return plan_err!("A NetworkCoalesceExec must return an exact task count of 1");
-        }
-        // The parent that triggered this branch is a `CoalescePartitionsExec` or
-        // `SortPreservingMergeExec`, both of which fold all partitions into one — so the
-        // stage above this boundary must run in exactly one task.
-        let nb = Arc::new(NetworkCoalesceExec::try_from_stage(
-            result.input_stage,
-            result.input_properties,
-            1,
-        )?);
-        Ok(nb_ctx.plan_with_task_count(nb, result.consumer_task_count))
+        let pending_nb = PendingNetworkBoundaryExec::new(
+            Arc::clone(&nb_ctx.nb_builder),
+            PendingNetworkBoundaryContext {
+                query_id: nb_ctx.query_id,
+                stage_id: nb_ctx.stage_id.fetch_add(1, Ordering::Acquire),
+                propagated_task_count: task_count,
+                plan: nb_ctx.annotations.with(plan, task_count),
+                nb_type: TypeId::of::<NetworkCoalesceExec>(),
+                session_config: nb_ctx.cfg.clone(),
+            },
+        );
+        // If the builder already completed, this turns it into its network boundary right away.
+        Ok(FragmentationResult {
+            transformed: true,
+            ..pending_nb_resolution_pass(Arc::new(pending_nb), &mut nb_ctx.annotations)?
+        })
     } else if parent.is_none() {
         // We've just finished walking the head stage's subplan. Run a final propagation so
         // every node in the head stage (which never crossed a stage boundary on the way up)
         // gets its task count recorded.
-        nb_ctx.propagate_task_count_until_network_boundaries(&plan, task_count)
+        let transformed = seal_task_counts(plan, task_count, &mut nb_ctx.annotations, nb_ctx.cfg)?;
+        Ok(FragmentationResult::new(
+            transformed.data,
+            transformed.transformed,
+        ))
     } else {
         // If this is not the root node, and it's also not a network boundary, then we don't need
         // to do anything else.
-        Ok(nb_ctx.plan_with_task_count(plan, task_count))
+        let plan = nb_ctx.annotations.with(plan, task_count);
+        Ok(FragmentationResult::new(plan, any_children_transformed))
     }
 }
 
-/// Result returned by [NetworkBoundaryBuilder] implementations upon delimiting a new stage inside
-/// [inject_network_boundaries].
-pub(crate) struct NetworkBoundaryBuilderResult {
-    /// The starting [TaskCountAnnotation] the [crate::NetworkBoundary] will be annotated with.
-    /// This is just a starting point, and it might need to be reconciled with the task count
-    /// annotations from other nodes.
-    pub(crate) consumer_task_count: TaskCountAnnotation,
-    /// The input [Stage] that will be attached to the [crate::NetworkBoundary] belonging to the
-    /// stage above.
-    pub(crate) input_stage: Stage,
-    /// Properties (most importantly, the output partitioning) of the input stage as it will
-    /// actually execute. This information might not be present in the `input_stage` field, as it
-    /// might be in [Stage::Remote] state because it was already sent for execution.
-    pub(crate) input_properties: Arc<PlanProperties>,
-}
+/// Swaps every [PendingNetworkBoundaryExec] whose stage is ready for its network boundary,
+/// annotated with the task count its builder picked for the stage above. Pending nodes that are
+/// still building stay as they are:
+///
+/// ```text
+/// // before
+/// SortPreservingMergeExec
+/// └─ SortExec
+///    └─ AggregateExec: FinalPartitioned
+///       └─ RepartitionExec: Hash([k])
+///          └─ AggregateExec: Partial
+///             └─ HashJoinExec
+///                ├─ Pending(Stage 1)
+///                └─ Pending(Stage 2)
+///
+/// Pending(Stage 1) ── // ready
+/// └─ RepartitionExec: Hash([a.k])
+///    └─ DataSourceExec: a
+///
+/// Pending(Stage 2) ── // building...
+/// └─ RepartitionExec: Hash([b.k])
+///    └─ DataSourceExec: b
+///
+/// // after
+/// SortPreservingMergeExec
+/// └─ SortExec
+///    └─ AggregateExec: FinalPartitioned
+///       └─ RepartitionExec: Hash([k])
+///          └─ AggregateExec: Partial
+///             └─ HashJoinExec                    // <- rebuilt with its new child, like every
+///                ├─ [Stage 1] NetworkShuffleExec //    ancestor, keeping its annotation
+///                │  └─ RepartitionExec: Hash([a.k])
+///                │     └─ DataSourceExec: a
+///                └─ Pending(Stage 2)
+///
+/// Pending(Stage 2) ── // building...
+/// └─ RepartitionExec: Hash([b.k])
+///    └─ DataSourceExec: b
+/// ```
+///
+/// [fragmentation_pass] also runs it on every pending node right after creating it, so the ones
+/// whose builder finished on its first poll are swapped within the same walk.
+fn pending_nb_resolution_pass(
+    plan: Arc<dyn ExecutionPlan>,
+    annotations: &mut AnnotationHashMap<TaskCountAnnotation>,
+) -> Result<FragmentationResult> {
+    if let Some(pending_nb) = plan.downcast_ref::<PendingNetworkBoundaryExec>() {
+        let nb_result = match pending_nb.ready() {
+            Some(nb_result) => nb_result?,
+            None => return Ok(FragmentationResult::not_transformed(plan)),
+        };
+        let input_stage = nb_result.input_stage;
+        let properties = nb_result.input_properties;
+        let consumer_task_count = nb_result.consumer_task_count;
+        annotations.extend(nb_result.annotations);
 
-#[async_trait]
-pub(crate) trait NetworkBoundaryBuilder {
-    async fn build<'a>(
-        &'a self,
-        input_stage: LocalStage,
-        nb_type: TypeId,
-        nb_ctx: &'a InjectNetworkBoundaryContext<'a>,
-    ) -> Result<NetworkBoundaryBuilderResult>;
-}
-
-#[async_trait]
-impl<T, F> NetworkBoundaryBuilder for T
-where
-    T: Fn(LocalStage, TypeId, &InjectNetworkBoundaryContext) -> Result<F>,
-    T: Send + Sync,
-    F: Future<Output = Result<NetworkBoundaryBuilderResult>>,
-    F: Send,
-{
-    async fn build<'a>(
-        &'a self,
-        input_stage: LocalStage,
-        nb_type: TypeId,
-        nb_ctx: &'a InjectNetworkBoundaryContext<'a>,
-    ) -> Result<NetworkBoundaryBuilderResult> {
-        self(input_stage, nb_type, nb_ctx)?.await
+        return if pending_nb.is::<NetworkShuffleExec>() {
+            let nb = Arc::new(NetworkShuffleExec::from_stage(input_stage, properties)) as _;
+            annotations.set(&nb, consumer_task_count);
+            Ok(FragmentationResult::transformed(nb))
+        } else if pending_nb.is::<NetworkBroadcastExec>() {
+            let nb = Arc::new(NetworkBroadcastExec::from_stage(input_stage, properties)) as _;
+            annotations.set(&nb, consumer_task_count);
+            Ok(FragmentationResult::transformed(nb))
+        } else if pending_nb.is::<NetworkCoalesceExec>() {
+            let nb = Arc::new(NetworkCoalesceExec::try_from_stage(
+                input_stage,
+                properties,
+                1,
+            )?) as _;
+            annotations.set(&nb, consumer_task_count);
+            Ok(FragmentationResult::transformed(nb))
+        } else {
+            internal_err!("Unknown network boundary type")
+        };
     }
+
+    // Stages are only delimited once nothing below them is pending, so there is nothing to
+    // resolve inside a network boundary.
+    if plan.is_network_boundary() {
+        return Ok(FragmentationResult::not_transformed(plan));
+    }
+
+    let mut new_children = Vec::with_capacity(plan.children().len());
+    let mut any_transformed = false;
+    for child in plan.children() {
+        let result = pending_nb_resolution_pass(Arc::clone(child), annotations)?;
+        any_transformed |= result.transformed;
+        new_children.push(result.plan);
+    }
+    if !any_transformed {
+        return Ok(FragmentationResult::not_transformed(plan));
+    }
+
+    // The rebuilt node is a new pointer, so it needs to keep the annotation of the node it
+    // replaces, like task counts pre-assigned by user-defined handlers.
+    let prev_tc = annotations.get(&plan).copied();
+    let plan = plan.replace_children(
+        new_children,
+        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+    )?;
+    Ok(FragmentationResult::transformed(match prev_tc {
+        Some(tc) => annotations.with(plan, tc),
+        None => plan,
+    }))
+}
+
+pub(crate) fn max_tasks(session_config: &SessionConfig) -> Result<usize> {
+    let d_cfg = DistributedConfig::from_session_config(session_config)?;
+    if d_cfg.max_tasks_per_stage > 0 {
+        return Ok(d_cfg.max_tasks_per_stage);
+    }
+    let worker_resolver = WorkerResolverExtension::from_session_config(session_config);
+    let urls = worker_resolver.0.get_urls()?;
+    Ok(urls.len().max(1))
 }
 
 #[cfg(test)]
@@ -1420,32 +1506,49 @@ mod tests {
             .expect("failed to normalize collect joins");
         let plan = insert_broadcast_execs(plan, session_config.options())
             .expect("failed to insert broadcasts");
-        let plan = insert_children_isolator_unions(plan, session_config.options())
+        let mut plan = insert_children_isolator_unions(plan, session_config.options())
             .expect("failed to insert children isolator unions");
-        let network_boundaries_ctx = InjectNetworkBoundaryContext {
+        let mut network_boundaries_ctx = FragmentationContext {
             cfg: &session_config,
             d_cfg: DistributedConfig::from_config_options(session_config.options()).unwrap(),
-            worker_resolver: WorkerResolverExtension::from_session_config(&session_config),
-            task_counts: &Mutex::new(HashMap::new()),
+            annotations: AnnotationHashMap::default(),
             query_id: Uuid::new_v4(),
             stage_id: &AtomicUsize::new(1),
-            nb_builder: &CardinalityBasedNetworkBoundaryBuilder,
+            max_tasks: max_tasks(&session_config).unwrap(),
+            nb_builder: Arc::new(CardinalityBasedNetworkBoundaryBuilder),
         };
 
-        assign_user_defined_task_counts(&plan, &network_boundaries_ctx)
+        // TODO: we keep copy-pasting code from fragmentation_pass here. Find a way of not
+        //  doing this any more.
+
+        loop {
+            apply_desired_task_count_handlers(
+                &plan,
+                &mut network_boundaries_ctx.annotations,
+                &session_config,
+            )
             .await
             .expect("failed to assign user defined task counts");
 
-        let annotated = _inject_network_boundaries(plan, None, &network_boundaries_ctx)
-            .await
-            .expect("failed to annotate plan");
-        debug_annotated(&annotated, 0, &network_boundaries_ctx)
+            let result = fragmentation_pass(plan, None, &mut network_boundaries_ctx).unwrap();
+            plan = result.plan;
+            if result.pending_stages.is_empty() {
+                return debug_annotated(&plan, 0, &network_boundaries_ctx);
+            }
+
+            let futures = result.pending_stages.iter().map(|v| v.wait().boxed());
+            futures::future::select_all(futures).await;
+
+            plan = pending_nb_resolution_pass(plan, &mut network_boundaries_ctx.annotations)
+                .unwrap()
+                .plan;
+        }
     }
 
     fn debug_annotated(
         plan: &Arc<dyn ExecutionPlan>,
         indent: usize,
-        ctx: &InjectNetworkBoundaryContext,
+        ctx: &FragmentationContext,
     ) -> String {
         let mut result = format!(
             "{}{}: task_count={}\n",
@@ -1464,9 +1567,9 @@ mod tests {
             } else {
                 plan.name().to_string()
             },
-            match ctx.task_count(plan) {
-                Ok(v) => format!("{v:?}"),
-                Err(_) => "missing".to_string(),
+            match ctx.annotations.get(plan) {
+                Some(v) => format!("{v:?}"),
+                None => "missing".to_string(),
             }
         );
         for child in plan.children() {
