@@ -134,6 +134,8 @@ pub(super) fn insert_broadcast_execs(
             return Ok(Transformed::no(node));
         };
 
+        // Whether the new build child exposes the exact same properties as the current one.
+        let mut same_properties = false;
         let new_build_child: Arc<dyn ExecutionPlan> = if let Some(coalesce) = build_child
             .downcast_ref::<CoalescePartitionsExec>()
             .filter(|coalesce| coalesce.fetch().is_none())
@@ -141,28 +143,36 @@ pub(super) fn insert_broadcast_execs(
             if coalesce.input().is::<BroadcastExec>() {
                 return Ok(Transformed::no(node));
             }
-            coalesced_broadcast(Arc::clone(coalesce.input()))
+            // A BroadcastExec placed right below the coalesce keeps every property of its input
+            // except the partitioning, which the coalesce collapses into a single partition
+            // anyway. Reusing the coalesce's properties lets the join and everything above it
+            // be rebuilt without recomputing their properties.
+            let broadcast = Arc::new(BroadcastExec::new(Arc::clone(coalesce.input()), 1));
+            same_properties = true;
+            Arc::clone(build_child).replace_children(
+                vec![broadcast],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+            )?
         } else if build_child.is::<BroadcastExec>() {
             Arc::new(CoalescePartitionsExec::new(Arc::clone(build_child)))
         } else {
             // A fetch-bearing coalesce remains below the broadcast so the limit is global.
-            coalesced_broadcast(Arc::clone(build_child))
+            let broadcast = Arc::new(BroadcastExec::new(Arc::clone(build_child), 1));
+            Arc::new(CoalescePartitionsExec::new(broadcast))
         };
 
         let mut new_children: Vec<Arc<dyn ExecutionPlan>> = children.into_iter().cloned().collect();
         new_children[0] = new_build_child;
+        let children_properties = match same_properties {
+            true => ChildrenPropertiesMode::Keep,
+            false => ChildrenPropertiesMode::Recompute,
+        };
         Ok(Transformed::yes(node.replace_children(
             new_children,
-            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            ReplaceChildrenOptions::new(children_properties),
         )?))
     })
     .map(|transformed| transformed.data)
-}
-
-fn coalesced_broadcast(input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    // consumer_task_count=1 is a placeholder and will be corrected during optimizer rule.
-    let broadcast: Arc<dyn ExecutionPlan> = Arc::new(BroadcastExec::new(input, 1));
-    Arc::new(CoalescePartitionsExec::new(broadcast))
 }
 
 fn can_broadcast_left_input(plan: &dyn ExecutionPlan) -> bool {
