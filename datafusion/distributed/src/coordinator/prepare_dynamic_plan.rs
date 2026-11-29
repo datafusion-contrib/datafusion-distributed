@@ -112,7 +112,12 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
 
         let mut load_info_rxs = Vec::with_capacity(input_stage.tasks);
 
-        let mut stage_coordinator = self.query_coordinator.stage_coordinator(&input_stage);
+        let mut stage_coordinator = self.query_coordinator.stage_coordinator(
+            &input_stage.plan,
+            input_stage.query_id,
+            input_stage.num,
+            input_stage.tasks,
+        );
 
         let mut futures = Vec::with_capacity(input_stage.tasks);
         for task_i in 0..input_stage.tasks {
