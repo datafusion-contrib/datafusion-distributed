@@ -152,6 +152,10 @@ Interleaving planning, sampling, and execution has several consequences:
 4. Independent branches can be sampled concurrently, but a stage that consumes
    several branches must wait until the required runtime statistics are
    available from all of them.
+5. A stage that reads dynamic filters produced in a stage above it, like the
+   probe side of a partitioned hash join, is not sampled: sampling would run it
+   before the join builds its filter. It starts when the stage above pulls from
+   it, and the stage above is sized with statistics estimated from its plan.
 
 ## Deep dive into sampling
 
