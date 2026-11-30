@@ -104,8 +104,14 @@ use uuid::Uuid;
 /// Builders that finish on their first poll, like the cardinality-based one used for static
 /// planning, have their pending node swapped right away within the same walk, so static planning
 /// delimits every stage in a single walk.
+///
+/// # Replanning the remainder
+///
+/// Every time stages finish building, the `remainder_replanner` gets a chance to reshape the part
+/// of the plan that was not delimited into a stage yet, before the next walk goes over it.
 pub(crate) async fn fragmentation_loop(
     mut plan: Arc<dyn ExecutionPlan>,
+    remainder_replanner: impl RemainderReplanner,
     nb_builder: impl NetworkBoundaryBuilder + Send + Sync + 'static,
     session_cfg: &SessionConfig,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -132,7 +138,22 @@ pub(crate) async fn fragmentation_loop(
         futures::future::select_all(futures).await;
 
         plan = pending_nb_resolution_pass(plan, &mut ctx.annotations)?.plan;
+
+        plan = remainder_replanner.replan(plan, &mut ctx.annotations, ctx.cfg)?;
     }
+}
+
+/// Reshapes the part of the plan that was not delimited into stages yet, every time
+/// [fragmentation_loop] finishes waiting for stages to build.
+pub(crate) trait RemainderReplanner: Send + Sync {
+    /// Returns the replanned `plan`. Implementations must keep `annotations` up to date for any
+    /// network boundary they replace.
+    fn replan(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        annotations: &mut AnnotationHashMap<TaskCountAnnotation>,
+        cfg: &SessionConfig,
+    ) -> Result<Arc<dyn ExecutionPlan>>;
 }
 
 pub(crate) struct FragmentationContext<'a> {

@@ -57,6 +57,7 @@ pub(super) async fn prepare_static_plan(
                 num: stage.num(),
                 workers,
                 runtime_stats: Arc::new(RuntimeStatistics::default()),
+                snapshot: Some(Arc::clone(stage_plan)),
             },
         ))?))
     });

@@ -1,14 +1,16 @@
 use crate::common::require_one_child;
 use crate::distributed_planner::{NetworkBoundary, ProducerHead};
+use crate::execution_plans::ShuffleMode;
 use crate::stage::{LocalStage, Stage};
 use crate::worker::{PartitionMapping, WorkerConnectionPool};
-use crate::{BroadcastExec, DistributedTaskContext};
+use crate::{BroadcastExec, DistributedTaskContext, NetworkShuffleExec};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Result, not_impl_err, plan_err};
 use datafusion::error::DataFusionError;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr_common::metrics::MetricsSet;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties, Statistics,
@@ -139,6 +141,56 @@ impl NetworkBroadcastExec {
         }
     }
 
+    /// Returns a new [NetworkShuffleExec] with the same partitioning schema but with a round-robin
+    /// repartition. This can happen when this [NetworkBroadcastExec] is swapped from the build side
+    /// of a collect left join to the probe side keeping the collect left join algorithm, at which
+    /// point it should convert into a round-robin repartition.
+    ///
+    /// `partitions` is the number of partitions each consumer task of the new shuffle reads.
+    pub(crate) fn to_round_robin_shuffle(&self, partitions: usize) -> NetworkShuffleExec {
+        let partitioning = Partitioning::RoundRobinBatch(partitions);
+        let properties = Arc::new(PlanProperties::new(
+            self.properties.equivalence_properties().clone(),
+            partitioning.clone(),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        NetworkShuffleExec {
+            properties,
+            producer_partitioning: partitioning,
+            worker_connections: self.worker_connections.clone(),
+            input_stage: self.input_stage.clone(),
+            mode: ShuffleMode::Direct,
+        }
+    }
+
+    /// Returns a new [NetworkShuffleExec] with a new hash partitioning schema based on the provided
+    /// expressions. This can happen when this [NetworkBroadcastExec] is swapped from the build side
+    /// of a collect left join to the probe side of a partitioned join, at which point it should
+    /// convert into a hash repartition.
+    ///
+    /// `partitions` is the number of partitions each consumer task of the new shuffle reads.
+    pub(crate) fn to_hash_shuffle(
+        &self,
+        exprs: Vec<Arc<dyn PhysicalExpr>>,
+        partitions: usize,
+    ) -> NetworkShuffleExec {
+        let partitioning = Partitioning::Hash(exprs, partitions);
+        let properties = Arc::new(PlanProperties::new(
+            self.properties.equivalence_properties().clone(),
+            partitioning.clone(),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        NetworkShuffleExec {
+            properties,
+            producer_partitioning: partitioning,
+            worker_connections: self.worker_connections.clone(),
+            input_stage: self.input_stage.clone(),
+            mode: ShuffleMode::Direct,
+        }
+    }
+
     /// Creates a new [NetworkBroadcastExec] fed by the provided [BroadcastExec]. The input plan
     /// will be executed in a remote worker in `producer_tasks` number of tasks.
     pub fn try_new(input: Arc<dyn ExecutionPlan>, producer_tasks: usize) -> Result<Self> {
@@ -227,19 +279,21 @@ impl ExecutionPlan for NetworkBroadcastExec {
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
-        let mut self_clone = self.as_ref().clone();
-        match &mut self_clone.input_stage {
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        match &self.input_stage {
             Stage::Local(local) => {
+                let mut local = local.clone();
                 local.plan = require_one_child(children)?;
+                self.with_input_stage(Stage::Local(local))
+                    .map(|node| node as Arc<dyn ExecutionPlan>)
             }
             Stage::Remote(_) => {
                 if !children.is_empty() {
                     not_impl_err!("NetworkBoundary cannot accept children")?
                 }
+                Ok(self)
             }
         }
-        Ok(Arc::new(self_clone))
     }
 
     fn execute(
