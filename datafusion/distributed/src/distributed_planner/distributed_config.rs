@@ -86,6 +86,9 @@ extensions_options! {
         /// With this option enabled, the shape of the distributed plan is only known after fully
         /// executing it, as it's dynamically created on the fly during execution.
         pub dynamic_task_count: bool, default = false
+        /// If `dynamic_task_count` is true, this will progressively re-plan the remainder of the
+        /// execution plan that has not yet submitted to workers based on runtime collected stats.
+        pub dynamic_plan_remainder_replanning: bool, default = false
         /// If `dynamic_task_count` is enabled, this value is the amount of bytes each
         /// partition is expected to handle. Lower values will result in greater parallelism.
         pub dynamic_bytes_per_partition: usize, default = 16 * 1024 * 1024
@@ -95,6 +98,17 @@ extensions_options! {
         /// `1.0`, every partition is sampled before estimating, and a stage whose partitions all
         /// reached the end of their input reports exact row counts and byte sizes.
         pub dynamic_bytes_ready_sample_percentage: f64, default = 0.2
+        /// If `dynamic_plan_remainder_replanning` is enabled, a join's build side estimated below
+        /// this many bytes is broadcast to every consumer task. It plays the role
+        /// `datafusion.optimizer.hash_join_single_partition_threshold` plays in single-node
+        /// planning, but separately tunable because broadcasting replicates the build side over
+        /// the network.
+        pub dynamic_broadcast_join_threshold_bytes: usize, default = 64 * 1024 * 1024
+        /// If `dynamic_plan_remainder_replanning` is enabled, a partitioned join is only turned into
+        /// a broadcast join if its probe side is estimated to be at least this many times bigger
+        /// than its build side. Broadcasting replicates the build side to every consumer task, so
+        /// it only pays off over shuffling both sides when the probe side is much bigger.
+        pub dynamic_broadcast_join_min_probe_ratio: f64, default = 3.0
     }
 }
 

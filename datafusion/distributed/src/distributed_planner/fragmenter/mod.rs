@@ -6,7 +6,7 @@ mod pending_network_boundary;
 mod seal_task_counts;
 
 pub(crate) use annotation_hash_map::AnnotationHashMap;
-pub(crate) use fragmentation_loop::{fragmentation_loop, max_tasks};
+pub(crate) use fragmentation_loop::{RemainderReplanner, fragmentation_loop, max_tasks};
 pub use network_boundary::{NetworkBoundary, NetworkBoundaryExt, ProducerHead};
 pub use pending_network_boundary::PendingNetworkBoundaryExec;
 pub(crate) use pending_network_boundary::{

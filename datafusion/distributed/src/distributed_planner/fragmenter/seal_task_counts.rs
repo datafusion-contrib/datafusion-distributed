@@ -8,6 +8,7 @@ use crate::{
 use datafusion::common::tree_node::TreeNodeRecursion::Continue;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Result, internal_err};
+use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions};
 use datafusion::prelude::SessionConfig;
@@ -47,6 +48,9 @@ pub(crate) fn seal_task_counts(
     if plan.is_network_boundary() {
         if let Some(shuffle) = plan.downcast_ref::<NetworkShuffleExec>()
             && matches!(shuffle.mode, ShuffleMode::Direct)
+            // Salting only applies to hash partitioning: a round-robin shuffle (e.g. the probe
+            // side of a join switched to broadcast at runtime) stays direct.
+            && matches!(shuffle.producer_partitioning, Partitioning::Hash(_, _))
         {
             let d_cfg = DistributedConfig::from_session_config(session_config)?;
             let consumer_partitions = shuffle.producer_partitioning.partition_count();
