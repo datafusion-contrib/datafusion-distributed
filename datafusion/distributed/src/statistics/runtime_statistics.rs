@@ -56,8 +56,7 @@ impl RuntimeStatistics {
         })
     }
 
-    /// Returns the current state of the runtime gathered [Statistics]. This [Statistics] will
-    /// be more accurate as more [LoadInfo] samples are collected at runtime.
+    /// Returns the [Statistics] gathered at runtime, if any.
     pub fn get(&self) -> Option<Arc<Statistics>> {
         match self.watch_rx.borrow().deref() {
             Some(Ok(stats)) => Some(Arc::clone(stats)),
