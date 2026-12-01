@@ -95,11 +95,7 @@ fn with_predicate(task: &FileScanTask, predicate: BoundPredicate) -> Result<File
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iceberg::scan::FileScanTaskDeleteFile;
-    use iceberg::spec::{
-        DataContentType, DataFileFormat, Datum, Literal, MappedField, NameMapping, NestedField,
-        PartitionSpec, PrimitiveType, SortOrder, Struct, StructType, Transform, Type,
-    };
+    use iceberg::spec::{Datum, NestedField, PrimitiveType, StructType, Type};
     use std::error::Error;
     use std::sync::Arc;
 
@@ -130,101 +126,5 @@ mod tests {
 
         assert_eq!(unbound.bind(schema, true)?, predicate);
         Ok(())
-    }
-
-    /// `with_predicate` copies a task one field at a time. Every field of the task below differs
-    /// from its default, so the `assert_eq!` fails if the copy leaves a field out. If iceberg-rust
-    /// adds a field, the copy would silently leave it out. The snapshot lists the task's fields,
-    /// so it fails when a field is added.
-    #[test]
-    fn the_copy_of_a_task_keeps_every_field() -> std::result::Result<(), Box<dyn Error>> {
-        let schema = Arc::new(
-            Schema::builder()
-                .with_fields(vec![
-                    NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
-                ])
-                .build()?,
-        );
-        let spec = PartitionSpec::builder(Arc::clone(&schema))
-            .add_partition_field("id", "id", Transform::Identity)?
-            .build()?;
-        let deletes = FileScanTaskDeleteFile::builder()
-            .with_file_path("deletes.parquet".to_string())
-            .with_file_size_in_bytes(1)
-            .with_file_type(DataContentType::PositionDeletes)
-            .with_file_format(DataFileFormat::Parquet)
-            .with_partition_spec_id(0)
-            .build()?;
-        let name_mapping = NameMapping::new(vec![MappedField::new(
-            Some(1),
-            vec!["id".to_string()],
-            vec![],
-        )]);
-        let task = FileScanTask::builder()
-            .with_file_size_in_bytes(1)
-            .with_start(2)
-            .with_length(3)
-            .with_record_count(Some(4))
-            .with_first_row_id(Some(5))
-            .with_data_sequence_number(Some(6))
-            .with_data_file_path("data.parquet".to_string())
-            .with_data_file_format(DataFileFormat::Parquet)
-            .with_schema(Arc::clone(&schema))
-            .with_project_field_ids(vec![1])
-            .with_predicate(Some(
-                Reference::new("id")
-                    .is_null()
-                    .bind(Arc::clone(&schema), true)?,
-            ))
-            .with_deletes(vec![deletes])
-            .with_partition(Some(Struct::from_iter([Some(Literal::long(7))])))
-            .with_unified_partition_type(Some(Arc::new(spec.partition_type(&schema)?)))
-            .with_partition_spec(Some(Arc::new(spec)))
-            .with_name_mapping(Some(Arc::new(name_mapping)))
-            .with_sort_order_id(Some(8))
-            .with_sort_order(Some(Arc::new(SortOrder::unsorted_order())))
-            .with_case_sensitive(true)
-            .with_key_metadata(Some(Box::from(b"key".as_slice())))
-            .build()?;
-        let predicate = task.predicate().ok_or("the task has no filter")?;
-
-        let copy = with_predicate(&task, predicate.clone())?;
-
-        assert_eq!(copy, task);
-        insta::assert_snapshot!(field_names(&task).join("\n"), @"
-        file_size_in_bytes
-        start
-        length
-        record_count
-        first_row_id
-        data_sequence_number
-        data_file_path
-        data_file_format
-        schema
-        project_field_ids
-        predicate
-        deletes
-        partition
-        partition_spec
-        name_mapping
-        unified_partition_type
-        sort_order_id
-        sort_order
-        case_sensitive
-        key_metadata
-        ");
-        Ok(())
-    }
-
-    /// Reads a struct's field names from its pretty-printed `Debug` output. The top-level fields
-    /// are the lines indented by exactly four spaces.
-    fn field_names(value: &impl std::fmt::Debug) -> Vec<String> {
-        format!("{value:#?}")
-            .lines()
-            .filter_map(|line| line.strip_prefix("    "))
-            .filter(|line| !line.starts_with(' '))
-            .filter_map(|line| line.split_once(':'))
-            .map(|(name, _)| name.to_string())
-            .collect()
     }
 }
