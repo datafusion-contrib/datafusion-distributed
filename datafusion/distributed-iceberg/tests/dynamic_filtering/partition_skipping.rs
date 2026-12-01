@@ -1,7 +1,8 @@
 mod tests {
+    use crate::common::scan_metric;
     use datafusion::arrow::util::pretty::pretty_format_batches;
     use datafusion::common::Result;
-    use datafusion::physical_plan::{ExecutionPlan, collect};
+    use datafusion::physical_plan::collect;
     use datafusion_distributed::{
         DistributedExt, DistributedMetricsFormat, rewrite_distributed_plan_with_metrics,
     };
@@ -44,7 +45,7 @@ mod tests {
         ");
         // The taxi table has one file per day, for the 7 days from 2024-01-08. The join keeps
         // two of them. If the dynamic filter propagates correctly, we should only open 2 files.
-        assert_eq!(files_opened(&plan), Some(2));
+        assert_eq!(scan_metric(&plan, "files_opened"), Some(2));
         Ok(())
     }
 
@@ -83,7 +84,7 @@ mod tests {
         ");
         // The scan plans all 7 files before the query runs, and each worker still skips the 5
         // that the join rules out.
-        assert_eq!(files_opened(&plan), Some(2));
+        assert_eq!(scan_metric(&plan, "files_opened"), Some(2));
         Ok(())
     }
 
@@ -119,19 +120,7 @@ mod tests {
         ");
         // The first file, 2024-01-08, fills the top 3. The filter then becomes
         // `pickup_date < 2024-01-08`, which rules out the other 6 days.
-        assert_eq!(files_opened(&plan), Some(1));
+        assert_eq!(scan_metric(&plan, "files_opened"), Some(1));
         Ok(())
-    }
-
-    /// The number of files the Iceberg scan in `plan` opened, summed over its partitions and
-    /// tasks. The Iceberg scan is the only node that counts opened files.
-    fn files_opened(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
-        match plan
-            .metrics()
-            .and_then(|metrics| metrics.sum_by_name("files_opened"))
-        {
-            Some(files) => Some(files.as_usize()),
-            None => plan.children().into_iter().find_map(files_opened),
-        }
     }
 }
