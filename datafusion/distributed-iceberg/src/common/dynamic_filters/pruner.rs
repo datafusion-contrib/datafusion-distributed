@@ -73,11 +73,6 @@ impl DynamicFilterPruner {
             return task;
         };
 
-        // Some data files may not contain identity partition columns in their rows.
-        // `ArrowReader` reads a column the file doesn't store as NULL, so a filter on it drops
-        // every row in the file. The same goes for columns added later with a default value.
-        // We accept this until iceberg-rust fixes it.
-        //
         // We AND onto the task's existing filter, so `ArrowReader` still applies the query's
         // WHERE clause.
         and_predicate(&task, predicate.clone()).unwrap_or(task)

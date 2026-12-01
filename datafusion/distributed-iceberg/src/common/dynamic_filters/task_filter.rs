@@ -3,8 +3,6 @@
 //! iceberg-rust has no API for this. A task's filter can't be changed, and iceberg-rust has no
 //! public way to AND two bound filters. So we turn the task's filter back into an unbound one,
 //! AND ours onto it, bind the result, and build a new task with it.
-//!
-//! If iceberg-rust adds an API for this, delete this file and use the API.
 
 use iceberg::Result;
 use iceberg::expr::{
@@ -28,8 +26,8 @@ pub(crate) fn and_predicate(task: &FileScanTask, predicate: Predicate) -> Option
 }
 
 /// Turns a bound predicate back into an unbound one, so we can AND it with another predicate and
-/// bind it again. Each column gets its full name from `schema`, like `location.lat`. Returns
-/// `None` if a column isn't in `schema`.
+/// bind it again.
+/// Returns `None` if a column isn't in `schema`.
 fn unbind(predicate: &BoundPredicate, schema: &Schema) -> Option<Predicate> {
     let reference = |column: &BoundReference| {
         schema
