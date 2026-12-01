@@ -5,9 +5,6 @@ use crate::distributed_planner::{
     InjectNetworkBoundaryContext, NetworkBoundaryBuilder, NetworkBoundaryBuilderResult,
     ProducerHead, calculate_cost, inject_network_boundaries,
 };
-use crate::dynamic_filtering::{
-    is_remote_dynamic_filtering_enabled, orphan_dynamic_filter_consumers,
-};
 use crate::execution_plans::SamplerExec;
 use crate::stage::{LocalStage, RemoteStage};
 use crate::{
@@ -114,12 +111,6 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
         // In order to infer the compute the cost of the stage above this one, here a sampler
         // is injected to gather runtime statistics.
         input_stage.plan = ProducerHead::insert_sampler(input_stage.plan)?;
-        let dynamic_filter_anchors =
-            if is_remote_dynamic_filtering_enabled(self.query_coordinator.session_config())? {
-                orphan_dynamic_filter_consumers(&input_stage.plan)?
-            } else {
-                vec![]
-            };
 
         let mut load_info_rxs = Vec::with_capacity(input_stage.tasks);
 
@@ -175,7 +166,6 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
                 num: input_stage.num,
                 workers,
                 runtime_stats: stats,
-                dynamic_filter_anchors,
             }),
             input_properties,
         })

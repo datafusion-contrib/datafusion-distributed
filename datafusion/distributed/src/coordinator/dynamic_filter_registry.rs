@@ -101,12 +101,16 @@ impl DynamicFilterRegistry {
         self.dynamic_filter_updates_received.add(1);
     }
 
-    /// Adds any dynamic filter producers and consumers found in `plan` to the registry.
+    /// Registers a task's dynamic filters and returns the producer IDs to stream to the coordinator.
+    ///
+    /// Input stages are registered before their consumers' stages in both planning modes, so
+    /// remote filter consumers below this task have already been registered. Consumers in the
+    /// same stage receive task-local updates and do not require coordinator delivery.
     pub(crate) fn register_task(
         &self,
         task_specialized_plan: &Arc<dyn ExecutionPlan>,
         task_key: TaskKey,
-    ) -> Result<()> {
+    ) -> Result<Vec<u64>> {
         let mut producers = vec![];
 
         task_specialized_plan.apply(|node| {
@@ -153,11 +157,10 @@ impl DynamicFilterRegistry {
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
-        // We can safely ignore anchors because they are not evaluated by network boundaries. This
-        // means they do not need updates forwarded to them.
-        let consumers = discover_dynamic_filter_consumers(task_specialized_plan)?.consumers;
+        let consumers = discover_dynamic_filter_consumers(task_specialized_plan)?;
 
         let mut state = self.state.lock().expect("dynamic filter registry poisoned");
+        let mut remote_producer_ids = vec![];
         for (id, merge_mode, producer_schema) in producers {
             let filter = state.filters.entry(id).or_default();
             if let Some(existing) = &filter.producer_schema
@@ -177,6 +180,13 @@ impl DynamicFilterRegistry {
                 None => merge_mode,
             });
             filter.producers.entry(task_key).or_insert(None);
+            if filter
+                .consumer_tasks
+                .iter()
+                .any(|consumer| consumer.stage_id != task_key.stage_id)
+            {
+                remote_producer_ids.push(id);
+            }
         }
         for consumer in consumers {
             state
@@ -186,7 +196,9 @@ impl DynamicFilterRegistry {
                 .consumer_tasks
                 .insert(task_key);
         }
-        Ok(())
+        remote_producer_ids.sort_unstable();
+        remote_producer_ids.dedup();
+        Ok(remote_producer_ids)
     }
 
     pub(crate) fn register_sender(
@@ -412,5 +424,81 @@ fn merge_predicates(
                 fail_on_overflow: false,
             }))),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dynamic_filtering::discover_dynamic_filter_producers;
+    use crate::test_utils::plans::TestPlanBuilder;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn task_local_consumers_do_not_enable_remote_updates() -> Result<()> {
+        let plan = TestPlanBuilder::new()
+            .target_partitions(2)
+            .physical_plan(r#"SELECT MIN("MinTemp") FROM weather WHERE "RainToday" = 'Yes'"#)
+            .await;
+        assert!(!discover_dynamic_filter_producers(&plan)?.is_empty());
+        assert!(!discover_dynamic_filter_consumers(&plan)?.is_empty());
+        let registry =
+            DynamicFilterRegistry::new(&ExecutionPlanMetricsSet::new(), CancellationToken::new());
+        let first_task = TaskKey {
+            query_id: Uuid::new_v4(),
+            stage_id: 1,
+            task_number: 0,
+        };
+        assert!(registry.register_task(&plan, first_task)?.is_empty());
+        // Another task in the same stage has its own local producer/consumer relationship.
+        assert!(
+            registry
+                .register_task(
+                    &plan,
+                    TaskKey {
+                        task_number: 1,
+                        ..first_task
+                    }
+                )?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn input_stage_consumers_enable_remote_updates() -> Result<()> {
+        let plan = TestPlanBuilder::new()
+            .target_partitions(2)
+            .physical_plan(r#"SELECT MIN("MinTemp") FROM weather WHERE "RainToday" = 'Yes'"#)
+            .await;
+        let producers = discover_dynamic_filter_producers(&plan)?;
+        assert_eq!(producers.len(), 1);
+        let registry =
+            DynamicFilterRegistry::new(&ExecutionPlanMetricsSet::new(), CancellationToken::new());
+        let consumer_task = TaskKey {
+            query_id: Uuid::new_v4(),
+            stage_id: 1,
+            task_number: 0,
+        };
+        let mut consumer_count = 0;
+        plan.apply(|node| {
+            if node.children().is_empty() && !discover_dynamic_filter_consumers(node)?.is_empty() {
+                consumer_count += 1;
+                assert!(registry.register_task(node, consumer_task)?.is_empty());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(consumer_count, 1);
+
+        // Keep the local consumer too: a producer can serve both local and remote consumers.
+        let remote_producers = registry.register_task(
+            &plan,
+            TaskKey {
+                stage_id: 2,
+                ..consumer_task
+            },
+        )?;
+        assert_eq!(remote_producers, vec![producers[0].id]);
+        Ok(())
     }
 }

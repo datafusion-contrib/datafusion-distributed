@@ -67,7 +67,6 @@ pub async fn rewrite_distributed_plan_with_dynamic_filters(
     // The head stage executes on the coordinator, so its filters have no worker report.
     // Copy their live values into the isolated display variants before restoring worker stages.
     let head_filters: Vec<_> = discover_dynamic_filter_consumers(&distributed_exec.head_stage()?)?
-        .consumers
         .into_iter()
         .filter(|consumer| consumer.expression.snapshot_generation() > 1)
         .map(|consumer| TaskDynamicFilter {
@@ -234,7 +233,7 @@ fn apply_filters_to_distributed_leaves(
             return internal_err!("missing leaf variant {} for {d_ctx:?}", d_ctx.task_index);
         };
         let discovered = discover_dynamic_filter_consumers(variant)?;
-        for consumer in discovered.consumers {
+        for consumer in discovered {
             let Some(expression) = updates.get(&consumer.id).copied() else {
                 continue;
             };
