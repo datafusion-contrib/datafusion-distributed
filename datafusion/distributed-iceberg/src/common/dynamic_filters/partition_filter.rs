@@ -12,9 +12,6 @@
 //! | `project`, `project_column`  | `InclusiveProjection`                                        |
 //! | `evaluate`                   | `ExpressionEvaluatorVisitor`                                 |
 //! | `partition_value`, `datum`   | `StructAccessor::get`                                        |
-//!
-//! The copy works the same way as iceberg-rust, except for one case in `datum` that's
-//! explained there.
 
 use std::sync::Arc;
 
@@ -25,8 +22,7 @@ use iceberg::spec::{
 };
 use iceberg::{Error, ErrorKind, Result};
 
-/// Checks whether a data file's partition can hold rows that match a filter, as a table scan
-/// does when it plans files.
+/// Checks whether a data file's partition can hold rows that match a filter
 pub(crate) struct PartitionFilter {
     /// The filter projected onto the spec's partition columns, bound to its partition schema.
     predicate: BoundPredicate,
@@ -94,11 +90,11 @@ fn project(predicate: &BoundPredicate, spec: &PartitionSpec) -> Result<Predicate
             project(left, spec)?.or(project(right, spec)?)
         }
         // `PartitionFilter::try_new` removes every NOT first, so none should reach here. If one
-        // does, this returns an error, as iceberg-rust does.
+        // does, this returns an error.
         BoundPredicate::Not(_) => {
             return Err(Error::new(
                 ErrorKind::Unexpected,
-                "found a NOT that `PartitionFilter::try_new` should have removed",
+                "unexpected NOT predicate found while projecting filter onto partition spec",
             ));
         }
         BoundPredicate::Unary(expr) => project_column(expr.term(), predicate, spec)?,
@@ -149,7 +145,7 @@ fn evaluate(predicate: &BoundPredicate, spec: &PartitionSpec, partition: &Struct
         }
         BoundPredicate::Not(_) => Err(Error::new(
             ErrorKind::Unexpected,
-            "found a NOT that `PartitionFilter::try_new` should have removed",
+            "unexpected NOT predicate found while evaluating a partition filter",
         )),
         BoundPredicate::Unary(expr) => {
             let value = partition_value(expr.term(), spec, partition)?;
@@ -275,10 +271,8 @@ fn datum(r#type: &PrimitiveType, literal: &PrimitiveLiteral) -> Result<Datum> {
             Datum::try_from_bytes(&value.to_be_bytes(), PrimitiveType::Uuid)?
         }
         // The stored value doesn't fit its column's type. This happens in files written before
-        // a column was widened, for example from int to long. iceberg-rust builds the value
-        // anyway. None of its comparisons then match, so it skips the file. The public
-        // constructors can't build a value like that, so we return an error and don't skip
-        // the file.
+        // a column was widened, for example from int to long.
+        // We return an error and don't skip the file
         _ => {
             return Err(Error::new(
                 ErrorKind::DataInvalid,

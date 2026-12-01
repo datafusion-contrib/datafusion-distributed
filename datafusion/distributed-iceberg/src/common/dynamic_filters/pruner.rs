@@ -116,7 +116,7 @@ impl DynamicFilterPruner {
         // The two reads aren't atomic, so a filter can change between them.
         //
         // In this order, the snapshot can be newer than the generation we have stored
-        // which is okay - because we're still doing the most 'efficient' pruning
+        // which is okay - because we're still using the newest filter
         //
         // In the opposite order, we could store a newer generation but an older filter,
         // which would prune less until the filter updated.

@@ -12,7 +12,7 @@ use iceberg::expr::{Predicate, Reference};
 use iceberg::spec::{Datum, PrimitiveType};
 
 /// Turns a DataFusion filter into an iceberg predicate. The predicate matches every row that the
-/// filter would match, and *can* match more if the DF expression cannot be translated into an
+/// filter would match, and *can* match more if the DF filter cannot be translated into an
 /// Iceberg predicate completely.
 ///
 /// Returns `None` when no part of the filter can be converted.
@@ -22,12 +22,12 @@ pub(crate) fn convert_physical_filter_to_predicate(
     convert(filter)
 }
 
-/// Converts a given `PhysicalExpr` into an `iceberg::Predicate`
+/// Converts a given `PhysicalExpr` into an `iceberg::Predicate`.
 ///
 /// We only convert the expressions DataFusion's dynamic filters use: comparisons, IN lists,
 /// IS NULL, IS NOT NULL, AND, OR and CASE.
 ///
-/// Returns None if the expression could not be converted
+/// Returns None if the expression could not be converted.
 fn convert(expr: &Arc<dyn PhysicalExpr>) -> Option<Predicate> {
     if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
         return convert_binary(binary);
@@ -54,12 +54,12 @@ fn convert(expr: &Arc<dyn PhysicalExpr>) -> Option<Predicate> {
     }
 }
 
-/// Converts a binary expression into an `iceberg::Predicate`
+/// Converts a binary expression into an `iceberg::Predicate`.
 fn convert_binary(binary: &BinaryExpr) -> Option<Predicate> {
     let (left, right) = (binary.left(), binary.right());
     match binary.op() {
         // An AND expression can be converted if *either* side can be converted
-        // If one of the sides are dropped, iceberg would return extra rows
+        // If one of the sides is dropped, iceberg would return extra rows
         // which would then be filtered out by DataFusion
         Operator::And => both(convert(left), convert(right)),
         // An OR expression can only be converted if *both* sides can be converted
@@ -79,7 +79,7 @@ fn both(left: Option<Predicate>, right: Option<Predicate>) -> Option<Predicate> 
     }
 }
 
-/// Converts a CaseExpr into an `iceberg::Predicate`
+/// Converts a CaseExpr into an `iceberg::Predicate`.
 ///
 /// In a CASE statement, each WHEN/THEN pair applies a filter over the rows.
 ///
@@ -121,14 +121,14 @@ fn convert_case(case: &CaseExpr) -> Option<Predicate> {
         // Combines all predicates in a disjunction, i.e, OR
         // Multiple WHEN/THEN statements are joined together with ORs
         // E.g:
-        // WHEN x > 5 THEN y ELSE
-        // WHEN x > 10 THEN z ELSE ...
+        // WHEN x > 5 THEN y
+        // WHEN x > 10 THEN z ...
         // becomes
         // (x > 5 AND y) OR (x > 10 AND z)
         .reduce(Predicate::or)
 }
 
-/// Converts a column <-> value comparison into an `iceberg::Predicate`
+/// Converts a column <-> value comparison into an `iceberg::Predicate`.
 fn compare(
     left: &Arc<dyn PhysicalExpr>,
     op: Operator,
@@ -154,7 +154,7 @@ fn compare(
     }
 }
 
-/// Converts an InList into an `iceberg::Predicate`
+/// Converts an InList into an `iceberg::Predicate`.
 fn convert_in_list(in_list: &InListExpr) -> Option<Predicate> {
     // Dynamic filters only build IN lists, so we don't convert NOT IN.
     if in_list.negated() {
@@ -169,7 +169,7 @@ fn convert_in_list(in_list: &InListExpr) -> Option<Predicate> {
     let literals = in_list
         .list()
         .iter()
-        // We expect every value in the list to be a literal, i.e, x IN (1, 2, 3)
+        // We expect every value in the list to be a literal like x IN (1, 2, 3)
         // If it isn't, we can't convert this list, and bail early
         .map(literal_value)
         .collect::<Option<Vec<_>>>()?
@@ -182,12 +182,12 @@ fn convert_in_list(in_list: &InListExpr) -> Option<Predicate> {
     Some(Reference::new(column).is_in(literals))
 }
 
-/// Converts a multi-column InList into an `iceberg::Predicate`
+/// Converts a multi-column InList into an `iceberg::Predicate`.
 ///
 /// Hash joins on two or more columns build filters like `struct(a, b) IN ({1, 3}, {2, 4})`.
 ///
 /// Iceberg can't check pairs, so each column is checked on its own:
-/// `a IN (1, 2) AND b IN (3, 4)`. This can result in extra rows from  pairs like `{1, 4}`,
+/// `a IN (1, 2) AND b IN (3, 4)`. This can result in extra rows from pairs like `{1, 4}`,
 /// which is okay.
 ///
 /// A column with a NULL value is left out, because the join decides if NULL matches NULL.
