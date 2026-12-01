@@ -179,9 +179,7 @@ pub(crate) fn maybe_roundtrip_plan_to_sever_in_memory_dynamic_filter_relationshi
     task_ctx: &Arc<TaskContext>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let has_producers = !discover_dynamic_filter_producers(&plan)?.is_empty();
-    let has_consumers = !discover_dynamic_filter_consumers(&plan)?
-        .consumers
-        .is_empty();
+    let has_consumers = !discover_dynamic_filter_consumers(&plan)?.is_empty();
 
     if has_producers || has_consumers {
         roundtrip_pb(plan, task_ctx)
