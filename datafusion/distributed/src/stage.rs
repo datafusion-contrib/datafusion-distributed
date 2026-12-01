@@ -173,7 +173,7 @@ impl Stage {
                 &StatisticsArgs::new().with_partition(partition),
             ),
             Stage::Remote(remote) => {
-                let runtime_stats = match remote.runtime_stats.snapshot() {
+                let runtime_stats = match remote.runtime_stats.get() {
                     Some(runtime_stats) => runtime_stats,
                     None => Arc::new(Statistics::new_unknown(&schema)),
                 };
