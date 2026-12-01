@@ -86,7 +86,7 @@ HashJoinExec: on=[build.key = probe.key]
       consumer 2: original=[key], children=[telephone]       ───┘
 ```
 
-Directed flow (such as dynamic filters) combined with stage brackets:
+Directed flow downward (such as dynamic filters) combined with stage brackets:
 
 ```rust
 HashJoinExec: producers=[1]                         ┐───┐ // filter 1
@@ -98,4 +98,18 @@ HashJoinExec: producers=[1]                         ┐───┐ // filter 1
          └─ [Stage 1] NetworkShuffleExec            ┐   │  │
             └─ RepartitionExec: Hash([k2])          │   │  │
                └─ DataSourceExec: consumers=[1, 2]  ┘◀──┴──┘
+```
+
+Directed flow upward (such as `TaskMetrics` or `LoadInfo` reporting back to the coordinator):
+
+```rust
+DistributedExec                                    ◀──┬──┐ // collects TaskMetrics
+└─ SortPreservingMergeExec                            │  │
+   └─ [Stage 2] NetworkCoalesceExec                ┐  │  │
+      └─ SortExec                                  ├──┘  │ // Stage 2
+         └─ AggregateExec: FinalPartitioned        ┘     │
+            └─ [Stage 1] NetworkShuffleExec        ┐     │
+               └─ RepartitionExec: Hash([k])       │     │
+                  └─ AggregateExec: Partial        ├─────┘ // Stage 1
+                     └─ DataSourceExec: weather    ┘
 ```
