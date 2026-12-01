@@ -663,8 +663,12 @@ mod tests {
     use super::*;
     use crate::assert_snapshot;
     use crate::test_utils::plans::TestPlanBuilder;
-    use crate::{GeneratePlanDumpOptions, generate_plan_dump};
+    use crate::{
+        GeneratePlanDumpOptions, MinimalNodeDumpDisplay, NodeDumpDisplay, generate_plan_dump,
+    };
+    use datafusion::physical_plan::ExecutionPlan;
     use insta::with_settings;
+    use std::borrow::Cow;
 
     #[tokio::test]
     async fn single_node_plan() -> Result<()> {
@@ -1057,6 +1061,127 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn nodes_displayed_by_a_closure() -> Result<()> {
+        let query = r#"SELECT "MinTemp" FROM weather WHERE "Rainfall" > 5"#;
+        let plan = TestPlanBuilder::default()
+            .distributed_planner(false)
+            .physical_plan(query)
+            .await;
+
+        let opts = GeneratePlanDumpOptions::default()
+            .with_node_dump_display(|plan: &dyn ExecutionPlan| Ok(Some(plan.name().to_string())));
+        let dump = generate_plan_dump(&plan, opts)?;
+
+        let display = display_plan_dump(dump, DisplayPlanDumpOptions::default())?;
+        assert_snapshot!(display, @r"
+        FilterExec
+        └─ RepartitionExec
+           └─ DataSourceExec
+        ");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nodes_displayed_by_a_node_dump_display() -> Result<()> {
+        let query = r#"SELECT "MinTemp" FROM weather WHERE "Rainfall" > 5"#;
+        let plan = TestPlanBuilder::default()
+            .distributed_planner(false)
+            .physical_plan(query)
+            .await;
+
+        let opts = GeneratePlanDumpOptions::default().with_node_dump_display(RedactFilters);
+        let dump = generate_plan_dump(&plan, opts)?;
+
+        let display = display_plan_dump(dump, DisplayPlanDumpOptions::default())?;
+        assert_snapshot!(display, @r"
+        FilterExec: <redacted>
+        └─ RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+           └─ DataSourceExec: file_groups={3 groups}, projection=[MinTemp, Rainfall], file_type=parquet, predicate=Rainfall@2 > 5, pruning_predicate=Rainfall_null_count@1 != row_count@2 AND Rainfall_max@0 > 5, required_guarantees=[]
+        ");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn node_dump_displays_compose_with_front_priority() -> Result<()> {
+        let query = r#"SELECT "MinTemp" FROM weather WHERE "Rainfall" > 5"#;
+        let plan = TestPlanBuilder::default()
+            .distributed_planner(false)
+            .physical_plan(query)
+            .await;
+
+        let opts = GeneratePlanDumpOptions::default()
+            .with_node_dump_display(MinimalNodeDumpDisplay)
+            .with_node_dump_display(RedactFilters)
+            .with_node_dump_display(|plan: &dyn ExecutionPlan| {
+                Ok((plan.name() == "FilterExec").then(|| "FilterExec: custom".to_string()))
+            });
+        let dump = generate_plan_dump(&plan, opts)?;
+
+        let display = display_plan_dump(dump, DisplayPlanDumpOptions::default())?;
+        assert_snapshot!(display, @r"
+        FilterExec: custom
+        └─ RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+           └─ DataSourceExec: file_groups={3 groups}, file_type=parquet
+        ");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn minimal_node_dump_display_keeps_only_structure() -> Result<()> {
+        let query = r#"
+        SELECT a."RainToday", count(*) AS cnt
+        FROM weather a
+        JOIN weather b
+            ON a."RainToday" = b."RainToday" AND b."WindGustDir" != 'alice@corp.com'
+        WHERE a."WindGustDir" IN ('N', 'S') AND a."Rainfall" > 5
+        GROUP BY a."RainToday"
+        ORDER BY cnt DESC
+        LIMIT 3
+        "#;
+        let plan = TestPlanBuilder::default().physical_plan(query).await;
+
+        let opts =
+            GeneratePlanDumpOptions::default().with_node_dump_display(MinimalNodeDumpDisplay);
+        let dump = generate_plan_dump(&plan, opts)?;
+
+        let stages = display_plan_dump(dump.clone(), DisplayPlanDumpOptions::default())?;
+        let head = display_plan_dump(
+            dump.clone(),
+            DisplayPlanDumpOptions::default().with_stage_id(0),
+        )?;
+        let stage1 = display_plan_dump(dump, DisplayPlanDumpOptions::default().with_stage_id(1))?;
+        let combined = format!("{stages}\n{head}\n{stage1}");
+        assert_snapshot!(combined, @r"
+        DistributedExec
+        └─ Stage 1 (Coalesce) tasks=3 partitions=12
+
+        DistributedExec
+        └─ SortPreservingMergeExec: fetch=3
+           └─ ProjectionExec
+              └─ SortExec: TopK(fetch=3), preserve_partitioning=[true]
+                 └─ AggregateExec: mode=FinalPartitioned
+                    └─ RepartitionExec: partitioning=Hash(4), input_partitions=4
+                       └─ AggregateExec: mode=Partial
+                          └─ HashJoinExec: mode=CollectLeft, join_type=Inner
+                             ├─ CoalescePartitionsExec
+                             │  └─ [Stage 1] => NetworkCoalesceExec: output_partitions=12, input_tasks=3
+                             └─ FilterExec
+                                └─ RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                                   └─ DistributedLeafExec:
+                                      └─ t0: DataSourceExec: file_groups={3 groups}, file_type=parquet
+
+        Stage 1 (Coalesce) tasks=3 partitions=12
+        └─ FilterExec
+           └─ RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+              └─ DistributedLeafExec:
+                 ├─ t0: DataSourceExec: file_groups={3 groups}, file_type=parquet
+                 ├─ t1: DataSourceExec: file_groups={3 groups}, file_type=parquet
+                 └─ t2: DataSourceExec: file_groups={3 groups}, file_type=parquet
+        ");
+        Ok(())
+    }
+
     #[test]
     fn invalid_plan_dump() {
         let err = display_plan_dump("not a plan dump".to_string(), Default::default());
@@ -1104,4 +1229,13 @@ mod tests {
 
     /// Metrics computed from the estimated output of a stage.
     const ESTIMATES: &str = r"(estimated_output_bytes|stage_output_bytes_q_error|cpu_cost|memory_cost|network_cost)=[^\n]+";
+
+    /// Displays filters without their predicate, delegating every other node to the next display.
+    struct RedactFilters;
+
+    impl NodeDumpDisplay for RedactFilters {
+        fn display<'a>(&'a self, plan: &'a dyn ExecutionPlan) -> Result<Option<Cow<'a, str>>> {
+            Ok((plan.name() == "FilterExec").then_some(Cow::Borrowed("FilterExec: <redacted>")))
+        }
+    }
 }
