@@ -13,15 +13,25 @@ description: How to draw execution plans in code blocks, anywhere in this projec
 - **Short node lines:** the operator and the one detail that matters
   (`RepartitionExec: Hash([a.k])`), never full expressions or file lists.
 - **Explanations go after `//`,** to the right of the node they refer to:
-  `// <- stops, its input is pending`.
+  `// <- stops, its input is pending`. When a walk tracks a value per node (such as cardinality
+  scale factors), align the columns after `//`.
 - **Stages and the plan remainder are marked with brackets** on the right, aligned in one column:
   `┐`, `│`, `┘`, with the label on a middle line. The remainder is the part of the plan not in any
   stage yet.
+- **Cross-tree connections** (shared state or producer-to-consumer flow between specific,
+  non-contiguous nodes) use horizontal arms reaching out from *only* the participating lines:
+  `───┐` / `───┤` / `───┘` for shared state, or with arrowheads (`◀──┤` / `◀──┘`) for directed
+  flow. Unlike stage brackets (`┐ │ ┘`), the horizontal arms show which exact nodes participate
+  and which are skipped. Indent node-attached metadata under its node without `└─` so it doesn't
+  look like a child plan.
 - **Work still in progress goes in a side plan,** drawn below the main tree and headed by the
   placeholder node with what it's busy doing, while the main tree only shows the placeholder.
 - **Comparing two plans:** stack them, each under its own `// label` line, never side by side.
 - **Fences:** `rust` in markdown, Sphinx docs, PR descriptions and issues, for the coloring. In
   doc comments use `text`, because rustdoc compiles `rust` blocks as doctests.
+- **Not for runtime dataflow:** partition-wiring and streaming-layout diagrams (shuffle fanout,
+  broadcast cache indices, work-unit feeds) show tasks and streams rather than operator trees;
+  keep those as box/stream diagrams.
 
 One step of a walkthrough of how stages get formed:
 
@@ -61,4 +71,31 @@ SortPreservingMergeExec                                  ── // head stage
                      └─ [Stage 2] NetworkShuffleExec     ┐
                         └─ RepartitionExec: Hash([b.k])  │ // Stage 2
                            └─ DataSourceExec: b          ┘
+```
+
+Shared state across non-contiguous nodes:
+
+```rust
+HashJoinExec: on=[build.key = probe.key]
+│  producer: original=[key], children=[key]                 ────┐
+├─ DataSourceExec: build                                        │
+└─ UnionExec                                                    │ // shared inner
+   ├─ DataSourceExec: phone_number AS key                       │
+   │  consumer 1: original=[key], children=[phone_number]    ───┤
+   └─ DataSourceExec: telephone AS key                          │
+      consumer 2: original=[key], children=[telephone]       ───┘
+```
+
+Directed flow (such as dynamic filters) combined with stage brackets:
+
+```rust
+HashJoinExec: producers=[1]                         ┐───┐ // filter 1
+├─ DataSourceExec: dim_a                            ┘   │
+└─ [Stage 2] NetworkShuffleExec                     ┐   │
+   └─ RepartitionExec: Hash([k1])                   │   │
+      └─ HashJoinExec: producers=[2]                │───┼──┐ // filter 2
+         ├─ DataSourceExec: dim_b                   ┘   │  │
+         └─ [Stage 1] NetworkShuffleExec            ┐   │  │
+            └─ RepartitionExec: Hash([k2])          │   │  │
+               └─ DataSourceExec: consumers=[1, 2]  ┘◀──┴──┘
 ```
