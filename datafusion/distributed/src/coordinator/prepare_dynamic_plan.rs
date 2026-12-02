@@ -1,4 +1,4 @@
-use crate::common::{TreeNodeExt, element_wise_sum, vec_avg_reduce, vec_div, vec_mul};
+use crate::common::TreeNodeExt;
 use crate::coordinator::distributed::PreparedPlan;
 use crate::coordinator::query_coordinator::QueryCoordinator;
 use crate::distributed_planner::{
@@ -7,28 +7,24 @@ use crate::distributed_planner::{
 };
 use crate::execution_plans::SamplerExec;
 use crate::stage::{LocalStage, RemoteStage};
+use crate::statistics::SamplingTopology;
 use crate::{
-    BytesCounterMetric, CoordinatorToWorkerMsg, LoadInfo, MaxGaugeMetric, NetworkBoundaryExt,
-    NetworkCoalesceExec, Stage, TaskCountAnnotation,
+    BytesCounterMetric, CoordinatorToWorkerMsg, NetworkBoundaryExt, NetworkCoalesceExec,
+    RuntimeStatistics, Stage, TaskCountAnnotation,
 };
 use async_trait::async_trait;
 use dashmap::DashMap;
-use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, exec_err, plan_err};
-use datafusion::physical_plan::metrics::MetricsSet;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::{
-    ColumnStatistics, ExecutionPlan, ExecutionPlanProperties, Statistics, StatisticsArgs,
-    StatisticsContext,
+    ExecutionPlan, ExecutionPlanProperties, StatisticsArgs, StatisticsContext,
 };
-use futures::{Stream, StreamExt};
+use futures::future::try_join_all;
 use std::any::TypeId;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
-
-/// Stage metric with the bytes a stage is estimated to return, from sampling its output.
-pub(crate) const ESTIMATED_OUTPUT_BYTES_METRIC: &str = "estimated_output_bytes";
 
 pub(super) async fn prepare_dynamic_plan(
     query_coordinator: &Arc<QueryCoordinator>,
@@ -65,7 +61,9 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
         nb_type: TypeId,
         nb_ctx: &'a InjectNetworkBoundaryContext<'a>,
     ) -> Result<NetworkBoundaryBuilderResult> {
-        let mut metrics = MetricsSet::new();
+        let metrics = ExecutionPlanMetricsSet::default();
+
+        all_remote_stages_below_sampled(&input_stage.plan).await?;
 
         // At this point, input_stage.plan has two kind of leaf nodes:
         // - The ones that naturally do not read from any children, like DataSourceExec
@@ -78,15 +76,15 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
         // - Network boundaries contain statistics collected from runtime information, gathered
         //   by the SamplerExec injected by this same function.
         let cost = calculate_cost(&input_stage.plan)?;
-        metrics.push(BytesCounterMetric::new_metric(
+        metrics.register(BytesCounterMetric::new_metric(
             "cpu_cost",
             *cost.cpu.get_value().unwrap_or(&0),
         ));
-        metrics.push(BytesCounterMetric::new_metric(
+        metrics.register(BytesCounterMetric::new_metric(
             "memory_cost",
             *cost.memory.get_value().unwrap_or(&0),
         ));
-        metrics.push(BytesCounterMetric::new_metric(
+        metrics.register(BytesCounterMetric::new_metric(
             "network_cost",
             *cost.network.get_value().unwrap_or(&0),
         ));
@@ -134,23 +132,23 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
         }
         stage_coordinator.seal_dynamic_filter_stage()?;
 
-        let (stats, consumer_tc) = if nb_type == TypeId::of::<NetworkCoalesceExec>() {
-            (None, TaskCountAnnotation::exact(NonZeroUsize::MIN, 0.0))
-        } else {
-            let (stats, new_metrics) = gather_runtime_statistics(
-                load_info_rxs,
-                &input_stage.plan,
+        let mut runtime_stats = RuntimeStatistics::default();
+
+        if nb_type != TypeId::of::<NetworkCoalesceExec>() {
+            runtime_stats.start_sampling(
+                futures::stream::select_all(load_info_rxs),
+                SamplingTopology {
+                    n_cols: input_stage.plan.schema().fields.len(),
+                    partition_count: match find_sampler(&input_stage.plan) {
+                        Some(sampler) => sampler.properties().partitioning.partition_count(),
+                        None => return plan_err!("Could not find recently inserted sampler"),
+                    },
+                    task_count: input_stage.tasks,
+                },
+                estimated_driver_path_leaf_rows(&input_stage.plan),
                 nb_ctx.d_cfg.dynamic_bytes_ready_sample_percentage,
-            )
-            .await?;
-            metrics.extend(new_metrics);
-            // returning Desired(0) here is our way to tell the planner that we don't care
-            // about the task count assigned to the network boundary in the consumer stage,
-            // and we don't want it to affect other task count decisions. A 0.0 hint does
-            // not mask smaller fractional values via max-merge, and does not inflate
-            // UNION sums when this boundary sits under a child of a
-            // ChildrenIsolatorUnionExec.
-            (Some(Arc::new(stats)), TaskCountAnnotation::soft(0.0))
+                metrics.clone(),
+            )?
         };
 
         // Capture the output partitioning of the (rescaled, sampler-wrapped) input plan
@@ -160,12 +158,21 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
         self.plans_for_viz
             .insert(input_stage.num, input_stage.plan, metrics);
         Ok(NetworkBoundaryBuilderResult {
-            consumer_task_count: consumer_tc,
+            consumer_task_count: match nb_type == TypeId::of::<NetworkCoalesceExec>() {
+                true => TaskCountAnnotation::exact(NonZeroUsize::MIN, 0.0),
+                // returning Desired(0) here is our way to tell the planner that we don't care
+                // about the task count assigned to the network boundary in the consumer stage,
+                // and we don't want it to affect other task count decisions. A 0.0 hint does
+                // not mask smaller fractional values via max-merge, and does not inflate
+                // UNION sums when this boundary sits under a child of a
+                // ChildrenIsolatorUnionExec.
+                false => TaskCountAnnotation::soft(0.0),
+            },
             input_stage: Stage::Remote(RemoteStage {
                 query_id: input_stage.query_id,
                 num: input_stage.num,
                 workers,
-                runtime_stats: stats,
+                runtime_stats: Arc::new(runtime_stats),
             }),
             input_properties,
         })
@@ -184,11 +191,16 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
 /// visualization purposes.
 #[derive(Default)]
 struct PlanReconstructor {
-    stage_map: DashMap<usize, (Arc<dyn ExecutionPlan>, MetricsSet)>,
+    stage_map: DashMap<usize, (Arc<dyn ExecutionPlan>, ExecutionPlanMetricsSet)>,
 }
 
 impl PlanReconstructor {
-    fn insert(&self, stage: usize, plan: Arc<dyn ExecutionPlan>, metrics_set: MetricsSet) {
+    fn insert(
+        &self,
+        stage: usize,
+        plan: Arc<dyn ExecutionPlan>,
+        metrics_set: ExecutionPlanMetricsSet,
+    ) {
         self.stage_map.insert(stage, (plan, metrics_set));
     }
 
@@ -214,156 +226,13 @@ impl PlanReconstructor {
                 num: input_stage.num(),
                 plan: plan_for_viz,
                 tasks: input_stage.task_count(),
-                metrics_set,
+                metrics_set: metrics_set.clone_inner(),
             }))?;
 
             Ok(Transformed::yes(nb))
         })?;
         Ok(reconstructed.data)
     }
-}
-
-/// Estimates the bytes per second flowing through a stage by reading sample information.
-async fn gather_runtime_statistics(
-    per_task_load_info_stream: Vec<impl Stream<Item = LoadInfo> + Unpin>,
-    plan: &Arc<dyn ExecutionPlan>,
-    // Fraction of partitions with non-zero sampled bytes that need to report before considering
-    // that there's enough samples collected to make a final decision.
-    bytes_ready_sample_percentage: f64,
-) -> Result<(Statistics, MetricsSet)> {
-    /// If the leaf nodes in the provided `plan` do not provide any row count estimation, there's
-    /// no way for us here to estimate the % of completion of the stage during sampling. This is
-    /// the default % of completion for those cases.
-    const FALLBACK_PCT_COMPLETION: f32 = 0.2;
-
-    let mut new_metrics = MetricsSet::new();
-    let Some(sampler) = find_sampler(plan) else {
-        return plan_err!("Missing SamplerExec while gathering load report");
-    };
-    let n_cols = sampler.schema().fields.len();
-
-    fn apply_pct(value: usize, pct: f64) -> usize {
-        (value as f64 * pct).round() as usize
-    }
-
-    let partitions_per_task = sampler.partition_samplers.len();
-    let task_count = per_task_load_info_stream.len();
-    let total_partitions = partitions_per_task * task_count;
-
-    let mut partitions_with_bytes_ready_done = 0;
-    let mut partitions_done = 0;
-    let mut partitions_reached_eos = 0;
-    let mut rows_ready = 0;
-    let mut rows_pulled_from_leaves = 0;
-    let mut per_col_bytes_ready = vec![0usize; n_cols];
-
-    let mut ndv_pct = vec![];
-    let mut null_pct = vec![];
-
-    let mut load_info_stream = futures::stream::select_all(per_task_load_info_stream);
-    while let Some(load_info) = load_info_stream.next().await {
-        rows_ready += load_info.rows_ready;
-        rows_pulled_from_leaves += load_info.rows_pulled_from_leaf;
-        per_col_bytes_ready =
-            element_wise_sum(per_col_bytes_ready, &load_info.per_column_bytes_ready)?;
-        ndv_pct.push(load_info.per_column_ndv_percentage);
-        null_pct.push(load_info.per_column_null_percentage);
-
-        partitions_with_bytes_ready_done +=
-            load_info.per_column_bytes_ready.iter().any(|v| *v > 0) as usize;
-        partitions_reached_eos += load_info.reached_eos as usize;
-        partitions_done += 1;
-
-        // Short circuit if we collected enough bytes_ready measurements.
-        if partitions_with_bytes_ready_done
-            >= apply_pct(total_partitions, bytes_ready_sample_percentage).max(1)
-        {
-            break;
-        }
-
-        // Short circuit if there are no further partitions remaining to sample from.
-        if partitions_done == total_partitions {
-            break;
-        }
-    }
-
-    if partitions_done == 0 {
-        return Ok((zero_stats(plan.schema().fields.len()), new_metrics));
-    }
-
-    let per_col_bytes_ready = vec_div(
-        vec_mul(per_col_bytes_ready, total_partitions),
-        partitions_done,
-    );
-    let rows_ready = rows_ready * total_partitions / partitions_done;
-    let rows_pulled_from_leaves = rows_pulled_from_leaves * total_partitions / partitions_done;
-
-    let estimated_pct_sampled = if partitions_reached_eos == partitions_done {
-        // Every sampled partition's stream reached end-of-stream, so `rows_ready` /
-        // `per_col_bytes_ready` are the partitions' final output rather than a partial snapshot —
-        // the stage is fully sampled. This is the reliable "done" signal, and it correctly covers
-        // legitimately-empty stages (which would otherwise report `rows_pulled_from_leaves == 0` and
-        // make the completion fraction 0, blowing up the `ready / fraction` extrapolation below).
-        1.0
-    } else if let Some(estimated_driver_path_leaf_rows) = estimated_driver_path_leaf_rows(plan)
-        && rows_pulled_from_leaves > 0
-    {
-        // The stage is still producing. Estimate how far along it is from the fraction of the
-        // driver-path leaf rows consumed so far.
-        (rows_pulled_from_leaves as f32 / estimated_driver_path_leaf_rows.max(1) as f32).min(1.0)
-    } else {
-        // We can't measure progress (no leaf-row estimate, or nothing pulled from the leaves
-        // yet even though we're not at EOS): fall back rather than dividing by ~0.
-        FALLBACK_PCT_COMPLETION
-    };
-
-    new_metrics.push(MaxGaugeMetric::new_metric(
-        "estimated_pct_sampled",
-        (estimated_pct_sampled * 100.) as usize,
-    ));
-
-    let total_num_rows = (rows_ready as f32 / estimated_pct_sampled) as usize;
-
-    if total_num_rows == 0 {
-        return Ok((zero_stats(n_cols), new_metrics));
-    }
-
-    let per_col_byte_size = vec_mul(per_col_bytes_ready, 1. / estimated_pct_sampled);
-    let total_byte_size: usize = per_col_byte_size.iter().sum();
-
-    new_metrics.push(BytesCounterMetric::new_metric(
-        ESTIMATED_OUTPUT_BYTES_METRIC,
-        total_byte_size,
-    ));
-
-    let ndv_pct = vec_avg_reduce(ndv_pct)?;
-    if ndv_pct.len() != n_cols {
-        return plan_err!("Expected {n_cols} ndv values, but got {}", ndv_pct.len());
-    }
-    let null_pct = vec_avg_reduce(null_pct)?;
-    if null_pct.len() != n_cols {
-        return plan_err!("Expected {n_cols} null values, but got {}", null_pct.len());
-    }
-
-    let stats = Statistics {
-        num_rows: Precision::Inexact(total_num_rows),
-        total_byte_size: Precision::Inexact(total_byte_size),
-        column_statistics: ndv_pct
-            .into_iter()
-            .zip(null_pct)
-            .zip(per_col_byte_size)
-            .map(|((ndv, null), col_bytes)| ColumnStatistics {
-                null_count: Precision::Inexact((null * total_num_rows as f32) as usize),
-                distinct_count: Precision::Inexact((ndv * total_num_rows as f32) as usize),
-                byte_size: Precision::Inexact(col_bytes),
-                max_value: Precision::Absent,
-                min_value: Precision::Absent,
-                sum_value: Precision::Absent,
-            })
-            .collect(),
-    };
-
-    Ok((stats, new_metrics))
 }
 
 fn estimated_driver_path_leaf_rows(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
@@ -397,19 +266,22 @@ fn find_sampler(plan: &Arc<dyn ExecutionPlan>) -> Option<&SamplerExec> {
     sampler
 }
 
-fn zero_stats(n_cols: usize) -> Statistics {
-    Statistics {
-        num_rows: Precision::Exact(0),
-        total_byte_size: Precision::Exact(0),
-        column_statistics: (0..n_cols)
-            .map(|_| ColumnStatistics {
-                null_count: Precision::Exact(0),
-                max_value: Precision::Absent,
-                min_value: Precision::Absent,
-                sum_value: Precision::Absent,
-                distinct_count: Precision::Exact(0),
-                byte_size: Precision::Exact(0),
-            })
-            .collect(),
-    }
+pub(crate) async fn all_remote_stages_below_sampled(plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
+    let mut futures = vec![];
+    let _ = plan.apply(|plan| {
+        let Some(nb) = plan.as_network_boundary() else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let Stage::Remote(remote) = nb.input_stage() else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        // Coalesce stages are never sampled, so their statistics never resolve.
+        if plan.is::<NetworkCoalesceExec>() {
+            return Ok(TreeNodeRecursion::Continue);
+        }
+        futures.push(remote.runtime_stats.resolved());
+        Ok(TreeNodeRecursion::Continue)
+    });
+    try_join_all(futures).await?;
+    Ok(())
 }

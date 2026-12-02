@@ -249,7 +249,7 @@ mod tests {
     use super::*;
     use crate::grpc::DefaultChannelResolver;
     use crate::worker::test_utils::worker_handles::TcpWorkerHandle;
-    use crate::{DistributedConfig, DistributedExt};
+    use crate::{DistributedConfig, DistributedExt, RuntimeStatistics};
     use datafusion::arrow::array::Int32Array;
     use datafusion::prelude::SessionContext;
     use std::time::Duration;
@@ -363,7 +363,7 @@ mod tests {
                 query_id,
                 num: 0,
                 workers: vec![worker.url.clone()],
-                runtime_stats: None,
+                runtime_stats: Arc::new(RuntimeStatistics::default()),
             };
             Ok(Self {
                 pool: WorkerConnectionPool::new(1),
