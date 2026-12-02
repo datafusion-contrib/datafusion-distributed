@@ -97,7 +97,8 @@ Read the relevant contributor guide before starting work in these areas:
 - Tests: `docs/source/contributor-guide/03-tests.md`
 - Performance and benchmark changes:
   `docs/source/contributor-guide/04-benchmarks.md`
-- Running, comparing or profiling benchmarks: `.agents/skills/benchmark/SKILL.md`
+- Running or comparing benchmarks: `.agents/skills/benchmark/SKILL.md`
+- Recording and reading CPU profiles: `.agents/skills/samply-profiling/SKILL.md`
 - Inspecting executed plans and comparing them (`dfd plan`): `.agents/skills/plan-dump/SKILL.md`
 - Linking upstream DataFusion/arrow-rs source to debug or fix them:
   `.agents/skills/upstream-source/SKILL.md`
