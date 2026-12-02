@@ -14,6 +14,7 @@ use crate::{
 use async_trait::async_trait;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{HashMap, JoinType, Result, internal_err, plan_err};
+use datafusion::error::DataFusionError;
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
@@ -26,6 +27,7 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, PlanProperties, ReplaceChildrenOptions,
 };
 use datafusion::prelude::SessionConfig;
+use futures::future::try_join_all;
 use std::any::TypeId;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
@@ -157,6 +159,7 @@ pub(crate) async fn inject_network_boundaries(
         query_id: Uuid::new_v4(),
         stage_id: &AtomicUsize::new(1),
     };
+    assign_user_defined_task_counts(&plan, &ctx).await?;
 
     _inject_network_boundaries(plan, None, &ctx).await
 }
@@ -216,6 +219,15 @@ impl<'a> InjectNetworkBoundaryContext<'a> {
         Ok(*task_count)
     }
 
+    pub(crate) fn task_count_opt(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+    ) -> Option<TaskCountAnnotation> {
+        let lock = self.task_counts.lock().expect("task counts mutex poisoned");
+        let (task_count, _) = lock.get(&plan_ptr_key(plan))?;
+        Some(*task_count)
+    }
+
     fn fetch_add_stage_id(&self) -> usize {
         self.stage_id.fetch_add(1, Ordering::Acquire)
     }
@@ -225,6 +237,32 @@ impl<'a> InjectNetworkBoundaryContext<'a> {
 /// so casting it to `usize` is safe and makes the key `Send + Sync`.
 fn plan_ptr_key(plan: &Arc<dyn ExecutionPlan>) -> usize {
     Arc::as_ptr(plan) as *const () as usize
+}
+
+async fn assign_user_defined_task_counts(
+    plan: &Arc<dyn ExecutionPlan>,
+    nb_ctx: &InjectNetworkBoundaryContext<'_>,
+) -> Result<()> {
+    let mut futures = vec![];
+    plan.apply(|plan| {
+        futures.push(async {
+            let ev = DesiredTaskCountEvent {
+                plan,
+                session_config: nb_ctx.cfg,
+            };
+            if let Some(tc) = DesiredTaskCountHandlers::handle(ev)
+                .await
+                .transpose()?
+                .map(|v| v.task_count)
+            {
+                nb_ctx.set_task_count(ev.plan, tc);
+            }
+            Ok::<_, DataFusionError>(())
+        });
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+
+    try_join_all(futures).await.map(|_| ())
 }
 
 /// WARNING: every return statement in this function must funnel through
@@ -255,13 +293,10 @@ async fn _inject_network_boundaries(
     };
 
     let mut task_count = if plan.children().is_empty() {
-        // This is a leaf node, maybe a DataSourceExec, or maybe something else custom from the user.
-        // If we could not determine how many tasks this leaf node should run on, we need to assume
-        // it cannot be distributed and use just 1 task.
-        DesiredTaskCountHandlers::handle(ev)
-            .await
-            .transpose()?
-            .map(|v| v.task_count)
+        // Task counts for leaf nodes where already set by [assign_leaf_task_counts] as a prior
+        // step to network boundary injection.
+        nb_ctx
+            .task_count_opt(ev.plan)
             .unwrap_or(TaskCountAnnotation::exact(NonZeroUsize::MIN, 0.0))
     } else if plan.is::<ChildrenIsolatorUnionExec>() {
         // In ChildrenIsolatorUnionExec, load estimates are summed because all the children are
@@ -336,10 +371,8 @@ async fn _inject_network_boundaries(
         }
         task_count
     } else {
-        let mut task_count = DesiredTaskCountHandlers::handle(ev)
-            .await
-            .transpose()?
-            .map(|v| v.task_count)
+        let mut task_count = nb_ctx
+            .task_count_opt(ev.plan)
             .unwrap_or(TaskCountAnnotation::soft(0.0));
         for processed_child in &processed_children {
             task_count = task_count.merge(nb_ctx.task_count(processed_child)?)?
@@ -1669,6 +1702,10 @@ mod tests {
             stage_id: &AtomicUsize::new(1),
             nb_builder: &CardinalityBasedNetworkBoundaryBuilder,
         };
+
+        assign_user_defined_task_counts(&plan, &network_boundaries_ctx)
+            .await
+            .expect("failed to assign user defined task counts");
 
         let annotated = _inject_network_boundaries(plan, None, &network_boundaries_ctx)
             .await
