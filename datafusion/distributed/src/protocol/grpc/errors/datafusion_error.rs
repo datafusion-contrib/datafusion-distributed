@@ -5,23 +5,62 @@ use super::parquet_error::ParquetErrorProto;
 use super::parser_error::ParserErrorProto;
 use super::schema_error::SchemaErrorProto;
 use super::tonic_status::TonicStatusProto;
+use bytes::{Buf, BufMut};
 use datafusion::common::{DataFusionError, Diagnostic};
 #[cfg(feature = "sql")]
 use datafusion::logical_expr::sqlparser::parser::ParserError;
+use prost::encoding::{DecodeContext, WireType, skip_field, string};
+use prost::{DecodeError, Message};
 use std::error::Error;
 use std::sync::Arc;
 use tonic::Status;
 
-#[derive(Clone, PartialEq, ::prost::Message)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DataFusionErrorProto {
-    #[prost(
-        oneof = "DataFusionErrorInnerProto",
-        tags = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19"
-    )]
     pub inner: Option<DataFusionErrorInnerProto>,
-    // Keep the External string in `inner` so older peers can still read the error.
-    #[prost(message, optional, tag = "20")]
-    pub external_status: Option<TonicStatusProto>,
+}
+
+impl Message for DataFusionErrorProto {
+    fn encode_raw(&self, buf: &mut impl BufMut) {
+        if let Some(DataFusionErrorInnerProto::ExternalStatus(status)) = &self.inner {
+            // Old readers keep tag 14 and skip tag 20. New readers select the last
+            // recognized oneof field, so the typed status must follow its fallback.
+            string::encode(14, &status.legacy_message(), buf);
+        }
+        if let Some(inner) = &self.inner {
+            inner.encode(buf);
+        }
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: WireType,
+        buf: &mut impl Buf,
+        ctx: DecodeContext,
+    ) -> Result<(), DecodeError> {
+        match tag {
+            1..=20 => DataFusionErrorInnerProto::merge(&mut self.inner, tag, wire_type, buf, ctx),
+            _ => skip_field(wire_type, tag, buf, ctx),
+        }
+    }
+
+    fn encoded_len(&self) -> usize {
+        let Some(inner) = &self.inner else {
+            return 0;
+        };
+        let fallback_len = match inner {
+            DataFusionErrorInnerProto::ExternalStatus(status) => {
+                string::encoded_len(14, &status.legacy_message())
+            }
+            _ => 0,
+        };
+        fallback_len + inner.encoded_len()
+    }
+
+    fn clear(&mut self) {
+        self.inner = None;
+    }
 }
 
 #[derive(Clone, PartialEq, prost::Oneof)]
@@ -64,6 +103,8 @@ pub enum DataFusionErrorInnerProto {
     Collection(DataFusionCollectionErrorProto),
     #[prost(message, boxed, tag = "19")]
     Shared(Box<DataFusionErrorProto>),
+    #[prost(message, tag = "20")]
+    ExternalStatus(TonicStatusProto),
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -90,7 +131,6 @@ pub struct DataFusionCollectionErrorProto {
 
 impl DataFusionErrorProto {
     pub fn from_datafusion_error(err: &DataFusionError) -> Self {
-        let mut external_status = None;
         let inner = match err {
             DataFusionError::ArrowError(err, msg) => DataFusionErrorInnerProto::ArrowError(
                 ArrowErrorProto::from_arrow_error(err, msg.as_ref()),
@@ -131,10 +171,11 @@ impl DataFusionErrorProto {
                 DataFusionErrorInnerProto::ResourceExhausted(msg.clone())
             }
             DataFusionError::External(err) => {
-                external_status = err
-                    .downcast_ref::<Status>()
-                    .map(TonicStatusProto::from_status);
-                DataFusionErrorInnerProto::External(err.to_string())
+                if let Some(status) = err.downcast_ref::<Status>() {
+                    DataFusionErrorInnerProto::ExternalStatus(TonicStatusProto::from_status(status))
+                } else {
+                    DataFusionErrorInnerProto::External(err.to_string())
+                }
             }
             DataFusionError::Context(ctx, err) => {
                 DataFusionErrorInnerProto::Context(DataFusionContextErrorProto {
@@ -163,10 +204,7 @@ impl DataFusionErrorProto {
             )),
             DataFusionError::Ffi(err) => DataFusionErrorInnerProto::External(err.clone()),
         };
-        Self {
-            inner: Some(inner),
-            external_status,
-        }
+        Self { inner: Some(inner) }
     }
 
     pub fn to_datafusion_err(&self) -> DataFusionError {
@@ -239,17 +277,14 @@ impl DataFusionErrorProto {
                 DataFusionError::ResourcesExhausted(msg.clone())
             }
             DataFusionErrorInnerProto::External(generic) => {
-                if let Some(status) = &self.external_status {
-                    match status.to_status() {
-                        Ok(status) => DataFusionError::External(Box::new(status)),
-                        Err(err) => err,
-                    }
-                } else {
-                    DataFusionError::External(Box::new(DistributedDataFusionGenericError {
-                        message: generic.clone(),
-                    }))
-                }
+                DataFusionError::External(Box::new(DistributedDataFusionGenericError {
+                    message: generic.clone(),
+                }))
             }
+            DataFusionErrorInnerProto::ExternalStatus(status) => match status.to_status() {
+                Ok(status) => DataFusionError::External(Box::new(status)),
+                Err(err) => err,
+            },
             DataFusionErrorInnerProto::Context(err) => DataFusionError::Context(
                 err.ctx.clone(),
                 Box::new(err.err.as_ref().map(|v| v.to_datafusion_err()).unwrap_or(
