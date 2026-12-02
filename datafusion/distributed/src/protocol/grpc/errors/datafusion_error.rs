@@ -4,17 +4,19 @@ use super::objectstore_error::ObjectStoreErrorProto;
 use super::parquet_error::ParquetErrorProto;
 use super::parser_error::ParserErrorProto;
 use super::schema_error::SchemaErrorProto;
+use super::tonic_status::TonicStatusProto;
 use datafusion::common::{DataFusionError, Diagnostic};
 #[cfg(feature = "sql")]
 use datafusion::logical_expr::sqlparser::parser::ParserError;
 use std::error::Error;
 use std::sync::Arc;
+use tonic::Status;
 
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DataFusionErrorProto {
     #[prost(
         oneof = "DataFusionErrorInnerProto",
-        tags = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19"
+        tags = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20"
     )]
     pub inner: Option<DataFusionErrorInnerProto>,
 }
@@ -59,6 +61,8 @@ pub enum DataFusionErrorInnerProto {
     Collection(DataFusionCollectionErrorProto),
     #[prost(message, boxed, tag = "19")]
     Shared(Box<DataFusionErrorProto>),
+    #[prost(message, tag = "20")]
+    ExternalStatus(TonicStatusProto),
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -141,7 +145,11 @@ impl DataFusionErrorProto {
                 inner: Some(DataFusionErrorInnerProto::ResourceExhausted(msg.clone())),
             },
             DataFusionError::External(err) => DataFusionErrorProto {
-                inner: Some(DataFusionErrorInnerProto::External(err.to_string())),
+                inner: Some(if let Some(status) = err.downcast_ref::<Status>() {
+                    DataFusionErrorInnerProto::ExternalStatus(TonicStatusProto::from_status(status))
+                } else {
+                    DataFusionErrorInnerProto::External(err.to_string())
+                }),
             },
             DataFusionError::Context(ctx, err) => DataFusionErrorProto {
                 inner: Some(DataFusionErrorInnerProto::Context(
@@ -256,6 +264,10 @@ impl DataFusionErrorProto {
                     message: generic.clone(),
                 }))
             }
+            DataFusionErrorInnerProto::ExternalStatus(status) => match status.to_status() {
+                Ok(status) => DataFusionError::External(Box::new(status)),
+                Err(err) => err,
+            },
             DataFusionErrorInnerProto::Context(err) => DataFusionError::Context(
                 err.ctx.clone(),
                 Box::new(err.err.as_ref().map(|v| v.to_datafusion_err()).unwrap_or(

@@ -87,6 +87,34 @@ ends, the worker sends any final reports and releases its cached plan and sessio
 context. Partition streams and task contexts already returned to consumers keep
 their own references until their owners release them.
 
+## Worker errors
+
+Worker failures are returned to the coordinator as `DataFusionError`s. To preserve
+a gRPC error's classification across workers, put a `tonic::Status` directly in
+`DataFusionError::External`:
+
+```rust
+let error = DataFusionError::External(Box::new(tonic::Status::unavailable(
+    "data source temporarily unavailable",
+)));
+```
+
+The coordinator can downcast the external error back to `tonic::Status` and read
+its code, message, binary details, and metadata:
+
+```rust
+if let DataFusionError::External(external) = error.find_root()
+    && let Some(status) = external.downcast_ref::<tonic::Status>()
+{
+    let code = status.code();
+}
+```
+
+Use the status's details or metadata to carry application-specific information.
+Other external error types, including application error wrappers around a status,
+are returned as generic errors containing their display message. A status's
+`source()` chain is not serialized.
+
 ## Spawning strategies
 
 Because a worker is just a Tonic service, you have some freedom in where it runs.
