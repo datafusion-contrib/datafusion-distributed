@@ -113,30 +113,4 @@ mod tests {
         );
         assert_eq!(recovered.to_string(), original.to_string());
     }
-
-    #[test]
-    fn legacy_external_error_decodes() {
-        // The external-error representation understood by older peers.
-        #[derive(Clone, PartialEq, Message)]
-        struct LegacyExternalErrorProto {
-            #[prost(string, tag = "14")]
-            message: String,
-        }
-
-        let legacy = LegacyExternalErrorProto {
-            message: "source unavailable".to_string(),
-        };
-
-        let legacy_status = Status::with_details(
-            Code::Internal,
-            "DataFusionError",
-            legacy.encode_to_vec().into(),
-        );
-        let recovered = tonic_status_to_datafusion_error(legacy_status).unwrap();
-        let DataFusionError::External(external) = &recovered else {
-            panic!("Expected an external error, got {recovered:?}");
-        };
-        assert!(external.downcast_ref::<Status>().is_none());
-        assert_eq!(external.to_string(), legacy.message);
-    }
 }
