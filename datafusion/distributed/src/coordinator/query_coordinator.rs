@@ -6,14 +6,12 @@ use crate::coordinator::Store;
 use crate::coordinator::latency_metric::LatencyMetric;
 use crate::coordinator::spawner::Spawner;
 use crate::dynamic_filtering::{
-    dynamic_filter_remote_producer_ids, is_local_dynamic_filtering_enabled,
-    is_remote_dynamic_filtering_enabled,
+    is_local_dynamic_filtering_enabled, is_remote_dynamic_filtering_enabled,
     maybe_roundtrip_plan_to_sever_in_memory_dynamic_filter_relationships,
 };
 use crate::events::{RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandlers};
 use crate::execution_plans::{ChildrenIsolatorUnionExec, DistributedLeafExec};
 use crate::passthrough_headers::get_passthrough_headers;
-use crate::stage::LocalStage;
 use crate::work_unit_feed::WorkUnitFeedRegistry;
 use crate::work_unit_feed::{build_work_unit_batch_msg, set_work_unit_send_time};
 use crate::{
@@ -25,11 +23,12 @@ use crate::{
 use async_trait::async_trait;
 use datafusion::common::instant::Instant;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
-use datafusion::common::{DataFusionError, exec_datafusion_err, internal_err};
-use datafusion::common::{Result, internal_datafusion_err};
+use datafusion::common::{
+    DataFusionError, HashSet, Result, exec_datafusion_err, internal_datafusion_err, internal_err,
+};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr_common::metrics::{ExecutionPlanMetricsSet, Label, MetricBuilder};
-use datafusion::physical_plan::metrics::Count;
+use datafusion::physical_plan::metrics::{Count, Gauge};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions};
@@ -90,12 +89,18 @@ impl QueryCoordinator {
 
     /// Builds a new [StageCoordinator] that will manage coordinator-worker connections for the given
     /// stage.
-    pub(super) fn stage_coordinator<'a>(&'a self, stage: &'a LocalStage) -> StageCoordinator<'a> {
+    pub(super) fn stage_coordinator<'a>(
+        &'a self,
+        plan: &'a Arc<dyn ExecutionPlan>,
+        query_id: Uuid,
+        stage_id: usize,
+        task_count: usize,
+    ) -> StageCoordinator<'a> {
         StageCoordinator {
-            plan: &stage.plan,
-            query_id: stage.query_id,
-            stage_id: stage.num,
-            task_count: stage.tasks,
+            plan,
+            query_id,
+            stage_id,
+            task_count,
             task_ctx: &self.task_ctx,
             metrics_set: &self.metrics,
             metrics: &self.coordinator_to_worker_metrics,
@@ -189,7 +194,6 @@ impl<'a> StageCoordinator<'a> {
         let TaskSpecializedPlan {
             plan: task_specialized_plan,
             work_unit_feed_declarations,
-            dynamic_filter_remote_producer_ids,
         } = self.task_specialized_plan(task_i)?;
 
         let task_key = TaskKey {
@@ -198,10 +202,13 @@ impl<'a> StageCoordinator<'a> {
             task_number: task_i,
         };
 
-        if is_remote_dynamic_filtering_enabled(session_config)? {
-            self.dynamic_filter_registry
-                .register_task(&task_specialized_plan, task_key)?;
-        }
+        let dynamic_filter_remote_producer_ids =
+            if is_remote_dynamic_filtering_enabled(session_config)? {
+                self.dynamic_filter_registry
+                    .register_task(&task_specialized_plan, task_key)?
+            } else {
+                vec![]
+            };
 
         let mut headers = get_config_extension_propagation_headers(session_config)?;
         headers.extend(get_passthrough_headers(session_config));
@@ -269,6 +276,7 @@ impl<'a> StageCoordinator<'a> {
 
             let mut worker_to_coordinator_stream = match routing_response_opt {
                 Some(Ok(v)) => {
+                    metrics.record_worker(&v.url);
                     _ = worker_url_tx.send(Ok(v.url));
                     v.worker_to_coordinator_stream
                 }
@@ -423,7 +431,6 @@ impl<'a> StageCoordinator<'a> {
             .get_extension::<WorkUnitFeedRegistry>()
             .unwrap_or_default();
         let dynamic_filtering_enabled = is_local_dynamic_filtering_enabled(session_config);
-        let remote_dynamic_filtering_enabled = is_remote_dynamic_filtering_enabled(session_config)?;
 
         let mut work_unit_feed_declarations = vec![];
         let d_ctx = DistributedTaskContext {
@@ -481,16 +488,9 @@ impl<'a> StageCoordinator<'a> {
         } else {
             transformed.data
         };
-        let dynamic_filter_remote_producer_ids =
-            if dynamic_filtering_enabled && remote_dynamic_filtering_enabled {
-                dynamic_filter_remote_producer_ids(&plan)?
-            } else {
-                vec![]
-            };
         Ok(TaskSpecializedPlan {
             plan,
             work_unit_feed_declarations,
-            dynamic_filter_remote_producer_ids,
         })
     }
 }
@@ -517,7 +517,6 @@ impl Drop for TaskReports {
 struct TaskSpecializedPlan {
     plan: Arc<dyn ExecutionPlan>,
     work_unit_feed_declarations: Vec<WorkUnitFeedDeclaration>,
-    dynamic_filter_remote_producer_ids: Vec<u64>,
 }
 
 /// Metrics that measure network details about communications between [DistributedExec] and a worker.
@@ -527,6 +526,11 @@ pub(super) struct CoordinatorToWorkerMetrics {
     pub(super) remote_coordinator_channels: Count,
     pub(super) plan_send_latency: Arc<LatencyMetric>,
     pub(super) instantiation_time: usize,
+    // This is intentionally query-level with one instance per query, so worker sets never need to
+    // be aggregated across metric instances.
+    // TODO(#946): Support coordinator-collected stage metrics.
+    workers: Arc<Mutex<HashSet<Url>>>,
+    num_workers: Gauge,
 }
 
 // Use a helper function instead of a closure due to a panic in the rustc compiler where it
@@ -538,6 +542,9 @@ fn with_task_id_label(builder: MetricBuilder) -> MetricBuilder {
 
 impl CoordinatorToWorkerMetrics {
     pub(super) fn new(metrics: &ExecutionPlanMetricsSet) -> Self {
+        let num_workers = MetricBuilder::new(metrics).global_gauge("num_workers");
+        num_workers.set(1);
+
         Self {
             local_coordinator_channels: MetricBuilder::new(metrics)
                 .global_counter("local_coordinator_channels"),
@@ -550,7 +557,15 @@ impl CoordinatorToWorkerMetrics {
                 metrics,
             )),
             instantiation_time: now_ns(),
+            workers: Arc::new(Mutex::new(HashSet::new())),
+            num_workers,
         }
+    }
+
+    fn record_worker(&self, worker: &Url) {
+        let mut workers = self.workers.lock().unwrap();
+        workers.insert(worker.clone());
+        self.num_workers.set(workers.len());
     }
 }
 

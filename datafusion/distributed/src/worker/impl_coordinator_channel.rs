@@ -150,7 +150,6 @@ impl Worker {
             .filter(|producer| dynamic_filter_remote_producer_ids.contains(&producer.id));
         let dynamic_filter_consumers: HashMap<_, _> =
             discover_dynamic_filter_consumers(&task_data.base_plan)?
-                .consumers
                 .into_iter()
                 .map(|consumer| (consumer.id, consumer))
                 .collect();
@@ -430,7 +429,7 @@ fn build_task_completed_dynamic_filters(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Result<TaskCompletedDynamicFilters> {
     let mut filters = vec![];
-    for consumer in discover_dynamic_filter_consumers(plan)?.consumers {
+    for consumer in discover_dynamic_filter_consumers(plan)? {
         // Generation numbers start at 1. Avoid sending any empty filters.
         if consumer.expression.snapshot_generation() <= 1 {
             continue;

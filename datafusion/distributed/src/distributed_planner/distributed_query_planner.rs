@@ -1,8 +1,7 @@
 use crate::common::TreeNodeExt;
 use crate::distributed_planner::blacklisted_nodes::contains_blacklisted_node;
-use crate::distributed_planner::inject_network_boundaries::{
-    CardinalityBasedNetworkBoundaryBuilder, inject_network_boundaries,
-};
+use crate::distributed_planner::cardinality_based_network_boundary_builder::CardinalityBasedNetworkBoundaryBuilder;
+use crate::distributed_planner::fragmenter::inject_network_boundaries;
 use crate::distributed_planner::insert_broadcast::insert_broadcast_execs;
 use crate::distributed_planner::insert_children_isolator_union::insert_children_isolator_unions;
 use crate::distributed_planner::normalize_collect_joins::normalize_collect_joins;

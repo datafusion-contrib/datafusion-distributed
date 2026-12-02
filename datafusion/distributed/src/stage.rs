@@ -1,11 +1,19 @@
 use crate::coordinator::DistributedExec;
 use crate::execution_plans::{DistributedLeafExec, NetworkCoalesceExec};
 use crate::metrics::DISTRIBUTED_DATAFUSION_TASK_ID_LABEL;
+use crate::{
+    DistributedMetricsFormat, NetworkShuffleExec, RuntimeStatistics,
+    rewrite_distributed_plan_with_metrics,
+};
+use crate::{NetworkBoundary, NetworkBoundaryExt};
+use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::common::DataFusionError;
+use datafusion::common::stats::Precision;
 use datafusion::common::{HashMap, Statistics, config_err};
 use datafusion::common::{exec_err, plan_err};
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::metrics::{Label, Metric, MetricsSet};
 use datafusion::physical_plan::{
@@ -114,9 +122,7 @@ pub struct RemoteStage {
     /// The worker URLs to which queries should be issued.
     pub workers: Vec<Url>,
     /// Statistics collected at runtime, if any.
-    pub runtime_stats: Option<Arc<Statistics>>,
-    /// Dynamic-filter consumers retained after the stage's plan is moved to its workers.
-    pub dynamic_filter_anchors: Vec<Arc<dyn PhysicalExpr>>,
+    pub runtime_stats: Arc<RuntimeStatistics>,
 }
 
 impl Stage {
@@ -148,13 +154,6 @@ impl Stage {
         }
     }
 
-    pub(crate) fn dynamic_filter_anchors(&self) -> &[Arc<dyn PhysicalExpr>] {
-        match self {
-            Self::Local(_) => &[],
-            Self::Remote(remote) => &remote.dynamic_filter_anchors,
-        }
-    }
-
     pub fn metrics(&self) -> MetricsSet {
         match &self {
             Self::Local(v) => v.metrics_set.clone(),
@@ -174,13 +173,14 @@ impl Stage {
                 &StatisticsArgs::new().with_partition(partition),
             ),
             Stage::Remote(remote) => {
-                let Some(runtime_stats) = &remote.runtime_stats else {
-                    return Ok(Arc::new(Statistics::new_unknown(&schema)));
+                let runtime_stats = match remote.runtime_stats.get() {
+                    Some(runtime_stats) => runtime_stats,
+                    None => Arc::new(Statistics::new_unknown(&schema)),
                 };
                 match partition {
-                    None => Ok(Arc::clone(runtime_stats)),
+                    None => Ok(runtime_stats),
                     Some(_) => Ok(Arc::new(multiply_stats(
-                        runtime_stats,
+                        runtime_stats.as_ref(),
                         1.0 / partition_count as f32,
                     ))),
                 }
@@ -233,12 +233,6 @@ impl DistributedTaskContext {
     }
 }
 
-use crate::{DistributedMetricsFormat, NetworkShuffleExec, rewrite_distributed_plan_with_metrics};
-use crate::{NetworkBoundary, NetworkBoundaryExt};
-use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::common::DataFusionError;
-use datafusion::common::stats::Precision;
-use datafusion::physical_expr::Partitioning;
 /// Be able to display a nice tree for stages.
 ///
 /// The challenge to doing this at the moment is that `TreeRenderVisitor`

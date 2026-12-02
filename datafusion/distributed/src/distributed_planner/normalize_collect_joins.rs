@@ -101,7 +101,7 @@ use super::insert_broadcast::is_left_broadcast_safe;
 /// [inject_network_boundaries].
 ///
 /// [insert_broadcast_execs]: super::insert_broadcast::insert_broadcast_execs
-/// [inject_network_boundaries]: super::inject_network_boundaries::inject_network_boundaries
+/// [inject_network_boundaries]: super::fragmenter::inject_network_boundaries
 pub(super) fn normalize_collect_joins(
     plan: Arc<dyn ExecutionPlan>,
     cfg: &ConfigOptions,

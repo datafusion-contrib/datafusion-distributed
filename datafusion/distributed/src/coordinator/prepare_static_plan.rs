@@ -1,11 +1,8 @@
 use crate::common::TreeNodeExt;
 use crate::coordinator::distributed::PreparedPlan;
 use crate::coordinator::query_coordinator::QueryCoordinator;
-use crate::dynamic_filtering::{
-    is_remote_dynamic_filtering_enabled, orphan_dynamic_filter_consumers,
-};
 use crate::stage::RemoteStage;
-use crate::{NetworkBoundaryExt, Stage};
+use crate::{NetworkBoundaryExt, RuntimeStatistics, Stage};
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Result, exec_err};
 use datafusion::physical_plan::ExecutionPlan;
@@ -27,31 +24,29 @@ pub(super) async fn prepare_static_plan(
 ) -> Result<PreparedPlan> {
     let prepared = Arc::clone(base_plan).transform_up_async(async |plan| {
         // The following logic is just applied on network boundaries.
-        let Some(plan) = plan.as_network_boundary() else {
+        let Some(nb) = plan.as_network_boundary() else {
             return Ok(Transformed::no(plan));
         };
 
-        let Stage::Local(stage) = plan.input_stage() else {
+        let stage = nb.input_stage();
+        let Some(stage_plan) = stage.local_plan() else {
             return exec_err!("Input stage from network boundary was not in Local state");
         };
-        let dynamic_filter_anchors =
-            if is_remote_dynamic_filtering_enabled(query_coordinator.session_config())? {
-                orphan_dynamic_filter_consumers(&stage.plan)?
-            } else {
-                vec![]
-            };
-
-        let stage_coordinator = query_coordinator.stage_coordinator(stage);
+        let stage_coordinator = query_coordinator.stage_coordinator(
+            stage_plan,
+            stage.query_id(),
+            stage.num(),
+            stage.task_count(),
+        );
 
         let worker_connection_result = stage_coordinator.connect_to_workers().await?;
 
-        Ok(Transformed::yes(plan.with_input_stage(Stage::Remote(
+        Ok(Transformed::yes(nb.with_input_stage(Stage::Remote(
             RemoteStage {
-                query_id: stage.query_id,
-                num: stage.num,
+                query_id: stage.query_id(),
+                num: stage.num(),
                 workers: worker_connection_result.per_task_worker_locations,
-                runtime_stats: None,
-                dynamic_filter_anchors,
+                runtime_stats: Arc::new(RuntimeStatistics::default()),
             },
         ))?))
     });

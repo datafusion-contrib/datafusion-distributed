@@ -12,7 +12,7 @@ use datafusion::physical_expr_common::metrics::MetricsSet;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties, Statistics,
-    StatisticsArgs, apply_expression_roots,
+    StatisticsArgs,
 };
 use std::fmt::Formatter;
 use std::sync::Arc;
@@ -219,9 +219,9 @@ impl ExecutionPlan for NetworkBroadcastExec {
 
     fn apply_expressions(
         &self,
-        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        apply_expression_roots(self.input_stage.dynamic_filter_anchors().iter(), f)
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn with_new_children(

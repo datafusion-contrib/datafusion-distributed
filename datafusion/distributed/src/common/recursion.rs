@@ -386,7 +386,7 @@ impl TreeNodeExt for Arc<dyn ExecutionPlan> {
 mod tests {
     use super::*;
     use crate::stage::RemoteStage;
-    use crate::{NetworkCoalesceExec, Stage, TaskCountAnnotation};
+    use crate::{NetworkCoalesceExec, RuntimeStatistics, Stage, TaskCountAnnotation};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::common::{JoinType, NullEquality, exec_err};
     use datafusion::physical_expr::PhysicalExpr;
@@ -1116,8 +1116,7 @@ mod tests {
                 query_id: uuid::Uuid::nil(),
                 num: 0,
                 workers: vec![],
-                runtime_stats: None,
-                dynamic_filter_anchors: vec![],
+                runtime_stats: Arc::new(RuntimeStatistics::default()),
             }))
             .unwrap()
     }

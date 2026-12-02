@@ -1,22 +1,17 @@
+use crate::distributed_planner::fragmenter::apply_desired_task_count_handlers::assign_user_defined_task_counts;
 use crate::distributed_planner::insert_broadcast::is_left_broadcast_safe;
-use crate::events::{
-    DesiredTaskCountEvent, DesiredTaskCountHandlers, ScaleUpLeafNodeEvent, ScaleUpLeafNodeHandlers,
-    TaskCountAnnotation, TaskCountRestriction,
-};
+use crate::events::{DesiredTaskCountEvent, TaskCountAnnotation, TaskCountRestriction};
 use crate::execution_plans::ChildrenIsolatorUnionExec;
-use crate::execution_plans::ShuffleMode;
 use crate::stage::LocalStage;
 use crate::worker_resolver::WorkerResolverExtension;
 use crate::{
-    BroadcastExec, DistributedConfig, NetworkBoundaryExt, NetworkBroadcastExec,
-    NetworkCoalesceExec, NetworkShuffleExec, Stage,
+    BroadcastExec, DistributedConfig, NetworkBroadcastExec, NetworkCoalesceExec,
+    NetworkShuffleExec, Stage,
 };
 use async_trait::async_trait;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{HashMap, JoinType, Result, internal_err, plan_err};
+use datafusion::common::{HashMap, JoinType, Result, plan_err};
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::joins::{
     CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
 };
@@ -157,6 +152,7 @@ pub(crate) async fn inject_network_boundaries(
         query_id: Uuid::new_v4(),
         stage_id: &AtomicUsize::new(1),
     };
+    assign_user_defined_task_counts(&plan, &ctx).await?;
 
     _inject_network_boundaries(plan, None, &ctx).await
 }
@@ -173,7 +169,7 @@ type AnnotationHashMap = ConcurrentHashMap<usize, (TaskCountAnnotation, Weak<dyn
 pub(crate) struct InjectNetworkBoundaryContext<'a> {
     pub(crate) d_cfg: &'a DistributedConfig,
 
-    cfg: &'a SessionConfig,
+    pub(super) cfg: &'a SessionConfig,
     worker_resolver: Arc<WorkerResolverExtension>,
     nb_builder: &'a (dyn NetworkBoundaryBuilder + Send + Sync),
     task_counts: &'a AnnotationHashMap,
@@ -189,14 +185,18 @@ impl<'a> InjectNetworkBoundaryContext<'a> {
         })
     }
 
-    fn set_task_count(&self, plan: &Arc<dyn ExecutionPlan>, task_count: TaskCountAnnotation) {
+    pub(super) fn set_task_count(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+        task_count: TaskCountAnnotation,
+    ) {
         self.task_counts
             .lock()
             .expect("task counts mutex poisoned")
             .insert(plan_ptr_key(plan), (task_count, Arc::downgrade(plan)));
     }
 
-    fn plan_with_task_count(
+    pub(super) fn plan_with_task_count(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         task_count: TaskCountAnnotation,
@@ -214,6 +214,15 @@ impl<'a> InjectNetworkBoundaryContext<'a> {
             );
         };
         Ok(*task_count)
+    }
+
+    pub(crate) fn task_count_opt(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+    ) -> Option<TaskCountAnnotation> {
+        let lock = self.task_counts.lock().expect("task counts mutex poisoned");
+        let (task_count, _) = lock.get(&plan_ptr_key(plan))?;
+        Some(*task_count)
     }
 
     fn fetch_add_stage_id(&self) -> usize {
@@ -255,13 +264,10 @@ async fn _inject_network_boundaries(
     };
 
     let mut task_count = if plan.children().is_empty() {
-        // This is a leaf node, maybe a DataSourceExec, or maybe something else custom from the user.
-        // If we could not determine how many tasks this leaf node should run on, we need to assume
-        // it cannot be distributed and use just 1 task.
-        DesiredTaskCountHandlers::handle(ev)
-            .await
-            .transpose()?
-            .map(|v| v.task_count)
+        // Task counts for leaf nodes where already set by [assign_leaf_task_counts] as a prior
+        // step to network boundary injection.
+        nb_ctx
+            .task_count_opt(ev.plan)
             .unwrap_or(TaskCountAnnotation::exact(NonZeroUsize::MIN, 0.0))
     } else if plan.is::<ChildrenIsolatorUnionExec>() {
         // In ChildrenIsolatorUnionExec, load estimates are summed because all the children are
@@ -336,10 +342,8 @@ async fn _inject_network_boundaries(
         }
         task_count
     } else {
-        let mut task_count = DesiredTaskCountHandlers::handle(ev)
-            .await
-            .transpose()?
-            .map(|v| v.task_count)
+        let mut task_count = nb_ctx
+            .task_count_opt(ev.plan)
             .unwrap_or(TaskCountAnnotation::soft(0.0));
         for processed_child in &processed_children {
             task_count = task_count.merge(nb_ctx.task_count(processed_child)?)?
@@ -443,156 +447,6 @@ async fn _inject_network_boundaries(
     }
 }
 
-/// Walks `plan` top-down and records the given `task_count` for every node up until the next
-/// network boundary, scaling leaves and rebuilding intermediate nodes as needed.
-///
-/// ```text
-///       ┌────────────────────┐
-///       │  RepartitionExec   │   ← top of the just-delimited stage;
-///       │    (Hash, ...)     │     record T on this node
-///       └────────┬───────────┘
-///                │   recurse with T
-///       ┌────────▼───────────┐
-///       │   AggregateExec    │   ← record T, recurse
-///       │     (Partial)      │
-///       └────────┬───────────┘
-///                │
-///       ┌────────▼───────────┐
-///       │   DataSourceExec   │   ← leaf: scale-up via TaskEstimator;
-///       └────────────────────┘     every node in the wrapper subtree
-///                                  also records T
-/// ```
-///
-/// Per-case behaviour:
-///
-/// - **Leaves**: ask the [TaskEstimator] for an optional scaled-up replacement (e.g. expanding a
-///   `DataSourceExec`'s file groups by `task_count`). Every node in the returned subtree is
-///   recorded with `task_count`.
-/// - **Network boundaries**: don't descend into the boundary's input plan (it lives in another
-///   stage). Instead, rescale the boundary's input via [network_boundary_scale_input] using the
-///   *consumer* partition and task counts of this side of the boundary, and stitch the rescaled
-///   stage back in via [NetworkBoundary::with_input_stage].
-/// - **`ChildrenIsolatorUnionExec`s**: finalize the placeholder's task map and recurse into each
-///   child with the allocated task count. Each child runs isolated in its own subset of tasks.
-/// - **Everything else**: recurse into children with the same `task_count`, then rebuild the
-///   node with the rebuilt children.
-impl InjectNetworkBoundaryContext<'_> {
-    pub(crate) fn propagate_task_count_until_network_boundaries(
-        &self,
-        plan: &Arc<dyn ExecutionPlan>,
-        task_count: TaskCountAnnotation,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let task_count = task_count.into_sealed();
-        // Remote network boundaries have no children, but still need shuffle preparation.
-        if plan.children().is_empty() && !plan.is_network_boundary() {
-            let ev = ScaleUpLeafNodeEvent {
-                plan,
-                task_count: task_count.as_usize(),
-                session_config: self.cfg,
-            };
-            match ScaleUpLeafNodeHandlers::handle(ev) {
-                None => Ok(self.plan_with_task_count(Arc::clone(plan), task_count)),
-                Some(response) => {
-                    // The scaled up subtree may contain more than 1 node.
-                    let scaled_up = response?.plan;
-                    scaled_up.apply(|plan| {
-                        self.set_task_count(plan, task_count);
-                        Ok(TreeNodeRecursion::Continue)
-                    })?;
-                    Ok(self.plan_with_task_count(scaled_up, task_count))
-                }
-            }
-
-        // Handle network boundaries.
-        } else if plan.is_network_boundary() {
-            if let Some(shuffle) = plan.downcast_ref::<NetworkShuffleExec>()
-                && matches!(shuffle.mode, ShuffleMode::Direct)
-            {
-                let consumer_partitions = shuffle.producer_partitioning.partition_count();
-                // now that task_count is the final reconciled consumer count,
-                // decide whether TwoPhase mode is warranted.
-                if task_count.as_usize() * consumer_partitions
-                    >= self.d_cfg.two_step_shuffle_fanout_threshold
-                {
-                    let two_phase_shuffle: Arc<dyn ExecutionPlan> =
-                        Arc::new(shuffle.to_two_phase_salted());
-                    self.set_task_count(&two_phase_shuffle, task_count);
-                    let consumer_repartition = Arc::new(
-                        RepartitionExec::try_new(
-                            two_phase_shuffle,
-                            shuffle.producer_partitioning.clone(),
-                        )?
-                        // Delegate ordering checks to with_preserve_order using the ordering
-                        // advertised by NetworkShuffleExec. calling these method here does not
-                        // necessarily mean that we are always going to be preserving order,
-                        // we will just if there's any ordering exposed by the
-                        // NetworkShuffleExec below.
-                        .with_preserve_order(),
-                    ) as Arc<dyn ExecutionPlan>;
-                    return Ok(self.plan_with_task_count(consumer_repartition, task_count));
-                }
-            }
-            // Just annotate the network boundary and stop recursion here.
-            Ok(self.plan_with_task_count(Arc::clone(plan), task_count))
-
-        // Finalize a pre-inserted ChildrenIsolatorUnionExec.
-        } else if plan.is::<ChildrenIsolatorUnionExec>() {
-            // Propagating through ChildrenIsolatorUnionExec is not that easy, each child will
-            // be executed in its own task, and therefore, they will act as if they were in executing
-            // in a non-distributed context. The ChildrenIsolatorUnionExec itself will make sure to
-            // determine which children to run and which to exclude depending on the task index in
-            // which it's running.
-            //
-            // Soft counts determine each child's relative share. Exact counts impose a specific
-            // amount of tasks in which a child needs to run on, which allows multiple children with
-            // a low soft load to be collocated in the same task even if the exact count is higher.
-            let children = plan.children();
-            let c_i_union = ChildrenIsolatorUnionExec::from_children_and_annotations(
-                children.iter().map(|v| Arc::clone(v)),
-                children
-                    .iter()
-                    .map(|v| self.task_count(v))
-                    .collect::<Result<Vec<_>>>()?,
-                task_count.as_usize(),
-            )?;
-            let mut new_children = Vec::with_capacity(children.len());
-
-            let children_and_task_count = c_i_union
-                .children()
-                .into_iter()
-                .zip(c_i_union.child_task_counts());
-            for (child, child_task_count) in children_and_task_count {
-                // This child's allocation is already resolved; the parent's minimum
-                // applies to the union's outer slots, not to each isolated child.
-                let Some(exact) = NonZeroUsize::new(child_task_count) else {
-                    return internal_err!("Child task allocation cannot be zero");
-                };
-                let task_count = TaskCountAnnotation::exact(exact, task_count.soft);
-                new_children
-                    .push(self.propagate_task_count_until_network_boundaries(child, task_count)?);
-            }
-            let c_i_union = Arc::new(c_i_union).replace_children(
-                new_children,
-                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-            )?;
-            Ok(self.plan_with_task_count(c_i_union, task_count))
-
-        // Handle middle nodes.
-        } else {
-            let mut new_children = Vec::with_capacity(plan.children().len());
-            for child in plan.children() {
-                new_children
-                    .push(self.propagate_task_count_until_network_boundaries(child, task_count)?);
-            }
-            let plan = Arc::clone(plan).replace_children(
-                new_children,
-                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-            )?;
-            Ok(self.plan_with_task_count(plan, task_count))
-        }
-    }
-}
-
 /// Result returned by [NetworkBoundaryBuilder] implementations upon delimiting a new stage inside
 /// [inject_network_boundaries].
 pub(crate) struct NetworkBoundaryBuilderResult {
@@ -637,102 +491,10 @@ where
     }
 }
 
-/// Propagates the reconciled task count with [propagate_task_count_until_network_boundaries] and
-/// returns a multiplicative factor describing how the data volume changes between the bottom of
-/// `plan` (at a network boundary or a leaf) and `plan` itself. The walk descends into `plan`'s
-/// children, stops at any node that is itself a network boundary (returning `1.0` there — that
-/// subtree belongs to a different stage), and combines per-node cardinality effects on the way
-/// back up: `LowerEqual` divides by `cardinality_task_count_factor`, `GreaterEqual` multiplies
-/// by it. When a node has multiple children, their `sf`s are combined with `max` before the
-/// current node's effect is applied.
-///
-/// Used at boundary-injection sites to scale the producer-side task count into a sensible
-/// consumer-side task count for the next stage up.
-///
-/// ```text
-///       ┌────────────────────┐
-///       │  RepartitionExec   │   Equal       sf unchanged       →  0.44
-///       │    (Hash, ...)     │
-///       └────────▲───────────┘
-///                │   combine on the way back up
-///       ┌────────┴───────────┐
-///       │   AggregateExec    │   LowerEqual  sf /= 1.5          →  0.44
-///       │     (Partial)      │
-///       └────────▲───────────┘
-///                │
-///       ┌────────┴───────────┐
-///       │     FilterExec     │   LowerEqual  sf /= 1.5          →  0.67
-///       └────────▲───────────┘
-///                │
-///       ┌────────┴───────────┐
-///       │   DataSourceExec   │   leaf                           →  1.0 (start)
-///       └────────────────────┘
-/// ```
-///
-/// With `cardinality_task_count_factor = 1.5`, the example above yields `sf ≈ 0.44`. The
-/// boundary records `L_producer × sf` as a fractional hint, where `L_producer` is the producer's
-/// soft load capped by its task count, and rounds it only when resolving a concrete stage task
-/// count.
-pub(crate) struct CardinalityBasedNetworkBoundaryBuilder;
-
-#[async_trait]
-impl NetworkBoundaryBuilder for CardinalityBasedNetworkBoundaryBuilder {
-    async fn build<'a>(
-        &'a self,
-        mut input_stage: LocalStage,
-        nb_type: TypeId,
-        nb_ctx: &'a InjectNetworkBoundaryContext<'a>,
-    ) -> Result<NetworkBoundaryBuilderResult> {
-        let tc = nb_ctx.task_count(&input_stage.plan)?;
-        input_stage.plan =
-            nb_ctx.propagate_task_count_until_network_boundaries(&input_stage.plan, tc)?;
-        let input_properties = Arc::clone(input_stage.plan.properties());
-
-        if nb_type == TypeId::of::<NetworkCoalesceExec>() {
-            return Ok(NetworkBoundaryBuilderResult {
-                consumer_task_count: TaskCountAnnotation::exact(NonZeroUsize::MIN, tc.soft),
-                input_stage: Stage::Local(input_stage),
-                input_properties,
-            });
-        }
-
-        fn calculate_scale_factor(plan: &Arc<dyn ExecutionPlan>, d_cfg: &DistributedConfig) -> f64 {
-            if plan.is_network_boundary() {
-                return 1.0;
-            };
-
-            let mut sf = None;
-            for plan in plan.children() {
-                sf = match sf {
-                    None => Some(calculate_scale_factor(plan, d_cfg)),
-                    Some(sf) => Some(sf.max(calculate_scale_factor(plan, d_cfg))),
-                }
-            }
-
-            let sf = sf.unwrap_or(1.0);
-            match plan.cardinality_effect() {
-                CardinalityEffect::LowerEqual => sf / d_cfg.cardinality_task_count_factor,
-                CardinalityEffect::GreaterEqual => sf * d_cfg.cardinality_task_count_factor,
-                _ => sf,
-            }
-        }
-
-        let f = calculate_scale_factor(&input_stage.plan, nb_ctx.d_cfg);
-        // Scaling the rounded-up task count would turn a fractional producer load into a full
-        // task per boundary, so unions of tiny shuffled children would add up to several tasks.
-        let producer_soft_count = tc.soft.min(input_stage.tasks as f64);
-
-        Ok(NetworkBoundaryBuilderResult {
-            consumer_task_count: TaskCountAnnotation::soft(producer_soft_count * f),
-            input_stage: Stage::Local(input_stage),
-            input_properties,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::distributed_planner::cardinality_based_network_boundary_builder::CardinalityBasedNetworkBoundaryBuilder;
     use crate::distributed_planner::insert_broadcast::insert_broadcast_execs;
     use crate::distributed_planner::insert_children_isolator_union::insert_children_isolator_unions;
     use crate::distributed_planner::normalize_collect_joins::normalize_collect_joins;
@@ -1669,6 +1431,10 @@ mod tests {
             stage_id: &AtomicUsize::new(1),
             nb_builder: &CardinalityBasedNetworkBoundaryBuilder,
         };
+
+        assign_user_defined_task_counts(&plan, &network_boundaries_ctx)
+            .await
+            .expect("failed to assign user defined task counts");
 
         let annotated = _inject_network_boundaries(plan, None, &network_boundaries_ctx)
             .await
