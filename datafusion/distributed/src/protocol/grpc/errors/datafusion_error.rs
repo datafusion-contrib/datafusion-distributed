@@ -131,80 +131,105 @@ pub struct DataFusionCollectionErrorProto {
 
 impl DataFusionErrorProto {
     pub fn from_datafusion_error(err: &DataFusionError) -> Self {
-        let inner = match err {
-            DataFusionError::ArrowError(err, msg) => DataFusionErrorInnerProto::ArrowError(
-                ArrowErrorProto::from_arrow_error(err, msg.as_ref()),
-            ),
+        match err {
+            DataFusionError::ArrowError(err, msg) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::ArrowError(
+                    ArrowErrorProto::from_arrow_error(err, msg.as_ref()),
+                )),
+            },
             #[cfg(feature = "parquet")]
-            DataFusionError::ParquetError(err) => {
-                DataFusionErrorInnerProto::ParquetError(ParquetErrorProto::from_parquet_error(err))
-            }
-            DataFusionError::ObjectStore(err) => DataFusionErrorInnerProto::ObjectStoreError(
-                ObjectStoreErrorProto::from_object_store_error(err),
-            ),
-            DataFusionError::IoError(err) => {
-                DataFusionErrorInnerProto::IoError(IoErrorProto::from_io_error("", err))
-            }
+            DataFusionError::ParquetError(err) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::ParquetError(
+                    ParquetErrorProto::from_parquet_error(err),
+                )),
+            },
+            DataFusionError::ObjectStore(err) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::ObjectStoreError(
+                    ObjectStoreErrorProto::from_object_store_error(err),
+                )),
+            },
+            DataFusionError::IoError(err) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::IoError(
+                    IoErrorProto::from_io_error("", err),
+                )),
+            },
             #[cfg(feature = "sql")]
-            DataFusionError::SQL(err, msg) => {
-                DataFusionErrorInnerProto::SQL(DataFusionSqlErrorProto {
+            DataFusionError::SQL(err, msg) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::SQL(DataFusionSqlErrorProto {
                     err: Some(ParserErrorProto::from_parser_error(err)),
                     backtrace: msg.clone(),
-                })
-            }
-            DataFusionError::NotImplemented(msg) => {
-                DataFusionErrorInnerProto::NotImplemented(msg.clone())
-            }
-            DataFusionError::Internal(msg) => DataFusionErrorInnerProto::Internal(msg.clone()),
-            DataFusionError::Plan(msg) => DataFusionErrorInnerProto::Plan(msg.clone()),
-            DataFusionError::Configuration(msg) => {
-                DataFusionErrorInnerProto::Configuration(msg.clone())
-            }
-            DataFusionError::SchemaError(err, backtrace) => DataFusionErrorInnerProto::Schema(
-                SchemaErrorProto::from_schema_error(err, backtrace.as_ref().as_ref()),
-            ),
-            DataFusionError::Execution(msg) => DataFusionErrorInnerProto::Execution(msg.clone()),
-            DataFusionError::ExecutionJoin(err) => {
-                DataFusionErrorInnerProto::ExecutionJoin(err.to_string())
-            }
-            DataFusionError::ResourcesExhausted(msg) => {
-                DataFusionErrorInnerProto::ResourceExhausted(msg.clone())
-            }
-            DataFusionError::External(err) => {
-                if let Some(status) = err.downcast_ref::<Status>() {
+                })),
+            },
+            DataFusionError::NotImplemented(msg) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::NotImplemented(msg.clone())),
+            },
+            DataFusionError::Internal(msg) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::Internal(msg.clone())),
+            },
+            DataFusionError::Plan(msg) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::Plan(msg.clone())),
+            },
+            DataFusionError::Configuration(msg) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::Configuration(msg.clone())),
+            },
+            DataFusionError::SchemaError(err, backtrace) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::Schema(
+                    SchemaErrorProto::from_schema_error(err, backtrace.as_ref().as_ref()),
+                )),
+            },
+            DataFusionError::Execution(msg) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::Execution(msg.clone())),
+            },
+            DataFusionError::ExecutionJoin(err) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::ExecutionJoin(err.to_string())),
+            },
+            DataFusionError::ResourcesExhausted(msg) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::ResourceExhausted(msg.clone())),
+            },
+            DataFusionError::External(err) => DataFusionErrorProto {
+                inner: Some(if let Some(status) = err.downcast_ref::<Status>() {
                     DataFusionErrorInnerProto::ExternalStatus(TonicStatusProto::from_status(status))
                 } else {
                     DataFusionErrorInnerProto::External(err.to_string())
-                }
-            }
-            DataFusionError::Context(ctx, err) => {
-                DataFusionErrorInnerProto::Context(DataFusionContextErrorProto {
-                    ctx: ctx.to_string(),
-                    err: Some(Box::new(DataFusionErrorProto::from_datafusion_error(err))),
-                })
-            }
-            DataFusionError::Substrait(err) => {
-                DataFusionErrorInnerProto::Substrait(err.to_string())
-            }
+                }),
+            },
+            DataFusionError::Context(ctx, err) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::Context(
+                    DataFusionContextErrorProto {
+                        ctx: ctx.to_string(),
+                        err: Some(Box::new(DataFusionErrorProto::from_datafusion_error(err))),
+                    },
+                )),
+            },
+            DataFusionError::Substrait(err) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::Substrait(err.to_string())),
+            },
             // Diagnostics are trimmed out
-            DataFusionError::Diagnostic(_, err) => DataFusionErrorInnerProto::Diagnostic(Box::new(
-                DataFusionErrorProto::from_datafusion_error(err),
-            )),
-            DataFusionError::Collection(errs) => {
-                DataFusionErrorInnerProto::Collection(DataFusionCollectionErrorProto {
-                    errs: errs
-                        .iter()
-                        .map(DataFusionErrorProto::from_datafusion_error)
-                        .map(Box::new)
-                        .collect(),
-                })
-            }
-            DataFusionError::Shared(err) => DataFusionErrorInnerProto::Shared(Box::new(
-                DataFusionErrorProto::from_datafusion_error(err.as_ref()),
-            )),
-            DataFusionError::Ffi(err) => DataFusionErrorInnerProto::External(err.clone()),
-        };
-        Self { inner: Some(inner) }
+            DataFusionError::Diagnostic(_, err) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::Diagnostic(Box::new(
+                    DataFusionErrorProto::from_datafusion_error(err),
+                ))),
+            },
+            DataFusionError::Collection(errs) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::Collection(
+                    DataFusionCollectionErrorProto {
+                        errs: errs
+                            .iter()
+                            .map(DataFusionErrorProto::from_datafusion_error)
+                            .map(Box::new)
+                            .collect(),
+                    },
+                )),
+            },
+            DataFusionError::Shared(err) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::Shared(Box::new(
+                    DataFusionErrorProto::from_datafusion_error(err.as_ref()),
+                ))),
+            },
+            DataFusionError::Ffi(err) => DataFusionErrorProto {
+                inner: Some(DataFusionErrorInnerProto::External(err.clone())),
+            },
+        }
     }
 
     pub fn to_datafusion_err(&self) -> DataFusionError {
@@ -399,7 +424,7 @@ mod tests {
 
     #[test]
     fn test_malformed_protobuf_message() {
-        let malformed_proto = DataFusionErrorProto::default();
+        let malformed_proto = DataFusionErrorProto { inner: None };
         let recovered_error = malformed_proto.to_datafusion_err();
         assert!(matches!(recovered_error, DataFusionError::Internal(_)));
     }
