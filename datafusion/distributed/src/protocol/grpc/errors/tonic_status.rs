@@ -62,13 +62,6 @@ impl TonicStatusProto {
             MetadataMap::from_headers(headers),
         ))
     }
-
-    pub fn legacy_message(&self) -> String {
-        match self.to_status() {
-            Ok(status) => status.to_string(),
-            Err(err) => err.to_string(),
-        }
-    }
 }
 
 #[cfg(test)]

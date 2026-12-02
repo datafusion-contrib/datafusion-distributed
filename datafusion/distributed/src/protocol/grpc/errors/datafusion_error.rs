@@ -5,62 +5,20 @@ use super::parquet_error::ParquetErrorProto;
 use super::parser_error::ParserErrorProto;
 use super::schema_error::SchemaErrorProto;
 use super::tonic_status::TonicStatusProto;
-use bytes::{Buf, BufMut};
 use datafusion::common::{DataFusionError, Diagnostic};
 #[cfg(feature = "sql")]
 use datafusion::logical_expr::sqlparser::parser::ParserError;
-use prost::encoding::{DecodeContext, WireType, skip_field, string};
-use prost::{DecodeError, Message};
 use std::error::Error;
 use std::sync::Arc;
 use tonic::Status;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DataFusionErrorProto {
+    #[prost(
+        oneof = "DataFusionErrorInnerProto",
+        tags = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20"
+    )]
     pub inner: Option<DataFusionErrorInnerProto>,
-}
-
-impl Message for DataFusionErrorProto {
-    fn encode_raw(&self, buf: &mut impl BufMut) {
-        if let Some(DataFusionErrorInnerProto::ExternalStatus(status)) = &self.inner {
-            // Old readers keep tag 14 and skip tag 20. New readers select the last
-            // recognized oneof field, so the typed status must follow its fallback.
-            string::encode(14, &status.legacy_message(), buf);
-        }
-        if let Some(inner) = &self.inner {
-            inner.encode(buf);
-        }
-    }
-
-    fn merge_field(
-        &mut self,
-        tag: u32,
-        wire_type: WireType,
-        buf: &mut impl Buf,
-        ctx: DecodeContext,
-    ) -> Result<(), DecodeError> {
-        match tag {
-            1..=20 => DataFusionErrorInnerProto::merge(&mut self.inner, tag, wire_type, buf, ctx),
-            _ => skip_field(wire_type, tag, buf, ctx),
-        }
-    }
-
-    fn encoded_len(&self) -> usize {
-        let Some(inner) = &self.inner else {
-            return 0;
-        };
-        let fallback_len = match inner {
-            DataFusionErrorInnerProto::ExternalStatus(status) => {
-                string::encoded_len(14, &status.legacy_message())
-            }
-            _ => 0,
-        };
-        fallback_len + inner.encoded_len()
-    }
-
-    fn clear(&mut self) {
-        self.inner = None;
-    }
 }
 
 #[derive(Clone, PartialEq, prost::Oneof)]

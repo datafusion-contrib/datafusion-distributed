@@ -113,8 +113,7 @@ if let DataFusionError::External(external) = error.find_root()
 Use the status's details or metadata to carry application-specific information.
 Other external error types, including application error wrappers around a status,
 are returned as generic errors containing their display message. A status's
-`source()` chain is not serialized. Older coordinators also receive the display
-message when they do not support structured statuses.
+`source()` chain is not serialized.
 
 ## Spawning strategies
 

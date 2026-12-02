@@ -115,7 +115,7 @@ mod tests {
     }
 
     #[test]
-    fn external_status_legacy_wire_compatibility() {
+    fn legacy_external_error_decodes() {
         // The external-error representation understood by older peers.
         #[derive(Clone, PartialEq, Message)]
         struct LegacyExternalErrorProto {
@@ -123,11 +123,9 @@ mod tests {
             message: String,
         }
 
-        let status = Status::unavailable("source unavailable");
-        let original = DataFusionError::External(Box::new(status.clone()));
-        let encoded = datafusion_error_to_tonic_status(&original);
-        let legacy = LegacyExternalErrorProto::decode(encoded.details()).unwrap();
-        assert_eq!(legacy.message, status.to_string());
+        let legacy = LegacyExternalErrorProto {
+            message: "source unavailable".to_string(),
+        };
 
         let legacy_status = Status::with_details(
             Code::Internal,
@@ -139,6 +137,6 @@ mod tests {
             panic!("Expected an external error, got {recovered:?}");
         };
         assert!(external.downcast_ref::<Status>().is_none());
-        assert_eq!(recovered.to_string(), original.to_string());
+        assert_eq!(external.to_string(), legacy.message);
     }
 }
