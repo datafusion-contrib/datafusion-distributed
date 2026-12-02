@@ -12,7 +12,6 @@ use crate::dynamic_filtering::{
 use crate::events::{RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandlers};
 use crate::execution_plans::{ChildrenIsolatorUnionExec, DistributedLeafExec};
 use crate::passthrough_headers::get_passthrough_headers;
-use crate::stage::LocalStage;
 use crate::work_unit_feed::WorkUnitFeedRegistry;
 use crate::work_unit_feed::{build_work_unit_batch_msg, set_work_unit_send_time};
 use crate::{
@@ -89,12 +88,18 @@ impl QueryCoordinator {
 
     /// Builds a new [StageCoordinator] that will manage coordinator-worker connections for the given
     /// stage.
-    pub(super) fn stage_coordinator<'a>(&'a self, stage: &'a LocalStage) -> StageCoordinator<'a> {
+    pub(super) fn stage_coordinator<'a>(
+        &'a self,
+        plan: &'a Arc<dyn ExecutionPlan>,
+        query_id: Uuid,
+        stage_id: usize,
+        task_count: usize,
+    ) -> StageCoordinator<'a> {
         StageCoordinator {
-            plan: &stage.plan,
-            query_id: stage.query_id,
-            stage_id: stage.num,
-            task_count: stage.tasks,
+            plan,
+            query_id,
+            stage_id,
+            task_count,
             task_ctx: &self.task_ctx,
             metrics_set: &self.metrics,
             metrics: &self.coordinator_to_worker_metrics,
