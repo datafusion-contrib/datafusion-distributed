@@ -10,7 +10,7 @@ use crate::dynamic_filtering::{
     maybe_roundtrip_plan_to_sever_in_memory_dynamic_filter_relationships,
 };
 use crate::events::{RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandlers};
-use crate::execution_plans::{ChildrenIsolatorUnionExec, DistributedLeafExec};
+use crate::execution_plans::{ChildrenIsolatorUnionExec, DistributedLeafExec, SamplerExec};
 use crate::passthrough_headers::get_passthrough_headers;
 use crate::work_unit_feed::WorkUnitFeedRegistry;
 use crate::work_unit_feed::{build_work_unit_batch_msg, set_work_unit_send_time};
@@ -22,7 +22,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use datafusion::common::instant::Instant;
-use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
     DataFusionError, HashSet, Result, exec_datafusion_err, internal_datafusion_err, internal_err,
 };
@@ -178,13 +178,13 @@ impl<'a> StageCoordinator<'a> {
         })
     }
 
-    /// Sends a plan to a specific worker and sets up the bidirectional stream.
+    /// Spawns a task that sends a plan to a specific worker and sets up the bidirectional stream.
     ///
     /// Its returns are:
     /// - A receiver for the worker URL in which the task got allocated, resolved by
-    ///   [StageCoordinator::await_worker_urls].
-    /// - The coordinator-to-worker stream for producing messages that reach the worker.
-    /// - The worker-to-coordinator stream for receiving messages from the worker.
+    ///   [StageCoordinator::connect_to_workers]. It resolves only after the bidirectional stream
+    ///   is fully set up, or with the error that prevented it.
+    /// - The [LoadInfo] stream received from the worker.
     fn init_bidirectional_stream(
         &self,
         task_i: usize,
@@ -223,8 +223,8 @@ impl<'a> StageCoordinator<'a> {
                 task_key,
                 task_count: self.task_count,
                 plan: MaybeEncoded::Decoded(Arc::clone(&task_specialized_plan)),
-                dynamic_filter_remote_producer_ids: dynamic_filter_remote_producer_ids.clone(),
-                work_unit_feed_declarations: work_unit_feed_declarations.clone(),
+                dynamic_filter_remote_producer_ids,
+                work_unit_feed_declarations,
                 target_worker_url: URL_PLACEHOLDER.clone(),
                 query_start_time_ns: self.metrics.instantiation_time,
             },
@@ -240,6 +240,10 @@ impl<'a> StageCoordinator<'a> {
         let stage_plan = Arc::clone(self.plan);
         let dynamic_filter_registry = Arc::clone(self.dynamic_filter_registry);
         let cancel = self.spawner.query_finished();
+        // Only dynamic planning injects samplers, so static stages skip the kick-off message.
+        let has_sampler = self
+            .plan
+            .exists(|p| Ok(p.downcast_ref::<SamplerExec>().is_some()))?;
 
         // Results to be threaded around.
         let (worker_url_tx, worker_url_rx) = oneshot::channel();
@@ -274,17 +278,31 @@ impl<'a> StageCoordinator<'a> {
                 return Ok(());
             };
 
-            let mut worker_to_coordinator_stream = match routing_response_opt {
-                Some(Ok(v)) => {
-                    metrics.record_worker(&v.url);
-                    _ = worker_url_tx.send(Ok(v.url));
-                    v.worker_to_coordinator_stream
-                }
+            // Everything that can fail is set up before the worker URL is reported, so that a
+            // failure reaches `connect_to_workers` instead of racing with it.
+            let route_task_event_response = match routing_response_opt {
+                Some(Ok(ok)) => ok,
                 Some(Err(err)) => return Ok(_ = worker_url_tx.send(Err(err))),
-                None => return internal_err!("No RouteTaskHandler returned a response"),
+                None => {
+                    let err = internal_err!("No RouteTaskHandler returned a response");
+                    return Ok(_ = worker_url_tx.send(err));
+                }
+            };
+            let coordinator_to_worker_tx = match dialer.coordinator_to_worker_tx().and_then(|tx| {
+                dynamic_filter_registry.register_sender(task_key, tx.clone())?;
+                Ok(tx)
+            }) {
+                Ok(tx) => tx,
+                Err(err) => return Ok(_ = worker_url_tx.send(Err(err))),
             };
 
+            let RouteTaskEventResponse {
+                url,
+                mut worker_to_coordinator_stream,
+            } = route_task_event_response;
+
             metrics.plan_send_latency.record(&start);
+            metrics.record_worker(&url);
 
             let mut load_info_tx_opt = Some(load_info_tx);
             let dynamic_filter_registry_clone = Arc::clone(&dynamic_filter_registry);
@@ -324,11 +342,14 @@ impl<'a> StageCoordinator<'a> {
                 Ok::<_, DataFusionError>(())
             });
 
-            let coordinator_to_worker_tx = dialer.coordinator_to_worker_tx()?;
+            if worker_url_tx.send(Ok(url)).is_err() {
+                // Another task of this stage failed, so the query is failing too.
+                return Ok(());
+            }
 
-            dynamic_filter_registry.register_sender(task_key, coordinator_to_worker_tx.clone())?;
-
-            let _ = coordinator_to_worker_tx.send(CoordinatorToWorkerMsg::KickOffSampling);
+            if has_sampler {
+                let _ = coordinator_to_worker_tx.send(CoordinatorToWorkerMsg::KickOffSampling);
+            }
 
             Self::send_work_unit_feeds(
                 &task_ctx,
@@ -359,6 +380,15 @@ impl<'a> StageCoordinator<'a> {
         let wuf_registry = session_config
             .get_extension::<WorkUnitFeedRegistry>()
             .unwrap_or_default();
+
+        struct WorkUnitEosOnDrop(UnboundedSender<CoordinatorToWorkerMsg>);
+        impl Drop for WorkUnitEosOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(CoordinatorToWorkerMsg::WorkUnitEos);
+            }
+        }
+        // Signals WorkUnitEos however this function ends, including if a feed fails to build.
+        let _guard = WorkUnitEosOnDrop(tx.clone());
 
         let d_ctx = DistributedTaskContext {
             task_index: task_i,
@@ -405,15 +435,7 @@ impl<'a> StageCoordinator<'a> {
             Ok(TreeNodeRecursion::Continue)
         })?;
 
-        struct WorkUnitEosOnDrop(UnboundedSender<CoordinatorToWorkerMsg>);
-        impl Drop for WorkUnitEosOnDrop {
-            fn drop(&mut self) {
-                let _ = self.0.send(CoordinatorToWorkerMsg::WorkUnitEos);
-            }
-        }
-
         // Cancel any feeds if the query finishes or aborts.
-        let _guard = WorkUnitEosOnDrop(tx);
         let fut = try_join_all(futures);
         let Some(result) = query_finished.run_until_cancelled(fut).await else {
             return Ok(());
