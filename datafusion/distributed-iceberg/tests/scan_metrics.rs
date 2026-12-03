@@ -1,11 +1,50 @@
 mod tests {
+    use std::sync::Arc;
+
     use datafusion::common::Result;
+    use datafusion::datasource::physical_plan::ParquetFileMetrics;
     use datafusion::datasource::source::DataSourceExec;
+    use datafusion::physical_plan::collect;
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion_distributed::test_utils::metrics::{assert_metrics_equal, node_metrics};
     use datafusion_distributed::{DistributedExt, DistributedLeafExec};
     use datafusion_distributed_iceberg::IcebergExt;
     use datafusion_distributed_iceberg_test_tools::IcebergTestHarness;
     use datafusion_distributed_iceberg_test_tools::create_taxi_table;
+
+    #[tokio::test]
+    async fn bytes_scanned_aggregates_with_parquet_counters() -> Result<()> {
+        let harness = IcebergTestHarness::builder()
+            .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
+            .with_table(create_taxi_table().await?)
+            .build()
+            .await?;
+        let plan = harness.scan().await?;
+        collect(Arc::clone(&plan), harness.state().task_ctx()).await?;
+        let iceberg_metrics = plan.metrics().unwrap();
+        let iceberg_bytes = iceberg_metrics
+            .sum_by_name("bytes_scanned")
+            .unwrap()
+            .as_usize();
+        assert!(iceberg_bytes > 0);
+
+        // Use DataFusion's actual Parquet metric type, as in a mixed scan plan.
+        let parquet_metrics = ExecutionPlanMetricsSet::new();
+        ParquetFileMetrics::new(0, "data.parquet", &parquet_metrics)
+            .bytes_scanned
+            .add(17);
+        let mut combined = parquet_metrics.clone_inner();
+        combined.extend(iceberg_metrics);
+        assert_eq!(
+            combined
+                .aggregate_by_name()
+                .sum_by_name("bytes_scanned")
+                .unwrap()
+                .as_usize(),
+            iceberg_bytes + 17
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn lazy_planning_scan_metrics_match_a_single_node() -> Result<()> {
