@@ -38,6 +38,7 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::Notify;
     use tokio::time::timeout;
+    use url::Url;
 
     #[tokio::test]
     async fn test_error_propagation() -> Result<(), Box<dyn Error>> {
@@ -124,6 +125,33 @@ mod tests {
         Ok(())
     }
 
+    /// Every task is routed without dialing its worker, so the coordinator->worker channel is
+    /// never created. The query must fail with that setup error rather than reporting the task
+    /// as never assigned to a worker.
+    #[test_case(false; "static_planner")]
+    #[test_case(true; "adaptive_planner")]
+    #[tokio::test]
+    async fn routing_without_dialing_fails_query_with_setup_error(
+        adaptive: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let (ctx, _guard, _) = start_localhost_context(2, DefaultSessionBuilder).await;
+        let ctx = ctx
+            .with_distributed_dynamic_task_count(adaptive)?
+            .with_distributed_route_task_handler(RespondsWithoutDialing);
+        register_parquet_tables(&ctx).await?;
+        let query = ctx
+            .sql(r#"SELECT "MinTemp" FROM weather WHERE "MinTemp" > 20.0"#)
+            .await?;
+        let error = timeout(Duration::from_secs(5), query.collect())
+            .await?
+            .expect_err("setup error must fail the query");
+        assert_contains!(
+            error.to_string(),
+            "No coordinator->worker channel was created"
+        );
+        Ok(())
+    }
+
     /// The head stage yields one row and then fails. The output is read only once
     /// the head stage has yielded the failure, so the row is already waiting in
     /// `DistributedExec`'s output channel. A pending first read makes the next read
@@ -172,6 +200,21 @@ mod tests {
                     .chain(response.worker_to_coordinator_stream)
                     .boxed();
             Some(Ok(response))
+        }
+    }
+
+    struct RespondsWithoutDialing;
+
+    #[async_trait]
+    impl RouteTaskHandler for RespondsWithoutDialing {
+        async fn handle(
+            &self,
+            _event: RouteTaskEvent<'_>,
+        ) -> Option<Result<RouteTaskEventResponse, DataFusionError>> {
+            Some(Ok(RouteTaskEventResponse {
+                url: Url::parse("http://localhost:1").unwrap(),
+                worker_to_coordinator_stream: stream::empty().boxed(),
+            }))
         }
     }
 
