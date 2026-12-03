@@ -2118,6 +2118,7 @@ dependencies = [
  "arrow",
  "arrow-schema",
  "async-trait",
+ "bzip2",
  "chrono",
  "datafusion-catalog 57.0.0-dev",
  "datafusion-catalog-listing 57.0.0-dev",
@@ -2145,9 +2146,11 @@ dependencies = [
  "datafusion-physical-plan 57.0.0-dev",
  "datafusion-session 57.0.0-dev",
  "datafusion-sql 57.0.0-dev",
+ "flate2",
  "futures",
  "indexmap 2.14.2",
  "itertools 0.15.0",
+ "liblzma",
  "log",
  "object_store",
  "parking_lot 0.13.0",
@@ -2157,6 +2160,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "zstd 0.14.4",
 ]
 
 [[package]]
@@ -2333,6 +2337,7 @@ dependencies = [
  "num-traits",
  "object_store",
  "parquet",
+ "recursive",
  "sqlparser",
  "tokio",
  "uuid",
@@ -2426,8 +2431,10 @@ version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
 dependencies = [
  "arrow",
+ "async-compression",
  "async-trait",
  "bytes",
+ "bzip2",
  "chrono",
  "datafusion-common 57.0.0-dev",
  "datafusion-common-runtime 57.0.0-dev",
@@ -2439,16 +2446,20 @@ dependencies = [
  "datafusion-physical-plan 57.0.0-dev",
  "datafusion-proto-models",
  "datafusion-session 57.0.0-dev",
+ "flate2",
  "futures",
  "glob",
  "itertools 0.15.0",
+ "liblzma",
  "log",
  "object_store",
  "parking_lot 0.13.0",
  "pin-project-lite",
  "rand 0.9.5",
  "tokio",
+ "tokio-util",
  "url",
+ "zstd 0.14.4",
 ]
 
 [[package]]
@@ -2996,6 +3007,7 @@ dependencies = [
  "datafusion-proto-models",
  "indexmap 2.14.2",
  "itertools 0.15.0",
+ "recursive",
  "serde",
  "serde_json",
  "sqlparser",
@@ -3067,6 +3079,8 @@ dependencies = [
  "arrow-buffer",
  "arrow-select",
  "base64 0.23.1",
+ "blake2",
+ "blake3",
  "chrono",
  "chrono-tz",
  "datafusion-common 57.0.0-dev",
@@ -3079,10 +3093,12 @@ dependencies = [
  "hex",
  "itertools 0.15.0",
  "log",
+ "md-5",
  "memchr",
  "num-traits",
  "rand 0.9.5",
  "regex",
+ "sha2 0.11.1",
  "uuid",
 ]
 
@@ -3343,6 +3359,7 @@ dependencies = [
  "indexmap 2.14.2",
  "itertools 0.15.0",
  "log",
+ "recursive",
  "regex",
  "regex-syntax",
 ]
@@ -3390,6 +3407,7 @@ dependencies = [
  "itertools 0.15.0",
  "parking_lot 0.13.0",
  "petgraph",
+ "recursive",
  "regex",
  "tokio",
 ]
@@ -3497,6 +3515,7 @@ dependencies = [
  "datafusion-pruning 57.0.0-dev",
  "datafusion-session 57.0.0-dev",
  "itertools 0.15.0",
+ "recursive",
 ]
 
 [[package]]
@@ -3750,8 +3769,10 @@ dependencies = [
  "datafusion-functions-nested 57.0.0-dev",
  "indexmap 2.14.2",
  "log",
+ "recursive",
  "regex",
  "sqlparser",
+ "stacker",
 ]
 
 [[package]]
@@ -4793,12 +4814,12 @@ dependencies = [
 [[package]]
 name = "iceberg-datafusion"
 version = "0.12.0"
-source = "git+https://github.com/apache/datafusion-iceberg.git?rev=344c0d7ca32827c55d4d9d66e734a4ec7d91c255#344c0d7ca32827c55d4d9d66e734a4ec7d91c255"
+source = "git+https://github.com/Rich-T-kid/datafusion-iceberg.git?rev=2e96794101a83e002d9dd89cd8d25b52ac29fe2c#2e96794101a83e002d9dd89cd8d25b52ac29fe2c"
 dependencies = [
  "async-trait",
  "bytes",
  "dashmap",
- "datafusion 56.0.0",
+ "datafusion 57.0.0-dev",
  "futures",
  "iceberg",
  "parquet",

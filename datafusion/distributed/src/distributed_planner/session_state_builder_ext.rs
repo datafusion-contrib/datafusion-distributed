@@ -27,6 +27,8 @@ impl SessionStateBuilderExt for SessionStateBuilder {
         cfg.options_mut()
             .optimizer
             .enable_physical_uncorrelated_scalar_subquery = false;
+        // PartitionedTopKExec is not supported by the distributed plan codec yet.
+        cfg.options_mut().optimizer.enable_window_topn = false;
 
         // Add default event handlers for FileScanConfig nodes.
         DesiredTaskCountHandlers::push_builtin(cfg, Arc::new(file_scan_config_desired_task_count));
