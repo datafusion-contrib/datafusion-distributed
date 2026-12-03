@@ -6,7 +6,7 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::{DataSource, DataSourceExec};
 use datafusion::physical_expr::Partitioning;
-use datafusion::physical_plan::aggregates::{AggregateExec, GroupClusteringMode};
+use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{
@@ -72,13 +72,6 @@ impl NodeDumpDisplay for MinimalNodeDumpDisplay {
             let mut out = format!("AggregateExec: mode={:?}", exec.mode());
             if let Some(config) = exec.limit_options() {
                 let _ = write!(out, ", lim=[{}]", config.limit);
-            }
-            if *exec.group_clustering_mode() != GroupClusteringMode::None {
-                let _ = write!(
-                    out,
-                    ", group_clustering_mode={:?}",
-                    exec.group_clustering_mode()
-                );
             }
             return Ok(Some(Cow::Owned(out)));
         }
@@ -176,7 +169,6 @@ impl NodeDumpDisplay for MinimalNodeDumpDisplay {
             let kind = match exec.fn_kind() {
                 WindowFnKind::RowNumber => "row_number",
                 WindowFnKind::Rank => "rank",
-                WindowFnKind::DenseRank => "dense_rank",
             };
             return Ok(Some(Cow::Owned(format!(
                 "PartitionedTopKExec: fn={kind}, fetch={}",
