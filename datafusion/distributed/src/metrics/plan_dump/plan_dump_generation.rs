@@ -1,6 +1,7 @@
 use crate::metrics::df_metrics_set_to_proto;
 use crate::metrics::generated::metrics::metric::Value;
 use crate::metrics::generated::metrics::{self as pb, PlanDump, StageDump};
+use crate::metrics::plan_dump::node_dump_display::{FullNodeDumpDisplay, NodeDumpDisplay};
 use crate::stage::stage_partition_count;
 use crate::{
     AvgLatencyMetric, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL, DistributedExec, DistributedLeafExec,
@@ -16,7 +17,8 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, displaya
 use prost::Message;
 use sketches_ddsketch::Config;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt::{Debug, Formatter};
 use std::ptr;
 use std::sync::{Arc, LazyLock};
 use zstd::dict::EncoderDictionary;
@@ -56,7 +58,7 @@ pub(super) const LEAF_DISPLAY: &str = "DistributedLeafExec:";
 /// Options for generating a plan dump, which trade how precise and complete its metrics are for
 /// how small it is. Most of a compressed dump is metric values, as plan displays and metric names
 /// repeat and compress well, while values do not.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GeneratePlanDumpOptions {
     /// Relative accuracy kept of metrics measured in bytes, or 0 for exact.
     bytes_accuracy: f64,
@@ -67,6 +69,19 @@ pub struct GeneratePlanDumpOptions {
     count_accuracy: f64,
     /// The names of the metrics that are left out of dumps.
     excluded_metrics: Vec<Cow<'static, str>>,
+    /// How each node of the plan is displayed, tried in order until one returns `Some`.
+    node_dump_displays: VecDeque<Arc<dyn NodeDumpDisplay>>,
+}
+
+impl Debug for GeneratePlanDumpOptions {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratePlanDumpOptions")
+            .field("bytes_accuracy", &self.bytes_accuracy)
+            .field("time_accuracy", &self.time_accuracy)
+            .field("count_accuracy", &self.count_accuracy)
+            .field("excluded_metrics", &self.excluded_metrics)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for GeneratePlanDumpOptions {
@@ -86,6 +101,9 @@ impl Default for GeneratePlanDumpOptions {
             ]
             .map(Cow::from)
             .to_vec(),
+            node_dump_displays: VecDeque::from([
+                Arc::new(FullNodeDumpDisplay) as Arc<dyn NodeDumpDisplay>
+            ]),
         }
     }
 }
@@ -123,6 +141,34 @@ impl GeneratePlanDumpOptions {
     ) -> Self {
         self.excluded_metrics = names.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// Prepends `display` to the chain of [NodeDumpDisplay] implementations tried for each node,
+    /// taking priority over previously registered displays (including the default
+    /// [FullNodeDumpDisplay]). Returning `Ok(None)` delegates the node to the next display in the
+    /// chain:
+    ///
+    /// ```
+    /// # use datafusion::physical_plan::ExecutionPlan;
+    /// # use datafusion_distributed::GeneratePlanDumpOptions;
+    /// GeneratePlanDumpOptions::default().with_node_dump_display(|plan: &dyn ExecutionPlan| {
+    ///     Ok((plan.name() == "FilterExec").then(|| "FilterExec: <redacted>".to_string()))
+    /// });
+    /// ```
+    pub fn with_node_dump_display(mut self, display: impl NodeDumpDisplay + 'static) -> Self {
+        self.node_dump_displays.push_front(Arc::new(display));
+        self
+    }
+
+    /// Runs registered [NodeDumpDisplay] implementations in order until one returns `Some`,
+    /// falling back to `plan.name()` if all return `None`.
+    fn display_node(&self, plan: &dyn ExecutionPlan) -> Result<String> {
+        for display in &self.node_dump_displays {
+            if let Some(line) = display.display(plan)? {
+                return Ok(line.into_owned());
+            }
+        }
+        Ok(plan.name().to_string())
     }
 
     /// The relative accuracy kept of the values of `metric`, depending on what it measures.
@@ -210,7 +256,7 @@ fn plan_dump(plan: &Arc<dyn ExecutionPlan>, opts: &GeneratePlanDumpOptions) -> R
         return leaf_dump(leaf, metrics, opts);
     }
     let mut dump = PlanDump {
-        display: one_line(plan),
+        display: opts.display_node(plan.as_ref())?,
         metrics: dump_metrics(metrics.as_ref(), opts)?,
         children: vec![],
         input_stage: None,
@@ -243,11 +289,14 @@ fn leaf_dump(
         .variants
         .iter()
         .enumerate()
-        .map(|(task, variant)| PlanDump {
-            display: format!("t{task}: {}", one_line(variant)),
-            ..Default::default()
+        .map(|(task, variant)| {
+            let display = opts.display_node(variant.as_ref())?;
+            Ok(PlanDump {
+                display: format!("t{task}: {display}"),
+                ..Default::default()
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
     Ok(PlanDump {
         display: LEAF_DISPLAY.to_string(),
         metrics: dump_metrics(metrics.as_ref(), opts)?,
@@ -485,8 +534,9 @@ fn drop_timestamps(value: MetricValue) -> Option<MetricValue> {
     (!value.is_timestamp()).then_some(value)
 }
 
-fn one_line(plan: &Arc<dyn ExecutionPlan>) -> String {
-    let display = displayable(plan.as_ref()).one_line().to_string();
+/// `plan` as `EXPLAIN` displays it in one line, without file lists.
+pub(super) fn one_line(plan: &dyn ExecutionPlan) -> String {
+    let display = displayable(plan).one_line().to_string();
     elide_file_groups(display.trim_end())
 }
 

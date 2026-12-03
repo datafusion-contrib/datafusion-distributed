@@ -32,6 +32,34 @@ tracing::info!(plan_dump = %generate_plan_dump(&plan, GeneratePlanDumpOptions::d
 Log the dump as a field next to the rest of the query's telemetry, like its id and latency, so you
 can find the dump of a slow query afterward.
 
+### Keeping sensitive values out of dumps
+
+By default, each node is displayed with `FullNodeDumpDisplay`, which formats it as `EXPLAIN` does
+in one line (without file lists)—including the values a query filters by, like
+`FilterExec: Rainfall@1 > 5`, and whatever custom nodes print about themselves.
+
+For PII-safe dumps that omit all expressions, literals, column names, table names, and file
+paths—keeping only node names and minimal structural metadata like
+`HashJoinExec: mode=Partitioned, join_type=Inner` or `AggregateExec: mode=Partial`—use
+`MinimalNodeDumpDisplay`:
+
+```rust
+let opts = GeneratePlanDumpOptions::default().with_node_dump_display(MinimalNodeDumpDisplay);
+```
+
+`with_node_dump_display` prepends to the chain of displays tried for each node, so later calls
+override earlier ones (including the default). A display—whether a struct implementing
+`NodeDumpDisplay` or a closure `|plan: &dyn ExecutionPlan| Result<Option<String>>`—returns
+`Ok(Some(…))` to format a node or `Ok(None)` to fall through to the next display in the chain:
+
+```rust
+let opts = GeneratePlanDumpOptions::default()
+    .with_node_dump_display(MinimalNodeDumpDisplay)
+    .with_node_dump_display(|plan: &dyn ExecutionPlan| {
+        Ok((plan.name() == "FilterExec").then(|| "FilterExec: <redacted>".to_string()))
+    });
+```
+
 ## How much a dump costs
 
 A dump is a protobuf message compressed with zstd, so it takes far less space than the rendered
