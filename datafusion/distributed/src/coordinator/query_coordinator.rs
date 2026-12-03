@@ -259,50 +259,46 @@ impl<'a> StageCoordinator<'a> {
         // to it.
         let spawner = self.spawner.clone();
         self.spawner.spawn(async move {
-            let ev = RouteTaskEvent {
-                task_ctx: &task_ctx,
-                metrics: &metrics_set,
-                worker_resolver: worker_resolver.as_ref(),
-                stage_plan: &stage_plan,
-                task_specialized_plan: &task_specialized_plan,
-                task_key,
-                task_count,
-                dialer: &dialer,
+            // Everything that can fail is set up before the worker URL is reported, so that a
+            // failure reaches `connect_to_workers` instead of racing with it.
+            let establish_connection_fut = async {
+                let ev = RouteTaskEvent {
+                    task_ctx: &task_ctx,
+                    metrics: &metrics_set,
+                    worker_resolver: worker_resolver.as_ref(),
+                    stage_plan: &stage_plan,
+                    task_specialized_plan: &task_specialized_plan,
+                    task_key,
+                    task_count,
+                    dialer: &dialer,
+                };
+
+                let start = Instant::now();
+                let Some(response) = RouteTaskHandlers::handle(ev).await else {
+                    return internal_err!("No RouteTaskHandler returned a response");
+                };
+                let response = response?;
+                let coordinator_to_worker_tx = dialer.coordinator_to_worker_tx()?;
+                dynamic_filter_registry
+                    .register_sender(task_key, coordinator_to_worker_tx.clone())?;
+
+                metrics.plan_send_latency.record(&start);
+                metrics.record_worker(&response.url);
+                Ok((response, coordinator_to_worker_tx))
             };
 
-            let start = Instant::now();
-
-            let fut = RouteTaskHandlers::handle(ev);
-            let Some(routing_response_opt) = cancel.run_until_cancelled(fut).await else {
+            let Some(result) = cancel.run_until_cancelled(establish_connection_fut).await else {
                 // Query was canceled, nothing else to do.
                 return Ok(());
             };
-
-            // Everything that can fail is set up before the worker URL is reported, so that a
-            // failure reaches `connect_to_workers` instead of racing with it.
-            let route_task_event_response = match routing_response_opt {
-                Some(Ok(ok)) => ok,
-                Some(Err(err)) => return Ok(_ = worker_url_tx.send(Err(err))),
-                None => {
-                    let err = internal_err!("No RouteTaskHandler returned a response");
-                    return Ok(_ = worker_url_tx.send(err));
-                }
-            };
-            let coordinator_to_worker_tx = match dialer.coordinator_to_worker_tx().and_then(|tx| {
-                dynamic_filter_registry.register_sender(task_key, tx.clone())?;
-                Ok(tx)
-            }) {
-                Ok(tx) => tx,
+            let (response, coordinator_to_worker_tx) = match result {
+                Ok(v) => v,
                 Err(err) => return Ok(_ = worker_url_tx.send(Err(err))),
             };
-
             let RouteTaskEventResponse {
                 url,
                 mut worker_to_coordinator_stream,
-            } = route_task_event_response;
-
-            metrics.plan_send_latency.record(&start);
-            metrics.record_worker(&url);
+            } = response;
 
             let mut load_info_tx_opt = Some(load_info_tx);
             let dynamic_filter_registry_clone = Arc::clone(&dynamic_filter_registry);
