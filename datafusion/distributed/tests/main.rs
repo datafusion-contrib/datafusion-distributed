@@ -13,6 +13,7 @@ mod empty_build_partitions;
 mod empty_columns_between_workers;
 mod error_propagation;
 mod explain_analyze;
+mod file_scan_oversubscription;
 mod introspection;
 mod join;
 mod local_connections;
