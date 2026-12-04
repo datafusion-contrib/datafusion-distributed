@@ -21,3 +21,8 @@ datafusion-proto = { version = "56", default-features = false }
 [workspace.lints.clippy]
 disallowed_types = "deny"
 disallowed-methods = "deny"
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false

@@ -24,6 +24,19 @@ arrow = { version = "60", features = ["test_utils"] }
 tonic = { version = "0.14.1", features = ["transport"] }
 sketches-ddsketch = "0.3"
 url = "2"
+dial9 = { version = "0.5", features = [
+  "tokio",
+  "schedule-latency",
+  "cpu-profiling",
+  "memory-profiling",
+  "process-resource",
+  "linux-socket",
+] }
+
+[features]
+# Linux-only async task dumps at idle yield points (requires `--cfg tokio_unstable`
+# on Linux x86, x86_64, or aarch64).
+taskdump = ["dial9/taskdump"]
 
 [dev-dependencies]
 criterion = "0.5"

@@ -16,6 +16,9 @@
 // under the License.
 
 use crate::backend::BenchmarkBackend;
+use crate::dial9_telemetry::{
+    record_query_iteration_completed, record_query_iteration_start, record_query_plan_completed,
+};
 use crate::local_workers::LocalWorkers;
 use crate::results::{BenchResult, BenchmarkRun, QueryIter, dataset_path};
 use crate::stats::stats_estimation_q_error;
@@ -275,20 +278,31 @@ impl RunOpt {
 
         'outer: for i in 0..iterations {
             let start = Instant::now();
+            record_query_iteration_start(id, i);
 
             for query in sql.split(";").map(|v| v.trim()) {
                 if query.starts_with("create") || query.starts_with("drop") {
-                    self.execute_query(ctx, query).await?;
+                    // `SessionContext::sql` runs DDL eagerly, so there is nothing to plan or
+                    // collect, and no `QueryPlanCompleted` event is emitted for it.
+                    ctx.sql(query).await?;
                     continue;
                 } else if query.is_empty() {
                     continue;
                 }
 
-                match self.execute_query(ctx, query).await {
+                match self.execute_query(ctx, id, i, query).await {
                     Ok((result, n_tasks, physical_plan)) => {
                         let elapsed = start.elapsed();
                         let ms = elapsed.as_secs_f64() * 1000.0;
                         let row_count = result.iter().map(|b| b.num_rows()).sum();
+                        record_query_iteration_completed(
+                            id,
+                            i,
+                            elapsed.as_micros() as u64,
+                            row_count,
+                            n_tasks,
+                            None,
+                        );
                         let physical_plan = if self.debug || dynamic {
                             rewrite_distributed_plan_with_metrics(
                                 physical_plan,
@@ -336,6 +350,15 @@ impl RunOpt {
                         });
                     }
                     Err(err) => {
+                        let elapsed = start.elapsed();
+                        record_query_iteration_completed(
+                            id,
+                            i,
+                            elapsed.as_micros() as u64,
+                            0,
+                            0,
+                            Some(err.to_string()),
+                        );
                         eprintln!("Query {id} iteration {i} failed: {err}");
                         bench_query.iterations.push(QueryIter {
                             elapsed: Duration::from_millis(0),
@@ -358,8 +381,11 @@ impl RunOpt {
     async fn execute_query(
         &self,
         ctx: &SessionContext,
+        query_id: &str,
+        iteration: usize,
         sql: &str,
     ) -> Result<(Vec<RecordBatch>, usize, Arc<dyn ExecutionPlan>)> {
+        let plan_start = Instant::now();
         let plan = ctx.sql(sql).await?;
         let (state, plan) = plan.into_parts();
 
@@ -372,6 +398,12 @@ impl RunOpt {
             }
             Ok(Transformed::no(node))
         })?;
+        record_query_plan_completed(
+            query_id,
+            iteration,
+            plan_start.elapsed().as_micros() as u64,
+            n_tasks,
+        );
         let result = collect(physical_plan.clone(), state.task_ctx()).await?;
         Ok((result, n_tasks, physical_plan))
     }
