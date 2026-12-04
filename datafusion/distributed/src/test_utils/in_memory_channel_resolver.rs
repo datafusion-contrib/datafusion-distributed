@@ -204,6 +204,9 @@ pub async fn start_in_memory_cluster(
         .with_distributed_planner()
         .with_distributed_worker_resolver(InMemoryWorkerResolver::new(num_workers))
         .with_distributed_channel_resolver(resolver)
+        // Keep plans stable: oversubscribing file scans would multiply every leaf's partitions.
+        .with_distributed_file_scan_config_max_oversubscription(1.0)
+        .unwrap()
         .build();
     SessionContext::from(state)
 }

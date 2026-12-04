@@ -11,6 +11,7 @@ use datafusion::datasource::source::DataSource;
 use datafusion::error::Result;
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::ExecutionPlanProperties;
+use datafusion::prelude::SessionConfig;
 use std::sync::Arc;
 
 pub(crate) fn file_scan_config_desired_task_count(
@@ -21,7 +22,18 @@ pub(crate) fn file_scan_config_desired_task_count(
     let file_scan: &FileScanConfig = dse.data_source().downcast_ref()?;
 
     let d_cfg = DistributedConfig::from_session_config(cfg).ok()?;
+    let task_count = bytes_based_task_count(file_scan, cfg, d_cfg);
 
+    Some(Ok(DesiredTaskCountEventResponse::soft(task_count)))
+}
+
+/// Number of tasks needed for every partition of every task to scan
+/// `file_scan_config_bytes_per_partition` bytes, with `target_partitions` partitions per task.
+fn bytes_based_task_count(
+    file_scan: &FileScanConfig,
+    cfg: &SessionConfig,
+    d_cfg: &DistributedConfig,
+) -> f64 {
     let mut total_bytes = 0;
     for file_group in &file_scan.file_groups {
         for file in file_group.files() {
@@ -31,9 +43,7 @@ pub(crate) fn file_scan_config_desired_task_count(
 
     let bytes_per_partition = d_cfg.file_scan_config_bytes_per_partition.max(1) as f64;
     let target_partitions = cfg.target_partitions().max(1) as f64;
-    let task_count = total_bytes as f64 / bytes_per_partition / target_partitions;
-
-    Some(Ok(DesiredTaskCountEventResponse::soft(task_count)))
+    total_bytes as f64 / bytes_per_partition / target_partitions
 }
 
 pub(crate) fn file_scan_config_scale_up_leaf_node(
@@ -42,13 +52,24 @@ pub(crate) fn file_scan_config_scale_up_leaf_node(
     let dse = ev.plan.downcast_ref::<DataSourceExec>()?;
     let file_scan = dse.data_source().downcast_ref::<FileScanConfig>()?;
 
-    let partition_count = ev.plan.output_partitioning().partition_count();
+    let mut partition_count = ev.plan.output_partitioning().partition_count();
 
     let is_sorted = file_scan.eq_properties().output_ordering().is_some();
     let is_pre_partitioned = !matches!(
         file_scan.output_partitioning(),
         Partitioning::UnknownPartitioning(_) | Partitioning::RoundRobinBatch(_)
     );
+
+    // When the scan wanted more tasks than it got, give each task more partitions so they
+    // still scan about `file_scan_config_bytes_per_partition` bytes each. Pre-partitioned scans
+    // keep their partition count, as co-located scans must agree on it.
+    if !is_pre_partitioned {
+        let d_cfg = ok_or_some_err!(DistributedConfig::from_session_config(ev.session_config));
+        let task_count = bytes_based_task_count(file_scan, ev.session_config, d_cfg);
+        let oversubscription = (task_count / ev.task_count.max(1) as f64)
+            .clamp(1.0, d_cfg.file_scan_config_max_oversubscription);
+        partition_count = (partition_count as f64 * oversubscription) as usize;
+    }
     let supports_byte_range_partitioning = !file_scan.file_compression_type.is_compressed()
         && file_scan.file_source.supports_repartitioning();
     let supports_repartitioning = supports_byte_range_partitioning && !is_pre_partitioned;

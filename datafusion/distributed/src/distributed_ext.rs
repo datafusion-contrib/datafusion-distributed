@@ -316,6 +316,21 @@ pub trait DistributedExt: Sized {
         bytes_per_partition: usize,
     ) -> Result<(), DataFusionError>;
 
+    /// Sets the maximum factor by which a file scan task may oversubscribe `target_partitions` when
+    /// the scan would need more tasks than it is assigned, so that each partition still scans
+    /// about [DistributedExt::with_distributed_file_scan_config_bytes_per_partition] bytes.
+    /// Defaults to 3.0. Set to 1.0 to disable.
+    fn with_distributed_file_scan_config_max_oversubscription(
+        self,
+        factor: f64,
+    ) -> Result<Self, DataFusionError>;
+
+    /// Same as [DistributedExt::with_distributed_file_scan_config_max_oversubscription] but with an in-place mutation.
+    fn set_distributed_file_scan_config_max_oversubscription(
+        &mut self,
+        factor: f64,
+    ) -> Result<(), DataFusionError>;
+
     /// The number of tasks in each stage is calculated in a bottom-to-top fashion.
     ///
     /// Bottom stages containing leaf nodes will provide an estimation of the amount of tasks
@@ -927,6 +942,15 @@ impl DistributedExt for SessionConfig {
         Ok(())
     }
 
+    fn set_distributed_file_scan_config_max_oversubscription(
+        &mut self,
+        factor: f64,
+    ) -> Result<(), DataFusionError> {
+        let d_cfg = DistributedConfig::from_config_options_mut(self.options_mut())?;
+        d_cfg.file_scan_config_max_oversubscription = factor;
+        Ok(())
+    }
+
     fn set_distributed_cardinality_effect_task_scale_factor(
         &mut self,
         factor: f64,
@@ -1141,6 +1165,10 @@ impl DistributedExt for SessionConfig {
             #[expr($?;Ok(self))]
             fn with_distributed_file_scan_config_bytes_per_partition(mut self, bytes_per_partition: usize) -> Result<Self, DataFusionError>;
 
+            #[call(set_distributed_file_scan_config_max_oversubscription)]
+            #[expr($?;Ok(self))]
+            fn with_distributed_file_scan_config_max_oversubscription(mut self, factor: f64) -> Result<Self, DataFusionError>;
+
             #[call(set_distributed_cardinality_effect_task_scale_factor)]
             #[expr($?;Ok(self))]
             fn with_distributed_cardinality_effect_task_scale_factor(mut self, factor: f64) -> Result<Self, DataFusionError>;
@@ -1292,6 +1320,11 @@ impl DistributedExt for SessionStateBuilder {
             #[call(set_distributed_file_scan_config_bytes_per_partition)]
             #[expr($?;Ok(self))]
             fn with_distributed_file_scan_config_bytes_per_partition(mut self, bytes_per_partition: usize) -> Result<Self, DataFusionError>;
+
+            fn set_distributed_file_scan_config_max_oversubscription(&mut self, factor: f64) -> Result<(), DataFusionError>;
+            #[call(set_distributed_file_scan_config_max_oversubscription)]
+            #[expr($?;Ok(self))]
+            fn with_distributed_file_scan_config_max_oversubscription(mut self, factor: f64) -> Result<Self, DataFusionError>;
 
             fn set_distributed_cardinality_effect_task_scale_factor(&mut self, factor: f64) -> Result<(), DataFusionError>;
             #[call(set_distributed_cardinality_effect_task_scale_factor)]
@@ -1478,6 +1511,11 @@ impl DistributedExt for SessionState {
             #[expr($?;Ok(self))]
             fn with_distributed_file_scan_config_bytes_per_partition(mut self, bytes_per_partition: usize) -> Result<Self, DataFusionError>;
 
+            fn set_distributed_file_scan_config_max_oversubscription(&mut self, factor: f64) -> Result<(), DataFusionError>;
+            #[call(set_distributed_file_scan_config_max_oversubscription)]
+            #[expr($?;Ok(self))]
+            fn with_distributed_file_scan_config_max_oversubscription(mut self, factor: f64) -> Result<Self, DataFusionError>;
+
             fn set_distributed_cardinality_effect_task_scale_factor(&mut self, factor: f64) -> Result<(), DataFusionError>;
             #[call(set_distributed_cardinality_effect_task_scale_factor)]
             #[expr($?;Ok(self))]
@@ -1655,6 +1693,11 @@ impl DistributedExt for SessionContext {
             #[call(set_distributed_file_scan_config_bytes_per_partition)]
             #[expr($?;Ok(self))]
             fn with_distributed_file_scan_config_bytes_per_partition(self, bytes_per_partition: usize) -> Result<Self, DataFusionError>;
+
+            fn set_distributed_file_scan_config_max_oversubscription(&mut self, factor: f64) -> Result<(), DataFusionError>;
+            #[call(set_distributed_file_scan_config_max_oversubscription)]
+            #[expr($?;Ok(self))]
+            fn with_distributed_file_scan_config_max_oversubscription(self, factor: f64) -> Result<Self, DataFusionError>;
 
             fn set_distributed_cardinality_effect_task_scale_factor(&mut self, factor: f64) -> Result<(), DataFusionError>;
             #[call(set_distributed_cardinality_effect_task_scale_factor)]

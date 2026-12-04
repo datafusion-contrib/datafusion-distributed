@@ -12,6 +12,11 @@ extensions_options! {
         /// are used, and the scan is distributed.
         /// Lowering this number will increase parallelism.
         pub file_scan_config_bytes_per_partition: usize, default = 16 * 1024 * 1024
+        /// Maximum factor by which a file scan task may oversubscribe `target_partitions`. When a
+        /// scan would need more tasks than it is assigned (e.g. because there are not enough
+        /// workers), each task scans more partitions so each still scans about
+        /// `file_scan_config_bytes_per_partition` bytes. Set to 1.0 to disable.
+        pub file_scan_config_max_oversubscription: f64, default = 3.0
         /// Task multiplying factor for when a node declares that it changes the cardinality
         /// of the data:
         /// - If a node is increasing the cardinality of the data, this factor will increase.

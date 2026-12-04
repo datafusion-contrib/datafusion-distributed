@@ -250,6 +250,8 @@ impl TestPlanBuilder {
     fn build_config(&self) -> SessionConfig {
         let mut d_cfg = DistributedConfig {
             broadcast_joins: self.broadcast_joins,
+            // Keep plans stable: oversubscribing file scans would multiply every leaf's partitions.
+            file_scan_config_max_oversubscription: 1.0,
             ..Default::default()
         };
         // Option fields: Some overrides, None inherits the DistributedConfig default
