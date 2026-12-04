@@ -68,7 +68,7 @@ mod tests {
         let plan = IcebergTestHarness::builder()
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(create_taxi_table().await?)
-            .with_config_option("iceberg.data_file_concurrency_limit", 1)
+            .with_config_option("iceberg.execution.data_file_concurrency_limit", 1)
             .configure_session(|mut state| {
                 let session = state.config().get_or_insert_default();
                 session.options_mut().execution.target_partitions = 1;

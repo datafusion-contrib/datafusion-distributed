@@ -9,10 +9,9 @@ use iceberg_datafusion::codec::IcebergPhysicalCodec;
 use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 
 use crate::IcebergFileIOCodec;
-use crate::config::{reader_config, task_context_with_config};
 use crate::file_io_codec::FileIOCodec;
 
-/// Adapts DFD's storage and reader configuration to the upstream eager codec.
+/// Adapts DFD's storage and runtime configuration to the upstream eager codec.
 /// The plan format, task serialization and data source belong to datafusion-iceberg.
 #[derive(Debug, Clone)]
 pub struct IcebergCodec {
@@ -61,9 +60,8 @@ impl PhysicalExtensionCodec for IcebergCodec {
         ctx: &TaskContext,
         proto_converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let context = task_context_with_config(ctx, reader_config(ctx.session_config()));
         self.upstream()
-            .try_decode(buf, inputs, &context, proto_converter)
+            .try_decode(buf, inputs, ctx, proto_converter)
     }
 
     fn try_encode(

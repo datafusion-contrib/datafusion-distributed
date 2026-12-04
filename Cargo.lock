@@ -4140,7 +4140,7 @@ dependencies = [
 [[package]]
 name = "iceberg-datafusion"
 version = "0.12.0"
-source = "git+https://github.com/alexanderbianchi/datafusion-iceberg-upstream.git?rev=fcea4bf7e92785f3bcb1d8ada7aed22f0778dfd6#fcea4bf7e92785f3bcb1d8ada7aed22f0778dfd6"
+source = "git+https://github.com/alexanderbianchi/datafusion-iceberg-upstream.git?rev=598af418bfa8231ea40b269e7f8c63c5e3555c1d#598af418bfa8231ea40b269e7f8c63c5e3555c1d"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6050,7 +6050,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.119",

@@ -1,7 +1,7 @@
 # DataFusion Distributed Iceberg
 
 Read-only Apache Iceberg tables for DataFusion Distributed, using the upstream
-DataFusion–Iceberg source, task provider and physical codec.
+DataFusion–Iceberg table provider, factory, source, task provider and physical codec.
 
 ```rust
 use datafusion::execution::SessionStateBuilder;
@@ -34,7 +34,7 @@ Coordinator discovery → upstream provider → per-task file assignment → ups
 File discovery completes during physical planning on the configured I/O runtime.
 Dropping planning cancels discovery. Workers receive their native file tasks;
 they do not reopen tables or repeat discovery. There is no distributed lazy feed,
-DFD-specific data source, or DFD Iceberg protobuf plan format.
+DFD-specific table provider or data source, or DFD Iceberg protobuf plan format.
 
 DFD sizes tasks from selected input file lengths, bounded by file count. For
 multiple tasks it assigns largest files to the least-loaded task, then cycles
@@ -51,16 +51,33 @@ to upstream `IcebergPhysicalCodec`.
 
 ## Configuration and statistics
 
-The DFD reader options remain available:
+The integration registers upstream `IcebergDataFusionConfig` and enables
+`iceberg.execution.eager_file_planning`. It defaults
+`iceberg.execution.data_file_concurrency_limit` to 8 when installing a new config;
+`iceberg.execution.column_stats_enabled` enables column metrics. Reader pruning,
+page indexes and bloom filters follow DataFusion's Parquet settings and defaults.
+There is no separate DFD Iceberg config or reader translation.
 
-- `iceberg.data_file_concurrency_limit` (default 8)
-- `iceberg.row_group_filtering_enabled` (default true)
-- `iceberg.row_selection_enabled` (default false)
-- `iceberg.column_stats_enabled` (default false)
+A typed `ArrowReaderOptions` session extension overrides reader settings; install
+it on every participant because typed extensions are not automatically transported.
+Explicit reader objects are not serialized.
 
-Reader settings are translated to upstream `ArrowReaderOptions`. A typed session
-extension overrides them; install typed overrides on every participant because
-they are not automatically transported. Explicit reader objects are not serialized.
+For programmatic tables use the re-exported upstream `IcebergTableProvider` and
+`IcebergCatalogProvider`. Configure them with `IcebergTableProviderOptions`:
+
+```rust
+let catalog = IcebergCatalogProvider::catalog_builder(client)
+    .with_table_options(IcebergTableProviderOptions {
+        runtime: Some(runtime),
+        read_only: true,
+    })
+    .build().await?;
+```
+
+The SQL factory is also upstream and receives these options during integration
+registration. It handles `iceberg.snapshot_id` without passing it to storage.
+Manually registered live catalogs must explicitly disable writes when used for
+this read-only distributed integration.
 
 Rows come from assigned file record counts. Optional column metrics travel with
 the tasks and are aggregated for each assignment and partition. Predicates,
@@ -82,8 +99,8 @@ custom decoder is an error.
 
 ## Draft limitations
 
-This draft pins a companion upstream branch combining codec PR #158 and eager
-column statistics. Replace the temporary Git pin after those changes land.
+This draft pins a companion upstream branch combining codec PR #158, eager
+column statistics, and table/catalog configuration. Replace the temporary Git pin after those changes land.
 
 - Distributed lazy streaming and Iceberg dynamic-filter consumption are removed.
   Static predicate pushdown and DataFusion residual filters still apply.

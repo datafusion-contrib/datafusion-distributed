@@ -55,7 +55,7 @@ mod tests {
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(create_taxi_table().await?)
             // With sequential reads, fetch observes the supplied file order.
-            .with_config_option("iceberg.data_file_concurrency_limit", 1)
+            .with_config_option("iceberg.execution.data_file_concurrency_limit", 1)
             .build()
             .await?;
         let plan = harness.scan().await?;

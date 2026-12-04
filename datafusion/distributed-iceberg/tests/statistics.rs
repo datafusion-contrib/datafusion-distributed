@@ -62,7 +62,7 @@ mod tests {
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(create_taxi_table().await?)
             .with_table_option("iceberg.snapshot_id", "1")
-            .with_config_option("iceberg.column_stats_enabled", true)
+            .with_config_option("iceberg.execution.column_stats_enabled", true)
             .build()
             .await?;
         // The manifest's partition summary excludes this query. Delete the manifest
@@ -111,7 +111,7 @@ mod tests {
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(table)
             .with_table_option("iceberg.snapshot_id", "2")
-            .with_config_option("iceberg.column_stats_enabled", true)
+            .with_config_option("iceberg.execution.column_stats_enabled", true)
             .build()
             .await?;
         let stats = query_statistics(&harness, "SELECT * FROM metrics").await?;
@@ -159,7 +159,7 @@ mod tests {
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(table)
             .with_table_option("iceberg.snapshot_id", "2")
-            .with_config_option("iceberg.column_stats_enabled", true)
+            .with_config_option("iceberg.execution.column_stats_enabled", true)
             .build()
             .await?;
         let stats = query_statistics(
@@ -259,7 +259,7 @@ mod tests {
         let (plan, batches) = IcebergTestHarness::builder()
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(create_taxi_table().await?)
-            .with_config_option("iceberg.column_stats_enabled", true)
+            .with_config_option("iceberg.execution.column_stats_enabled", true)
             .query("SELECT count(*) FROM taxi")
             .await?;
 

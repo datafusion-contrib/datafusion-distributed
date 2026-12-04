@@ -12,7 +12,7 @@ mod tests {
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(create_taxi_table().await?)
             .with_workers(2)
-            .with_config_option("iceberg.column_stats_enabled", true)
+            .with_config_option("iceberg.execution.column_stats_enabled", true)
             .query("SELECT pickup_date, COUNT(*) AS trips FROM taxi WHERE pickup_date IN (DATE '2024-01-10', DATE '2024-01-11') GROUP BY pickup_date ORDER BY pickup_date")
             .await?;
         insta::assert_snapshot!(rows, @"

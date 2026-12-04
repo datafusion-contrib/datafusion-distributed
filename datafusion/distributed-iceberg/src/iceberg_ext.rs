@@ -5,12 +5,15 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_distributed::DistributedExt;
 use delegate::delegate;
 use iceberg::io::StorageFactory;
+use iceberg_datafusion::{
+    DataFileConcurrencyLimit, IcebergDataFusionConfig, IcebergTableProviderOptions,
+};
 use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 
+use crate::IcebergTableProviderFactory;
 use crate::distributed_desired_task_count_handler::iceberg_desired_task_count;
 use crate::distributed_scale_up_handler::iceberg_scale_up;
 use crate::{IcebergCodec, IcebergFileIOCodec};
-use crate::{IcebergConfig, IcebergTableProviderFactory};
 
 /// Configuration required to register the Iceberg SQL integration.
 #[derive(Clone)]
@@ -53,19 +56,21 @@ pub trait IcebergExt: Sized {
     /// Sets the maximum number of Iceberg data files read concurrently.
     fn with_iceberg_data_file_concurrency_limit(self, limit: usize) -> Self;
 
-    /// Enables or disables Parquet row-group filtering for Iceberg reads.
+    /// Sets DataFusion Parquet pruning for Iceberg and other Parquet readers.
     fn set_iceberg_row_group_filtering_enabled(&mut self, enabled: bool);
 
-    /// Enables or disables Parquet row-group filtering for Iceberg reads.
+    /// Sets DataFusion Parquet pruning for Iceberg and other Parquet readers.
     fn with_iceberg_row_group_filtering_enabled(self, enabled: bool) -> Self;
 
-    /// Enables or disables row-level selection for Iceberg reads.
+    /// Sets DataFusion page-index selection for Iceberg and other Parquet readers.
     fn set_iceberg_row_selection_enabled(&mut self, enabled: bool);
 
-    /// Enables or disables row-level selection for Iceberg reads.
+    /// Sets DataFusion page-index selection for Iceberg and other Parquet readers.
     fn with_iceberg_row_selection_enabled(self, enabled: bool) -> Self;
 
+    /// Enables upstream assigned-file column statistics.
     fn set_iceberg_column_stats_enabled(&mut self, enabled: bool);
+    /// Enables upstream assigned-file column statistics.
     fn with_iceberg_column_stats_enabled(self, enabled: bool) -> Self;
 }
 
@@ -78,41 +83,48 @@ trait IcebergConfigExt {
 
 impl IcebergConfigExt for SessionConfig {
     fn set_iceberg_data_file_concurrency_limit(&mut self, limit: usize) {
-        iceberg_config_mut(self).data_file_concurrency_limit = limit;
+        iceberg_config_mut(self)
+            .execution
+            .data_file_concurrency_limit = DataFileConcurrencyLimit::Fixed(limit);
     }
 
     fn set_iceberg_row_group_filtering_enabled(&mut self, enabled: bool) {
-        iceberg_config_mut(self).row_group_filtering_enabled = enabled;
+        self.options_mut().execution.parquet.pruning = enabled;
     }
 
     fn set_iceberg_row_selection_enabled(&mut self, enabled: bool) {
-        iceberg_config_mut(self).row_selection_enabled = enabled;
+        self.options_mut().execution.parquet.enable_page_index = enabled;
     }
 
     fn set_iceberg_column_stats_enabled(&mut self, enabled: bool) {
-        iceberg_config_mut(self).column_stats_enabled = enabled;
+        iceberg_config_mut(self).execution.column_stats_enabled = enabled;
     }
 }
 
-fn iceberg_config_mut(config: &mut SessionConfig) -> &mut IcebergConfig {
-    if config.options().extensions.get::<IcebergConfig>().is_none() {
-        config
-            .options_mut()
-            .extensions
-            .insert(IcebergConfig::default());
+fn iceberg_config_mut(config: &mut SessionConfig) -> &mut IcebergDataFusionConfig {
+    if config
+        .options()
+        .extensions
+        .get::<IcebergDataFusionConfig>()
+        .is_none()
+    {
+        let mut iceberg = IcebergDataFusionConfig::default();
+        iceberg.execution.data_file_concurrency_limit = DataFileConcurrencyLimit::Fixed(8);
+        config.options_mut().extensions.insert(iceberg);
     }
-
     config
         .options_mut()
         .extensions
-        .get_mut::<IcebergConfig>()
-        .expect("IcebergConfig was inserted above")
+        .get_mut::<IcebergDataFusionConfig>()
+        .expect("IcebergDataFusionConfig was inserted above")
 }
 
 const TABLE_FACTORY_IDENTIFIER: &str = "ICEBERG";
 
 fn set_iceberg_integration(state: &mut SessionState, options: IcebergIntegrationOptions) {
-    iceberg_config_mut(state.config_mut());
+    iceberg_config_mut(state.config_mut())
+        .execution
+        .eager_file_planning = true;
     let mut codec = IcebergCodec::new(
         Arc::clone(&options.storage_factory),
         options.iceberg_runtime.clone(),
@@ -122,10 +134,13 @@ fn set_iceberg_integration(state: &mut SessionState, options: IcebergIntegration
     }
     state.table_factories_mut().insert(
         TABLE_FACTORY_IDENTIFIER.to_string(),
-        Arc::new(IcebergTableProviderFactory::new_with_runtime(
-            options.storage_factory,
-            options.iceberg_runtime,
-        )),
+        Arc::new(
+            IcebergTableProviderFactory::new_with_storage_factory(options.storage_factory)
+                .with_table_options(IcebergTableProviderOptions {
+                    runtime: Some(options.iceberg_runtime),
+                    read_only: true,
+                }),
+        ),
     );
     state.set_distributed_desired_task_count_handler(iceberg_desired_task_count);
     state.set_distributed_scale_up_leaf_node_handler(iceberg_scale_up);
@@ -134,7 +149,9 @@ fn set_iceberg_integration(state: &mut SessionState, options: IcebergIntegration
 
 impl IcebergExt for SessionStateBuilder {
     fn set_iceberg_integration(&mut self, options: IcebergIntegrationOptions) {
-        iceberg_config_mut(self.config().get_or_insert_default());
+        iceberg_config_mut(self.config().get_or_insert_default())
+            .execution
+            .eager_file_planning = true;
         let mut codec = IcebergCodec::new(
             Arc::clone(&options.storage_factory),
             options.iceberg_runtime.clone(),
@@ -144,10 +161,13 @@ impl IcebergExt for SessionStateBuilder {
         }
         self.table_factories().get_or_insert_default().insert(
             TABLE_FACTORY_IDENTIFIER.to_string(),
-            Arc::new(IcebergTableProviderFactory::new_with_runtime(
-                options.storage_factory,
-                options.iceberg_runtime,
-            )),
+            Arc::new(
+                IcebergTableProviderFactory::new_with_storage_factory(options.storage_factory)
+                    .with_table_options(IcebergTableProviderOptions {
+                        runtime: Some(options.iceberg_runtime),
+                        read_only: true,
+                    }),
+            ),
         );
         self.set_distributed_desired_task_count_handler(iceberg_desired_task_count);
         // Same hooks as SessionState, registered before the builder creates the state.
