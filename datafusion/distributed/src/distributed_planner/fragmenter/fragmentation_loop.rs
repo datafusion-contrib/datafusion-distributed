@@ -251,10 +251,17 @@ fn fragmentation_pass(
 
     let broadcast_joins_enabled = nb_ctx.d_cfg.broadcast_joins;
 
+    let defers_probe_side = defers_probe_side(&plan, nb_ctx);
     let mut processed_children = Vec::with_capacity(plan.children().len());
     let mut any_children_transformed = false;
     let mut pending_stages = vec![];
     for child in plan.children() {
+        if defers_probe_side && !pending_stages.is_empty() {
+            // The build side is still building: the probe side is left as it is, see
+            // [defers_probe_side].
+            processed_children.push(Arc::clone(child));
+            continue;
+        }
         let result = fragmentation_pass(Arc::clone(child), Some(&plan), nb_ctx)?;
         any_children_transformed |= result.transformed;
         pending_stages.extend(result.pending_stages);
@@ -479,6 +486,41 @@ fn fragmentation_pass(
         let plan = nb_ctx.annotations.with(plan, task_count);
         Ok(FragmentationResult::new(plan, any_children_transformed))
     }
+}
+
+/// Whether the walk leaves the probe side of `plan` alone while its build side has pending stages.
+///
+/// When the remainder replanner can turn a partitioned join into a broadcast join, it decides so
+/// once the build side is built, from its runtime statistics. If the probe side was walked in the
+/// meantime, its hash repartition already is a shuffle stage, and the most a broadcast can do is
+/// turning it into a round-robin shuffle. Left alone, the probe side is not a stage yet when the
+/// join is decided, so a broadcast join can drop its hash repartition and keep the probe side in
+/// the join's stage:
+///
+/// ```text
+/// HashJoinExec: Partitioned               HashJoinExec: CollectLeft
+/// ├─ Pending(Stage 1)            ──>      ├─ CoalescePartitionsExec
+/// └─ RepartitionExec: Hash([b.k])         │  └─ [Stage 1] NetworkBroadcastExec
+///    └─ DataSourceExec: b                 └─ DataSourceExec: b
+/// ```
+///
+/// A join that stays partitioned gets its probe side delimited by the next walk, which starts it
+/// later than if it had been walked along with its build side.
+fn defers_probe_side(plan: &Arc<dyn ExecutionPlan>, nb_ctx: &FragmentationContext<'_>) -> bool {
+    let Some(join) = plan.downcast_ref::<HashJoinExec>() else {
+        return false;
+    };
+    let probe_is_hash_repartition = join
+        .right()
+        .downcast_ref::<RepartitionExec>()
+        .is_some_and(|r| matches!(r.partitioning(), Partitioning::Hash(_, _)));
+    nb_ctx.d_cfg.dynamic_plan_remainder_replanning
+        && nb_ctx.d_cfg.broadcast_joins
+        && nb_ctx.cfg.options().optimizer.join_reordering
+        && join.mode == PartitionMode::Partitioned
+        && !join.null_aware
+        && is_left_broadcast_safe(join.join_type())
+        && probe_is_hash_repartition
 }
 
 /// Swaps every [PendingNetworkBoundaryExec] whose stage is ready for its network boundary,
