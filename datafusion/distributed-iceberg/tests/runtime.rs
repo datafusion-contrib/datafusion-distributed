@@ -6,13 +6,14 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use datafusion::common::{DataFusionError, Result};
+    use datafusion::execution::TaskContext;
     use datafusion_distributed::DistributedExt;
-    use datafusion_distributed_iceberg::{IcebergExt, IcebergIntegrationOptions};
+    use datafusion_distributed_iceberg::{FileIOCodec, IcebergExt, IcebergIntegrationOptions};
     use datafusion_distributed_iceberg_test_tools::{IcebergTestHarness, create_taxi_table};
     use futures::stream::BoxStream;
     use iceberg::io::{
-        FileMetadata, FileRead, FileWrite, InputFile, LocalFsStorageFactory, OutputFile, Storage,
-        StorageConfig, StorageFactory,
+        FileIO, FileIOBuilder, FileMetadata, FileRead, FileWrite, InputFile, LocalFsStorageFactory,
+        OutputFile, Storage, StorageConfig, StorageFactory,
     };
     use serde::{Deserialize, Serialize};
     use tokio::runtime::{Builder, Handle, Id};
@@ -35,12 +36,14 @@ mod tests {
         query.block_on(async {
             let (_, rows) = IcebergTestHarness::builder()
                 .with_session_extension(move |state| {
+                    let factory = Arc::new(ObservedFactory {
+                        reads: observed.clone(),
+                    });
                     state.with_iceberg_integration(IcebergIntegrationOptions {
-                        storage_factory: Arc::new(ObservedFactory {
-                            reads: observed.clone(),
-                        }),
+                        storage_factory: factory.clone(),
                         iceberg_runtime: runtime.clone(),
-                        ..Default::default()
+                        // Reattach the process-local recorder through upstream's hook.
+                        file_io_codec: Some(factory),
                     })
                 })
                 .with_table(create_taxi_table().await?)
@@ -74,6 +77,16 @@ mod tests {
     struct ObservedFactory {
         #[serde(skip)]
         reads: Arc<Mutex<Vec<Id>>>,
+    }
+
+    impl FileIOCodec for ObservedFactory {
+        fn try_encode(&self, _file_io: &FileIO, _buf: &mut Vec<u8>) -> Result<()> {
+            Ok(())
+        }
+
+        fn try_decode(&self, _buf: &[u8], _ctx: &TaskContext) -> Result<FileIO> {
+            Ok(FileIOBuilder::new(Arc::new(self.clone())).build())
+        }
     }
 
     #[typetag::serde]

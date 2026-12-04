@@ -46,8 +46,10 @@ one empty partition.
 `IcebergDataSource` and `EagerFileScanTaskProvider` are upstream types re-exported
 by this crate. Inspect `file_scan_task_provider()`, downcast it through `Any`, and
 use `tasks()` or `groups()` for routing and assignment inspection.
-`IcebergCodec` only adapts process-local runtime, storage and reader configuration
-to upstream `IcebergPhysicalCodec`.
+The integration registers upstream `IcebergPhysicalCodec` directly with the
+process-local runtime. Its default FileIO serialization carries the storage
+configuration and factory to workers. DFD does not implement a physical-plan
+codec, a FileIO codec, or a storage serialization envelope.
 
 ## Configuration and statistics
 
@@ -91,11 +93,14 @@ is read to obtain these metadata estimates.
 
 ## Custom FileIO
 
-Set `IcebergIntegrationOptions::file_io_codec` on all participants. Implement
-`IcebergFileIOCodec::encode` and `decode` to transport opaque bytes and rebuild
-storage with the worker's `TaskContext`. Otherwise, the adapter transports storage
-properties and uses the worker's configured storage factory. A missing required
-custom decoder is an error.
+The default uses upstream FileIO serialization without any custom hook.
+`IcebergIntegrationOptions::storage_factory` configures the upstream SQL table
+factory; it is not substituted for the serialized factory during worker decoding.
+
+If an application needs custom FileIO reconstruction, implement upstream
+`FileIOCodec::try_encode` and `try_decode` and supply it through
+`IcebergIntegrationOptions::file_io_codec` on all participants. The trait is
+re-exported unchanged, and its decoder receives the worker's `TaskContext`.
 
 ## Draft limitations
 

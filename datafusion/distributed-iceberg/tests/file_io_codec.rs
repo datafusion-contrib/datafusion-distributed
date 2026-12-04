@@ -5,9 +5,7 @@ mod tests {
     use datafusion::common::{Result, exec_err};
     use datafusion::execution::{SessionStateBuilder, TaskContext};
     use datafusion_distributed::DistributedExt;
-    use datafusion_distributed_iceberg::{
-        IcebergExt, IcebergFileIOCodec, IcebergIntegrationOptions,
-    };
+    use datafusion_distributed_iceberg::{FileIOCodec, IcebergExt, IcebergIntegrationOptions};
     use datafusion_distributed_iceberg_test_tools::{IcebergTestHarness, create_taxi_table};
     use iceberg::io::{FileIO, FileIOBuilder, LocalFsStorageFactory};
 
@@ -66,13 +64,14 @@ mod tests {
     #[derive(Debug)]
     struct QueryStorage(String);
 
-    impl IcebergFileIOCodec for QueryFileIOCodec {
-        fn encode(&self, file_io: &FileIO) -> Result<Vec<u8>> {
+    impl FileIOCodec for QueryFileIOCodec {
+        fn try_encode(&self, file_io: &FileIO, buf: &mut Vec<u8>) -> Result<()> {
             assert_eq!(file_io.config().props()["fixture.storage"], "original");
-            Ok(vec![0, 255, 128, 1])
+            buf.extend_from_slice(&[0, 255, 128, 1]);
+            Ok(())
         }
 
-        fn decode(&self, bytes: &[u8], ctx: &TaskContext) -> Result<FileIO> {
+        fn try_decode(&self, bytes: &[u8], ctx: &TaskContext) -> Result<FileIO> {
             assert_eq!(bytes, &[0, 255, 128, 1]);
             let storage = ctx
                 .session_config()

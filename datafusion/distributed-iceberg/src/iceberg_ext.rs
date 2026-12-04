@@ -5,6 +5,7 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_distributed::DistributedExt;
 use delegate::delegate;
 use iceberg::io::StorageFactory;
+use iceberg_datafusion::codec::{FileIOCodec, IcebergPhysicalCodec};
 use iceberg_datafusion::{
     DataFileConcurrencyLimit, IcebergDataFusionConfig, IcebergTableProviderOptions,
 };
@@ -13,20 +14,20 @@ use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 use crate::IcebergTableProviderFactory;
 use crate::distributed_desired_task_count_handler::iceberg_desired_task_count;
 use crate::distributed_scale_up_handler::iceberg_scale_up;
-use crate::{IcebergCodec, IcebergFileIOCodec};
 
 /// Configuration required to register the Iceberg SQL integration.
 #[derive(Clone)]
 pub struct IcebergIntegrationOptions {
-    /// Builds storage implementations for table metadata and data files.
+    /// Supplies storage to the upstream SQL table factory.
     pub storage_factory: Arc<dyn StorageFactory>,
     /// Executes Iceberg IO-bound and CPU-bound work.
     ///
     /// Construct this from the application's Tokio runtime with
     /// [`iceberg::Runtime::new`] or [`iceberg::Runtime::new_with_split`].
     pub iceberg_runtime: iceberg::Runtime,
-    /// Optional file IO codec, registered identically on coordinators and workers.
-    pub file_io_codec: Option<Arc<dyn IcebergFileIOCodec>>,
+    /// Optional upstream FileIO codec, registered on coordinators and workers.
+    /// Without one, the upstream physical codec serializes FileIO directly.
+    pub file_io_codec: Option<Arc<dyn FileIOCodec>>,
 }
 
 impl Default for IcebergIntegrationOptions {
@@ -125,12 +126,9 @@ fn set_iceberg_integration(state: &mut SessionState, options: IcebergIntegration
     iceberg_config_mut(state.config_mut())
         .execution
         .eager_file_planning = true;
-    let mut codec = IcebergCodec::new(
-        Arc::clone(&options.storage_factory),
-        options.iceberg_runtime.clone(),
-    );
-    if let Some(custom) = options.file_io_codec {
-        codec = codec.with_file_io_codec(custom);
+    let mut codec = IcebergPhysicalCodec::new(options.iceberg_runtime.clone());
+    if let Some(file_io_codec) = options.file_io_codec {
+        codec = codec.with_file_io_codec(file_io_codec);
     }
     state.table_factories_mut().insert(
         TABLE_FACTORY_IDENTIFIER.to_string(),
@@ -152,12 +150,9 @@ impl IcebergExt for SessionStateBuilder {
         iceberg_config_mut(self.config().get_or_insert_default())
             .execution
             .eager_file_planning = true;
-        let mut codec = IcebergCodec::new(
-            Arc::clone(&options.storage_factory),
-            options.iceberg_runtime.clone(),
-        );
-        if let Some(custom) = options.file_io_codec {
-            codec = codec.with_file_io_codec(custom);
+        let mut codec = IcebergPhysicalCodec::new(options.iceberg_runtime.clone());
+        if let Some(file_io_codec) = options.file_io_codec {
+            codec = codec.with_file_io_codec(file_io_codec);
         }
         self.table_factories().get_or_insert_default().insert(
             TABLE_FACTORY_IDENTIFIER.to_string(),

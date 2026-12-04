@@ -9,7 +9,6 @@ repository = "https://github.com/datafusion-contrib/datafusion-distributed"
 
 [dependencies]
 datafusion = { workspace = true, features = ["sql"] }
-datafusion-proto = { workspace = true }
 # Match datafusion-iceberg's iceberg-rust revision so FileScanTask has one shared type.
 # Draft dependency: upstream codec PR #158, eager statistics and provider options.
 iceberg-datafusion = { git = "https://github.com/alexanderbianchi/datafusion-iceberg-upstream.git", rev = "598af418bfa8231ea40b269e7f8c63c5e3555c1d", features = ["proto"] }
@@ -17,10 +16,9 @@ iceberg = { git = "https://github.com/apache/iceberg-rust.git", rev = "90e454aa5
 iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust.git", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07", default-features = false, features = ["opendal-fs", "opendal-s3", "opendal-gcs"] }
 datafusion-distributed = { path = "../distributed", features = ["sql"] }
 delegate = "0.13"
-rmp-serde = "1.3"
-serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
+serde = { version = "1", features = ["derive"] }
 async-trait = "0.1"
 bytes = "1"
 futures = "0.3"
