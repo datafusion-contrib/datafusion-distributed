@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod compare;
+pub mod dial9_telemetry;
 mod local_workers;
 pub mod results;
 pub mod run;

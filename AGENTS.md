@@ -99,6 +99,7 @@ Read the relevant contributor guide before starting work in these areas:
   `docs/source/contributor-guide/04-benchmarks.md`
 - Running or comparing benchmarks: `.agents/skills/benchmark/SKILL.md`
 - Recording and reading CPU profiles: `.agents/skills/samply-profiling/SKILL.md`
+- Recording and reading Tokio runtime traces (`dial9`): `.agents/skills/dial9-profiling/SKILL.md`
 - Inspecting executed plans and comparing them (`dfd plan`): `.agents/skills/plan-dump/SKILL.md`
 - Linking upstream DataFusion/arrow-rs source to debug or fix them:
   `.agents/skills/upstream-source/SKILL.md`

@@ -18,6 +18,17 @@ serde_json = "1"
 structopt = "0.3.26"
 tokio = { version = "1.48", features = ["full"] }
 url = "2.5.7"
+dial9 = { version = "0.5", features = [
+  "tokio",
+  "schedule-latency",
+  "cpu-profiling",
+  "memory-profiling",
+  "process-resource",
+  "linux-socket",
+] }
+
+[features]
+taskdump = ["dial9/taskdump", "datafusion-distributed-benchmarks/taskdump"]
 
 [[bin]]
 name = "dfbench-iceberg"
