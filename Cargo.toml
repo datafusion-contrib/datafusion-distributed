@@ -15,8 +15,31 @@ default-members = ["datafusion/distributed"]
 resolver = "3"
 
 [workspace.dependencies]
-datafusion = { git = "https://github.com/apache/datafusion", rev = "27391811b2fb8510e940603b5a99c9032e5fdbf0", default-features = false }
-datafusion-proto = { git = "https://github.com/apache/datafusion", rev = "27391811b2fb8510e940603b5a99c9032e5fdbf0", default-features = false }
+datafusion = { git = "https://github.com/apache/datafusion", rev = "5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd", default-features = false }
+datafusion-proto = { git = "https://github.com/apache/datafusion", rev = "5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd", default-features = false }
+
+# Temporary benchmark pin for apache/arrow-rs#12556. Cargo only honors patches
+# from the root workspace, so this keeps DFD's direct Arrow dependencies aligned
+# with the DataFusion benchmark revision above.
+[patch.crates-io]
+arrow = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-arith = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-array = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-avro = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-buffer = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-cast = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-cmp = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-csv = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-data = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-ipc = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-json = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-ord = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-row = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-schema = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-select = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+arrow-string = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+parquet = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
+parquet-geospatial = { git = "https://github.com/Rich-T-kid/arrow-rs.git", rev = "42f4c26b40b463a1386bedeef42449731e203eb9" }
 
 [workspace.lints.clippy]
 disallowed_types = "deny"
