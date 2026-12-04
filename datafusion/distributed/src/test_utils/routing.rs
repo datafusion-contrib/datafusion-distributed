@@ -240,7 +240,7 @@ impl ExecutionPlan for URLEmitterExec {
         &self,
         _partition: Option<usize>,
     ) -> datafusion::error::Result<Arc<datafusion::common::Statistics>> {
-        Ok(Arc::new(Statistics::new_unknown(&url_emitter_schema())))
+        Ok(Arc::new(Statistics::new_unknown(self.schema().as_ref())))
     }
 
     fn metrics(&self) -> Option<datafusion::physical_plan::metrics::MetricsSet> {

@@ -11,8 +11,6 @@ mod tests {
     };
 
     use datafusion::arrow::array::record_batch;
-    // `record_batch!` refers to `arrow_schema` by name.
-    use datafusion::arrow::datatypes as arrow_schema;
     use datafusion::common::stats::Precision;
     use datafusion::common::{ColumnStatistics, Statistics};
     use datafusion::error::Result;

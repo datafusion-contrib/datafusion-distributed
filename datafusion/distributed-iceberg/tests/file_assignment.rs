@@ -7,8 +7,6 @@ mod tests {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::datasource::source::{DataSource, DataSourceExec};
     use datafusion::physical_plan::ExecutionPlan;
-    // `record_batch!` refers to `arrow_schema` by name.
-    use datafusion::arrow::datatypes as arrow_schema;
     use datafusion_distributed::{DistributedExt, DistributedLeafExec};
     use datafusion_distributed_iceberg::{EagerIcebergDataSource, IcebergExt};
     use datafusion_distributed_iceberg_test_tools::{
