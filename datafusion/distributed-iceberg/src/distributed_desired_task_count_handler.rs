@@ -6,22 +6,23 @@ use datafusion_distributed::{
     DesiredTaskCountEvent, DesiredTaskCountEventResponse, DistributedConfig,
 };
 
-use crate::{EagerIcebergDataSource, LazyIcebergDataSource};
+use iceberg_datafusion::read::IcebergDataSource;
+
+use crate::assignment::eager_provider;
 
 /// Estimates scan parallelism from selected file bytes, bounded by available file work.
-/// Lazy scans continue to use snapshot totals.
 pub fn iceberg_desired_task_count(
     ev: DesiredTaskCountEvent,
 ) -> Option<Result<DesiredTaskCountEventResponse>> {
     let node = ev.plan.downcast_ref::<DataSourceExec>()?.data_source();
-    if !node.is::<LazyIcebergDataSource>() && !node.is::<EagerIcebergDataSource>() {
-        return None;
-    }
-    let statistics = match node.partition_statistics(None) {
-        Ok(statistics) => statistics,
-        Err(error) => return Some(Err(error)),
+    let provider = eager_provider(node.downcast_ref::<IcebergDataSource>()?)?;
+    let total_bytes = {
+        // Upstream Statistics describes output Arrow bytes. Scheduling uses input
+        // file bytes instead, independent of projection and fetch.
+        provider.tasks().fold(0usize, |bytes, task| {
+            bytes.saturating_add(usize::try_from(task.length()).unwrap_or(usize::MAX))
+        })
     };
-    let total_bytes = *statistics.total_byte_size.get_value()?;
     let config = DistributedConfig::from_session_config(ev.session_config).ok()?;
 
     Some(
@@ -31,11 +32,7 @@ pub fn iceberg_desired_task_count(
             ev.session_config.target_partitions(),
         )
         .map(|count| {
-            let count = node
-                .downcast_ref::<EagerIcebergDataSource>()
-                .map_or(count, |source| {
-                    count.min(source.planned_files().count() as f64)
-                });
+            let count = count.min(provider.tasks().count() as f64);
             DesiredTaskCountEventResponse::soft(count)
         }),
     )

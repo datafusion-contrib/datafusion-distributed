@@ -10,7 +10,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use iceberg::arrow::schema_to_arrow_schema;
 
 use super::scan::{IcebergDataSourceOptions, plan_scan};
-use crate::common::df_err;
+use iceberg_datafusion::to_datafusion_error as df_err;
 
 /// Static, read-only provider for a table or a specific snapshot.
 #[derive(Debug, Clone)]

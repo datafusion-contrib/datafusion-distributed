@@ -7,8 +7,9 @@ use datafusion_distributed::{
     DistributedLeafExec, ScaleUpLeafNodeEvent, ScaleUpLeafNodeEventResponse,
 };
 
-use crate::EagerIcebergDataSource;
-use crate::eager::assign_files;
+use iceberg_datafusion::read::IcebergDataSource;
+
+use crate::assignment::{assign_files, eager_provider, with_file_groups};
 
 /// Like DFD's FileScanConfig scale-up handler, build one scan variant per task
 /// before routing. This handler chooses task assignments; each source retains
@@ -24,18 +25,17 @@ use crate::eager::assign_files;
 /// ```
 pub fn iceberg_scale_up(ev: ScaleUpLeafNodeEvent) -> Option<Result<ScaleUpLeafNodeEventResponse>> {
     let exec = ev.plan.downcast_ref::<DataSourceExec>()?;
-    let source = exec
-        .data_source()
-        .downcast_ref::<EagerIcebergDataSource>()?;
+    let source = exec.data_source().downcast_ref::<IcebergDataSource>()?;
+    let provider = eager_provider(source)?;
     if ev.task_count <= 1 {
         return None;
     }
     Some((|| {
         let partitions_per_task = source.output_partitioning().partition_count();
-        let assignments = assign_files(source.planned_files(), ev.task_count, partitions_per_task)?;
+        let assignments = assign_files(provider.tasks(), ev.task_count, partitions_per_task)?;
         let sources = assignments
             .into_iter()
-            .map(|groups| source.with_file_groups(groups))
+            .map(|groups| with_file_groups(source, groups))
             .collect::<Result<Vec<_>>>()?;
         let variants = sources
             .into_iter()

@@ -7,6 +7,8 @@ use std::sync::Arc;
 use datafusion::common::{Result, exec_datafusion_err, exec_err};
 use datafusion::execution::TaskContext;
 use iceberg::io::{FileIO, FileIOBuilder, StorageFactory};
+use iceberg_datafusion::codec::FileIOCodec as UpstreamFileIOCodec;
+use serde::{Deserialize, Serialize};
 
 /// Customizes how an Iceberg scan's file IO crosses the coordinator/worker boundary.
 ///
@@ -20,7 +22,7 @@ pub trait IcebergFileIOCodec: Debug + Send + Sync {
     fn decode(&self, bytes: &[u8], ctx: &TaskContext) -> Result<FileIO>;
 }
 
-/// Shared file IO handling for eager and lazy plan codecs.
+/// DFD storage handling plugged into the upstream physical codec.
 #[derive(Debug, Clone)]
 pub(crate) struct FileIOCodec {
     storage_factory: Arc<dyn StorageFactory>,
@@ -71,6 +73,23 @@ impl FileIOCodec {
     }
 }
 
+// Preserve DFD storage-factory/custom-codec behavior through the upstream hook.
+impl UpstreamFileIOCodec for FileIOCodec {
+    fn try_encode(&self, file_io: &FileIO, buf: &mut Vec<u8>) -> Result<()> {
+        let encoded = rmp_serde::to_vec_named(&self.encode(file_io)?)
+            .map_err(|error| exec_datafusion_err!("Cannot encode Iceberg storage: {error}"))?;
+        buf.extend_from_slice(&encoded);
+        Ok(())
+    }
+
+    fn try_decode(&self, buf: &[u8], ctx: &TaskContext) -> Result<FileIO> {
+        let encoded: EncodedFileIO = rmp_serde::from_slice(buf)
+            .map_err(|error| exec_datafusion_err!("Invalid Iceberg storage: {error}"))?;
+        self.decode(encoded.properties, encoded.custom.as_deref(), ctx)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 pub(crate) struct EncodedFileIO {
     pub(crate) properties: HashMap<String, String>,
     pub(crate) custom: Option<Vec<u8>>,

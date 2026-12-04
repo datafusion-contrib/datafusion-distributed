@@ -11,7 +11,7 @@ use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::{Catalog, NamespaceIdent, TableIdent};
 
 use super::scan::{IcebergDataSourceOptions, plan_scan};
-use crate::common::df_err;
+use iceberg_datafusion::to_datafusion_error as df_err;
 
 /// Catalog-backed, read-only table provider with automatic metadata refresh.
 ///

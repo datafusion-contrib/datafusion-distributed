@@ -159,7 +159,7 @@ impl IcebergTestHarnessBuilder {
         self
     }
 
-    /// Sets the coordinator's session option `key`, e.g. `iceberg.eager_file_planning`, to
+    /// Sets the coordinator's session option `key`, e.g. `iceberg.column_stats_enabled`, to
     /// `value`, e.g. `true`. Options are set after the session extensions run, so they can
     /// belong to a config extension one of them registers. Later values replace earlier
     /// ones for the same key.

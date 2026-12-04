@@ -29,24 +29,8 @@ mod tests {
 
     // Values from the generated taxi snapshot summary.
     const TAXI_ROWS: usize = 175_000;
-    const TAXI_BYTES: usize = 5_655_782;
     // The rows across both files of the metrics table.
     const METRICS_ROWS: usize = 9;
-
-    #[tokio::test]
-    async fn missing_snapshot_summary_statistics_are_absent() -> Result<()> {
-        let harness = IcebergTestHarness::builder()
-            .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
-            .with_table(create_taxi_table().await?)
-            .with_metadata(metadata_without_summary_statistics)
-            .build()
-            .await?;
-        let stats = query_statistics(&harness, "SELECT * FROM taxi").await?;
-
-        assert_eq!(stats.num_rows, Precision::Absent);
-        assert_eq!(stats.total_byte_size, Precision::Absent);
-        Ok(())
-    }
 
     #[tokio::test]
     async fn planned_file_statistics_use_manifest_totals_when_snapshot_summary_is_missing()
@@ -54,13 +38,13 @@ mod tests {
         let harness = IcebergTestHarness::builder()
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(create_taxi_table().await?)
-            .with_config_option("iceberg.eager_file_planning", true)
             .with_metadata(metadata_without_summary_statistics)
             .build()
             .await?;
-        let stats = query_statistics(&harness, "SELECT * FROM taxi").await?;
+        let stats = query_statistics(&harness, "SELECT vendor_id FROM taxi").await?;
         assert_eq!(stats.num_rows, Precision::Exact(TAXI_ROWS));
-        assert_eq!(stats.total_byte_size, Precision::Exact(TAXI_BYTES));
+        // Upstream reports projected Arrow bytes, not compressed input file sizes.
+        assert_eq!(stats.total_byte_size, Precision::Exact(TAXI_ROWS * 4));
 
         let filtered = query_statistics(
             &harness,
@@ -78,7 +62,6 @@ mod tests {
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(create_taxi_table().await?)
             .with_table_option("iceberg.snapshot_id", "1")
-            .with_config_option("iceberg.eager_file_planning", true)
             .with_config_option("iceberg.column_stats_enabled", true)
             .build()
             .await?;
@@ -103,7 +86,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_scan_without_column_stats() -> Result<(), Box<dyn Error>> {
-        let (table, files) = create_metrics_table().await?;
+        let (table, _) = create_metrics_table().await?;
         let harness = IcebergTestHarness::builder()
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(table)
@@ -113,15 +96,7 @@ mod tests {
         let stats = query_statistics(&harness, "SELECT * FROM metrics").await?;
 
         assert_eq!(stats.num_rows, Precision::Exact(METRICS_ROWS));
-        assert_eq!(
-            stats.total_byte_size,
-            Precision::Exact(
-                files
-                    .iter()
-                    .map(|file| file.file_size_in_bytes() as usize)
-                    .sum()
-            )
-        );
+        assert_eq!(stats.total_byte_size, Precision::Exact(METRICS_ROWS * 20));
         assert_eq!(
             stats.column_statistics,
             vec![ColumnStatistics::new_unknown(); 3]
@@ -131,7 +106,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_scan_with_column_stats() -> Result<(), Box<dyn Error>> {
-        let (table, files) = create_metrics_table().await?;
+        let (table, _) = create_metrics_table().await?;
         let harness = IcebergTestHarness::builder()
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(table)
@@ -142,19 +117,15 @@ mod tests {
         let stats = query_statistics(&harness, "SELECT * FROM metrics").await?;
 
         assert_eq!(stats.num_rows, Precision::Exact(METRICS_ROWS));
-        assert_eq!(
-            stats.total_byte_size,
-            Precision::Exact(
-                files
-                    .iter()
-                    .map(|file| file.file_size_in_bytes() as usize)
-                    .sum()
-            )
-        );
+        assert_eq!(stats.total_byte_size, Precision::Exact(METRICS_ROWS * 20));
         assert_eq!(
             stats.column_statistics,
-            expected_column_statistics(&files).to_vec()
+            expected_column_statistics().to_vec()
         );
+        let decoded = harness.roundtrip_plan(harness.scan().await?)?;
+        let decoded_stats =
+            StatisticsContext::new().compute(decoded.as_ref(), &StatisticsArgs::new())?;
+        assert_eq!(decoded_stats, stats);
         Ok(())
     }
 
@@ -183,7 +154,7 @@ mod tests {
 
     #[tokio::test]
     async fn projection_with_column_stats() -> Result<(), Box<dyn Error>> {
-        let (table, files) = create_metrics_table().await?;
+        let (table, _) = create_metrics_table().await?;
         let harness = IcebergTestHarness::builder()
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(table)
@@ -198,28 +169,11 @@ mod tests {
         .await?;
 
         assert_eq!(stats.num_rows, Precision::Exact(METRICS_ROWS));
-        let [vendor_id, passenger_count, trip_distance] = expected_column_statistics(&files);
+        let [vendor_id, passenger_count, trip_distance] = expected_column_statistics();
         assert_eq!(
             stats.column_statistics,
             vec![passenger_count, vendor_id, trip_distance]
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn reports_statistics_for_the_selected_snapshot() -> Result<()> {
-        let harness = IcebergTestHarness::builder()
-            .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
-            .with_table(create_taxi_table().await?)
-            .with_table_option("iceberg.snapshot_id", "42")
-            .with_metadata(historical_taxi_metadata)
-            .build()
-            .await?;
-        let stats = query_statistics(&harness, "SELECT * FROM taxi").await?;
-
-        // This historical summary omits the optional delete-file count.
-        assert_eq!(stats.num_rows, Precision::Inexact(42));
-        assert_eq!(stats.total_byte_size, Precision::Exact(4_242));
         Ok(())
     }
 
@@ -335,7 +289,6 @@ mod tests {
         let harness = IcebergTestHarness::builder()
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(table)
-            .with_config_option("iceberg.eager_file_planning", false)
             .build()
             .await?;
         let (_, batches) = harness.query("SELECT count(*) FROM metrics").await?;
@@ -372,36 +325,6 @@ mod tests {
             .build();
         without_snapshots(metadata)
             .set_branch_snapshot(snapshot, MAIN_BRANCH)
-            .expect("taxi snapshot can be added")
-            .build()
-            .expect("taxi metadata is valid")
-            .metadata
-    }
-
-    fn historical_taxi_metadata(metadata: &TableMetadata) -> TableMetadata {
-        let current = metadata.current_snapshot().expect("taxi has a snapshot");
-        // The summary totals are synthetic; the manifest still describes the full taxi data.
-        // This fixture is for statistics planning, not executing a 42-row scan.
-        let historical = Snapshot::builder()
-            .with_snapshot_id(42)
-            .with_sequence_number(current.sequence_number() - 1)
-            .with_timestamp_ms(current.timestamp_ms() - 1)
-            .with_manifest_list(current.manifest_list())
-            .schema_id_opt(current.schema_id())
-            .with_summary(Summary {
-                operation: Operation::Append,
-                additional_properties: [
-                    ("total-records".to_string(), "42".to_string()),
-                    ("total-files-size".to_string(), "4242".to_string()),
-                ]
-                .into_iter()
-                .collect(),
-            })
-            .build();
-        without_snapshots(metadata)
-            .add_snapshot(historical)
-            .expect("historical snapshot can be added")
-            .set_branch_snapshot(current.as_ref().clone(), MAIN_BRANCH)
             .expect("taxi snapshot can be added")
             .build()
             .expect("taxi metadata is valid")
@@ -457,33 +380,26 @@ mod tests {
     }
 
     // The column statistics of the metrics table, in schema order, with column stats enabled.
-    fn expected_column_statistics(files: &[DataFile]) -> [ColumnStatistics; 3] {
-        let size = |field_id| {
-            let size = files
-                .iter()
-                .map(|file| file.column_sizes()[&field_id])
-                .sum::<u64>();
-            Precision::Inexact(size as usize)
-        };
+    fn expected_column_statistics() -> [ColumnStatistics; 3] {
         [
             ColumnStatistics {
                 null_count: Precision::Exact(5),
                 min_value: Precision::Inexact(ScalarValue::Int32(Some(1))),
                 max_value: Precision::Inexact(ScalarValue::Int32(Some(9))),
-                byte_size: size(1),
+                byte_size: Precision::Exact(METRICS_ROWS * 4),
                 ..ColumnStatistics::new_unknown()
             },
             // The second file has no null count or bounds for passenger_count, so the totals
             // must stay unknown.
             ColumnStatistics {
-                byte_size: size(2),
+                byte_size: Precision::Exact(METRICS_ROWS * 8),
                 ..ColumnStatistics::new_unknown()
             },
             ColumnStatistics {
                 null_count: Precision::Exact(0),
                 min_value: Precision::Inexact(ScalarValue::Float64(Some(0.25))),
                 max_value: Precision::Inexact(ScalarValue::Float64(Some(4.0))),
-                byte_size: size(3),
+                byte_size: Precision::Exact(METRICS_ROWS * 8),
                 ..ColumnStatistics::new_unknown()
             },
         ]

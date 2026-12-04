@@ -1,6 +1,7 @@
 # DataFusion Distributed Iceberg
 
-Read-only Apache Iceberg tables for DataFusion Distributed.
+Read-only Apache Iceberg tables for DataFusion Distributed, using the upstream
+DataFusion–Iceberg source, task provider and physical codec.
 
 ```rust
 use datafusion::execution::SessionStateBuilder;
@@ -13,130 +14,88 @@ async fn example() -> datafusion::error::Result<()> {
         .with_iceberg_integration(IcebergIntegrationOptions::default())
         .build();
     let ctx = SessionContext::new_with_state(state);
-
-    ctx.sql(
-        "CREATE EXTERNAL TABLE taxi STORED AS ICEBERG \
-     LOCATION 's3://warehouse/taxi/metadata/v1.metadata.json'",
-    )
-        .await?
-        .collect()
-        .await?;
+    ctx.sql("CREATE EXTERNAL TABLE taxi STORED AS ICEBERG \
+        LOCATION 's3://warehouse/taxi/metadata/v1.metadata.json'")
+        .await?.collect().await?;
     Ok(())
 }
 ```
 
-The default storage factory resolves `file://`, S3 (`s3://`, `s3a://`,
-`s3n://`), and GCS (`gs://`, `gcs://`) URIs. Use
-`IcebergIntegrationOptions` to supply custom storage or an Iceberg runtime.
+The default storage factory supports local files, S3 and GCS. Supply custom
+storage, an Iceberg runtime, or a FileIO codec through `IcebergIntegrationOptions`.
+The same integration must be installed on the coordinator and workers.
 
-By default, Iceberg discovers files progressively during execution. Enable
-`iceberg.eager_file_planning` to discover and retain file tasks during physical
-planning instead. Retained descriptors use the query memory pool; there is no
-file-count limit.
-
-```rust
-use datafusion::execution::SessionStateBuilder;
-use datafusion::prelude::SessionConfig;
-use datafusion_distributed_iceberg::{IcebergConfig, IcebergExt, IcebergIntegrationOptions};
-
-let config = SessionConfig::new()
-    .with_option_extension(IcebergConfig::default())
-    .set_bool("iceberg.eager_file_planning", true);
-let state = SessionStateBuilder::new()
-    .with_default_features()
-    .with_config(config)
-    .with_iceberg_integration(IcebergIntegrationOptions::default())
-    .build();
-```
+## One scan path
 
 ```text
-Eager: discover → source owns files → assign task-local groups → route → worker reads
-Lazy:  scan definition → remote feed reference → discover and dispatch → worker reads
+Coordinator discovery → upstream provider → per-task file assignment → upstream codec → worker reads
 ```
 
-`EagerIcebergDataSource` owns eager partition groups. Like standard file scans,
-the scale-up handler creates a source per task before routing. The router can
-borrow those files from `RouteTaskEvent::task_specialized_plan`:
+File discovery completes during physical planning on the configured I/O runtime.
+Dropping planning cancels discovery. Workers receive their native file tasks;
+they do not reopen tables or repeat discovery. There is no distributed lazy feed,
+DFD-specific data source, or DFD Iceberg protobuf plan format.
 
-```rust
-use datafusion_distributed_iceberg::EagerIcebergDataSource;
+DFD sizes tasks from selected input file lengths, bounded by file count. For
+multiple tasks it assigns largest files to the least-loaded task, then cycles
+that task's local partitions. File identity breaks size ties; file count and task
+index break equal-load ties. Routing sees these assigned variants before they
+are serialized. Single-task scans retain upstream grouping; empty discovery has
+one empty partition.
 
-fn assigned_paths(source: &EagerIcebergDataSource) -> Vec<&str> {
-    source.planned_files().map(|file| file.data_file_path()).collect()
-}
-```
+`IcebergDataSource` and `EagerFileScanTaskProvider` are upstream types re-exported
+by this crate. Inspect `file_scan_task_provider()`, downcast it through `Any`, and
+use `tasks()` or `groups()` for routing and assignment inspection.
+`IcebergCodec` only adapts process-local runtime, storage and reader configuration
+to upstream `IcebergPhysicalCodec`.
 
-Use `planned_partition_tasks(partition)` to inspect a particular local partition.
-Eager assignment considers largest files first and places each on the task with
-the fewest assigned bytes, cycling that task's local partitions. File identity
-breaks equal-size ties; task file count and task index break equal-load ties.
-This is the eager policy, with no separate configuration flag. File bytes are
-scheduling estimates; assignment neither splits files nor chooses workers.
-Task-local sources share descriptor storage and its memory reservation on the coordinator.
-The codec sends only each task's assigned groups in its plan; workers restore
-those groups without discovering or reassigning files.
+## Configuration and statistics
 
-Lazy scans remain `LazyIcebergDataSource` instances backed by a work-unit feed.
-Both sources use the same reader configuration and file-task-to-batch execution.
-Iceberg's `FileIO` handles storage in both cases. Eager planning waits for metadata
-discovery and increases worker-plan payloads; lazy scans overlap discovery with
-reading and deliver descriptors through the coordinator's feed.
+The DFD reader options remain available:
 
-Eager scans derive row counts and bytes from selected files and cap task estimates
-by the number of selected files. Predicates or deletes make row counts inexact;
-empty selections have exactly zero rows. Whole-snapshot column statistics are
-skipped when they would describe a different row set. Lazy scans retain snapshot
-statistics and task-size estimates. Selected-file column statistics remain a
-separate change. Task-local eager variants and decoded plans report unknown
-statistics rather than applying whole-snapshot aggregates to a subset.
+- `iceberg.data_file_concurrency_limit` (default 8)
+- `iceberg.row_group_filtering_enabled` (default true)
+- `iceberg.row_selection_enabled` (default false)
+- `iceberg.column_stats_enabled` (default false)
 
-Both scans keep the filters DataFusion pushes into them, including the dynamic
-filters that joins, top-N sorts and aggregates compute while the query runs. Scans
-return `PushedDown::No` for these filters, so DataFusion still checks every row. A join
-or aggregate only computes a dynamic filter when a scan below it is a consumer of that
-filter. Enable `iceberg.dynamic_filtering_enabled` to make Iceberg scans consumers of the
-dynamic filters pushed into them. With it on, `EXPLAIN` shows them on the scan as
-`dynamic_filters=`. Just before iceberg-rust's Parquet reader opens each file, the scan
-checks the latest version of the filters:
+Reader settings are translated to upstream `ArrowReaderOptions`. A typed session
+extension overrides them; install typed overrides on every participant because
+they are not automatically transported. Explicit reader objects are not serialized.
 
-- It skips the file if the file's partition value can't match them.
-- Otherwise, it gives the filters to the Parquet reader, which uses them to skip row groups,
-  and to drop the rows that don't match.
+Rows come from assigned file record counts. Optional column metrics travel with
+the tasks and are aggregated for each assignment and partition. Predicates,
+deletes and splits make row counts inexact and suppress column estimates for the
+affected assignment. Missing metrics stay unknown. Fixed-width byte estimates
+use Arrow output widths, not compressed file lengths; fetch is per partition.
+
+Selected-snapshot Theta metadata NDVs remain on the complete coordinator provider.
+They are not copied into worker assignments or decoded providers. No Puffin file
+is read to obtain these metadata estimates.
+
+## Custom FileIO
+
+Set `IcebergIntegrationOptions::file_io_codec` on all participants. Implement
+`IcebergFileIOCodec::encode` and `decode` to transport opaque bytes and rebuild
+storage with the worker's `TaskContext`. Otherwise, the adapter transports storage
+properties and uses the worker's configured storage factory. A missing required
+custom decoder is an error.
+
+## Draft limitations
+
+This draft pins a companion upstream branch combining codec PR #158 and eager
+column statistics. Replace the temporary Git pin after those changes land.
+
+- Distributed lazy streaming and Iceberg dynamic-filter consumption are removed.
+  Static predicate pushdown and DataFusion residual filters still apply.
+- Retained file descriptors are not charged to the query memory pool.
+- Metrics use upstream `bytes_scanned` and output metrics, not `files_opened`.
+- The plan wire format is incompatible with the previous DFD sources. Upgrade
+  coordinators and workers together and regenerate persisted plans. Plans may
+  contain storage credentials or decryption keys; use trusted encrypted transport.
 
 ```bash
 cargo test -p datafusion-distributed-iceberg -p datafusion-distributed-iceberg-test-tools
 ```
 
-Tests generate the Iceberg tables they read with the unpublished
-[`datafusion-distributed-iceberg-test-tools`](../distributed-iceberg-test-tools) package instead of
-reading checked-in data files.
-
-Local TPC-H Iceberg benchmarks use the separate
-[`datafusion-distributed-iceberg-benchmarks`](../distributed-iceberg-benchmarks/README.md) package. This keeps benchmark
-preparation and execution dependencies out of this read-only integration crate.
-
-Eager source construction and regrouping are independent of distributed scheduling.
-`from_file_groups` accepts native tasks grouped by local partition without discovery;
-`with_file_groups` derives a source using positions in `planned_files()` (retained-file
-order), sharing descriptors and their reservation. Groups may select a subset but
-cannot repeat a position. The scale-up handler chooses the distributed assignment;
-the codec reconstructs it through the same public API on workers.
-
-### Custom file IO serialization
-
-Set `IcebergIntegrationOptions::file_io_codec` to customize how eager and lazy
-scans transport `FileIO`. Implement `IcebergFileIOCodec::encode` to return bytes
-and `decode` to rebuild file IO using those bytes and the worker's `TaskContext`.
-This lets a custom storage factory capture query-local observability without
-replacing the physical-plan codecs.
-
-```rust,ignore
-let state = state.with_iceberg_integration(IcebergIntegrationOptions {
-    file_io_codec: Some(Arc::new(MyFileIOCodec::new(/* application state */))),
-    ..Default::default()
-});
-```
-
-Register compatible codecs on coordinators and workers. With no custom codec,
-scans retain the existing storage-properties encoding. Custom payloads use a
-separate optional byte field; a receiver without a matching codec returns an error.
+Tests generate real tables through `datafusion-distributed-iceberg-test-tools`.
+Local benchmarks remain in `datafusion-distributed-iceberg-benchmarks`.

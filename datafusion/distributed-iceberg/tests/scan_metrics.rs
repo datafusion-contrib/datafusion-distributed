@@ -8,53 +8,12 @@ mod tests {
     use datafusion_distributed_iceberg_test_tools::create_taxi_table;
 
     #[tokio::test]
-    async fn lazy_planning_scan_metrics_match_a_single_node() -> Result<()> {
-        let query = "SELECT pickup_date, COUNT(*) FROM taxi \
-                     WHERE pickup_date <= DATE '2024-01-10' GROUP BY pickup_date";
-        let single_node = IcebergTestHarness::builder()
-            .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
-            .with_table(create_taxi_table().await?)
-            .with_config_option("iceberg.eager_file_planning", false)
-            .build()
-            .await?
-            .plan_with_metrics(query)
-            .await?;
-        let distributed = IcebergTestHarness::builder()
-            .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
-            .with_table(create_taxi_table().await?)
-            .with_config_option("iceberg.eager_file_planning", false)
-            .with_workers(2)
-            .configure_session(|mut state| {
-                let session = state.config().get_or_insert_default();
-                session.options_mut().execution.target_partitions = 2;
-                state.with_distributed_file_scan_config_bytes_per_partition(1)
-            })?
-            .build()
-            .await?
-            .plan_with_metrics(query)
-            .await?;
-
-        assert_eq!(
-            node_metrics::<DataSourceExec>(&single_node, "files_opened", 0),
-            3
-        );
-        assert_metrics_equal::<DataSourceExec, DataSourceExec>(
-            ["files_opened", "bytes_scanned"],
-            &single_node,
-            &distributed,
-            0,
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn eager_planning_scan_metrics_match_a_single_node() -> Result<()> {
         let query = "SELECT pickup_date, COUNT(*) FROM taxi \
                      WHERE pickup_date <= DATE '2024-01-10' GROUP BY pickup_date";
         let single_node = IcebergTestHarness::builder()
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(create_taxi_table().await?)
-            .with_config_option("iceberg.eager_file_planning", true)
             .build()
             .await?
             .plan_with_metrics(query)
@@ -62,7 +21,6 @@ mod tests {
         let distributed = IcebergTestHarness::builder()
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(create_taxi_table().await?)
-            .with_config_option("iceberg.eager_file_planning", true)
             .with_workers(2)
             .configure_session(|mut state| {
                 let session = state.config().get_or_insert_default();
@@ -75,11 +33,11 @@ mod tests {
             .await?;
 
         assert_eq!(
-            node_metrics::<DataSourceExec>(&single_node, "files_opened", 0),
-            3
+            node_metrics::<DataSourceExec>(&single_node, "output_rows", 0),
+            75_000
         );
         assert_metrics_equal::<DataSourceExec, DistributedLeafExec>(
-            ["files_opened", "bytes_scanned"],
+            ["output_rows", "bytes_scanned"],
             &single_node,
             &distributed,
             0,
@@ -92,7 +50,6 @@ mod tests {
         let plan = IcebergTestHarness::builder()
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(create_taxi_table().await?)
-            .with_config_option("iceberg.eager_file_planning", false)
             .build()
             .await?
             .plan_with_metrics(
@@ -101,17 +58,16 @@ mod tests {
             )
             .await?;
 
-        assert_eq!(node_metrics::<DataSourceExec>(&plan, "files_opened", 0), 3);
+        assert_eq!(node_metrics::<DataSourceExec>(&plan, "output_rows", 0), 0);
         assert!(node_metrics::<DataSourceExec>(&plan, "bytes_scanned", 0) > 0);
         Ok(())
     }
 
     #[tokio::test]
-    async fn lazy_planning_limit_counts_only_the_files_the_reader_opened() -> Result<()> {
+    async fn eager_planning_limit_records_bytes_and_output_rows() -> Result<()> {
         let plan = IcebergTestHarness::builder()
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(create_taxi_table().await?)
-            .with_config_option("iceberg.eager_file_planning", false)
             .with_config_option("iceberg.data_file_concurrency_limit", 1)
             .configure_session(|mut state| {
                 let session = state.config().get_or_insert_default();
@@ -123,28 +79,8 @@ mod tests {
             .plan_with_metrics("SELECT * FROM taxi LIMIT 1")
             .await?;
 
-        assert_eq!(node_metrics::<DataSourceExec>(&plan, "files_opened", 0), 1);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn eager_planning_limit_counts_only_the_files_the_reader_opened() -> Result<()> {
-        let plan = IcebergTestHarness::builder()
-            .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
-            .with_table(create_taxi_table().await?)
-            .with_config_option("iceberg.eager_file_planning", true)
-            .with_config_option("iceberg.data_file_concurrency_limit", 1)
-            .configure_session(|mut state| {
-                let session = state.config().get_or_insert_default();
-                session.options_mut().execution.target_partitions = 1;
-                Ok(state)
-            })?
-            .build()
-            .await?
-            .plan_with_metrics("SELECT * FROM taxi LIMIT 1")
-            .await?;
-
-        assert_eq!(node_metrics::<DataSourceExec>(&plan, "files_opened", 0), 1);
+        assert_eq!(node_metrics::<DataSourceExec>(&plan, "output_rows", 0), 1);
+        assert!(node_metrics::<DataSourceExec>(&plan, "bytes_scanned", 0) > 0);
         Ok(())
     }
 }

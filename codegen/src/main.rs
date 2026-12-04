@@ -8,7 +8,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     generate_metrics(&repo_root)?;
     generate_worker(&repo_root)?;
     generate_observability(&repo_root)?;
-    generate_iceberg(&repo_root)?;
 
     println!("Successfully generated protobuf code");
 
@@ -50,34 +49,6 @@ fn generate_worker(repo_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
         )
         .extern_path(".metrics", "crate::metrics::generated::metrics")
         .compile_protos(&[proto_file], &[proto_dir, metrics_proto_dir])?;
-
-    Ok(())
-}
-
-fn generate_iceberg(repo_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let proto_dir = repo_root.join("datafusion/distributed-iceberg/src/proto");
-    let proto_file = proto_dir.join("iceberg.proto");
-    let out_dir = proto_dir.join("generated");
-
-    fs::create_dir_all(&out_dir)?;
-
-    tonic_prost_build::configure()
-        .build_server(false)
-        .build_client(false)
-        .out_dir(out_dir)
-        .extern_path(
-            ".iceberg.DataFusionSchema",
-            "::datafusion_proto::protobuf::Schema",
-        )
-        .extern_path(
-            ".iceberg.DataFusionPartitioning",
-            "::datafusion_proto::protobuf::Partitioning",
-        )
-        .extern_path(
-            ".iceberg.DataFusionPhysicalExprNode",
-            "::datafusion_proto::protobuf::PhysicalExprNode",
-        )
-        .compile_protos(&[proto_file], &[proto_dir])?;
 
     Ok(())
 }

@@ -7,12 +7,15 @@ mod tests {
     use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::arrow::util::pretty::pretty_format_batches;
-    use datafusion::datasource::source::DataSource;
-    use datafusion::execution::TaskContext;
-    use datafusion_distributed_iceberg::{EagerIcebergDataSource, iceberg};
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion_distributed_iceberg::{
+        EagerFileScanTaskProvider, IcebergDataSource, IcebergExt, IcebergIntegrationOptions,
+        iceberg,
+    };
+    use datafusion_distributed_iceberg_test_tools::IcebergTestHarness;
     use futures::TryStreamExt;
-    use iceberg::arrow::arrow_schema_to_schema;
-    use iceberg::io::FileIO;
+    use iceberg::arrow::{ArrowReaderBuilder, arrow_schema_to_schema};
+    use iceberg::io::{FileIO, LocalFsStorageFactory};
     use iceberg::metadata_columns::{
         RESERVED_COL_NAME_DELETE_FILE_PATH, RESERVED_COL_NAME_DELETE_FILE_POS,
         RESERVED_FIELD_ID_DELETE_FILE_PATH, RESERVED_FIELD_ID_DELETE_FILE_POS,
@@ -23,18 +26,35 @@ mod tests {
     use tempfile::TempDir;
 
     #[tokio::test]
-    async fn partitions_share_loaded_position_deletes() -> Result<(), Box<dyn Error>> {
+    async fn decoded_partitions_share_loaded_position_deletes() -> Result<(), Box<dyn Error>> {
         let directory = TempDir::new()?;
         let fixture = files_with_shared_deletes(&directory)?;
-        let context = Arc::new(TaskContext::default());
-        let source = EagerIcebergDataSource::from_file_groups(
+        let harness = IcebergTestHarness::builder()
+            .with_session_extension(|state| {
+                state.with_iceberg_integration(IcebergIntegrationOptions {
+                    storage_factory: Arc::new(LocalFsStorageFactory),
+                    ..Default::default()
+                })
+            })
+            .build()
+            .await?;
+        let context = harness.state().task_ctx();
+        let file_io = FileIO::new_with_fs();
+        let source = IcebergDataSource::builder(
+            context.session_config(),
             fixture.schema,
-            fixture.groups,
-            FileIO::new_with_fs(),
-            iceberg::Runtime::current(),
-            None,
-            &context,
-        )?;
+            file_io.clone(),
+            ArrowReaderBuilder::new(file_io, iceberg::Runtime::current()),
+            Arc::new(EagerFileScanTaskProvider::try_new(fixture.groups)?),
+        )
+        .build()?;
+        // Decode a new reader through the registered distributed codec. Deletes
+        // must survive transport and be shared by this reader's partitions.
+        let restored = harness.roundtrip_plan(DataSourceExec::from_data_source(source))?;
+        let source = restored
+            .downcast_ref::<DataSourceExec>()
+            .unwrap()
+            .data_source();
         let mut batches: Vec<RecordBatch> =
             source.open(0, Arc::clone(&context))?.try_collect().await?;
 

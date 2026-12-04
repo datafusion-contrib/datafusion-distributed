@@ -6,24 +6,13 @@ mod tests {
     use datafusion_distributed_iceberg_test_tools::create_taxi_table;
 
     #[tokio::test]
-    async fn pruned_files_use_distinct_workers_before_local_partitions() -> Result<()> {
-        assert_distribution(4, 16, "2024-01-11", "lazy_pruned_files", false).await
-    }
-
-    #[tokio::test]
     async fn planned_files_use_distinct_workers_before_local_partitions() -> Result<()> {
-        assert_distribution(4, 16, "2024-01-11", "eager_pruned_files", true).await
+        assert_distribution(4, 16, "2024-01-11", "eager_pruned_files").await
     }
 
     #[tokio::test]
     async fn files_wrap_across_workers_and_local_partitions() -> Result<()> {
-        for (eager, snapshot) in [
-            (false, "lazy_wrapping_files"),
-            (true, "eager_wrapping_files"),
-        ] {
-            assert_distribution(3, 2, "2024-01-14", snapshot, eager).await?;
-        }
-        Ok(())
+        assert_distribution(3, 2, "2024-01-14", "eager_wrapping_files").await
     }
 
     async fn assert_distribution(
@@ -31,7 +20,6 @@ mod tests {
         partitions: usize,
         last_date: &str,
         snapshot: &str,
-        eager_file_planning: bool,
     ) -> Result<()> {
         let sql = format!(
             "SELECT pickup_date, COUNT(*) AS trips FROM taxi \
@@ -42,7 +30,6 @@ mod tests {
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(create_taxi_table().await?)
             .with_workers(workers)
-            .with_config_option("iceberg.eager_file_planning", eager_file_planning)
             .configure_session(|mut state| {
                 let session = state.config().get_or_insert_default();
                 session.options_mut().execution.target_partitions = partitions;

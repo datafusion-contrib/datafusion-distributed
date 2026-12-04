@@ -1,4 +1,6 @@
 mod tests {
+    use datafusion_distributed_iceberg::EagerFileScanTaskProvider;
+    use std::any::Any;
     use std::error::Error;
     use std::fmt::Write;
     use std::sync::Arc;
@@ -10,7 +12,7 @@ mod tests {
     // `record_batch!` refers to `arrow_schema` by name.
     use datafusion::arrow::datatypes as arrow_schema;
     use datafusion_distributed::{DistributedExt, DistributedLeafExec};
-    use datafusion_distributed_iceberg::{EagerIcebergDataSource, IcebergExt};
+    use datafusion_distributed_iceberg::{IcebergDataSource, IcebergExt};
     use datafusion_distributed_iceberg_test_tools::{
         FixtureCatalog, FixtureTable, IcebergTestHarness,
     };
@@ -23,7 +25,6 @@ mod tests {
         let harness = IcebergTestHarness::builder()
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(table_of_files([[100_000, 90_000, 10_000, 5_000, 4_000, 3_000]]).await?)
-            .with_config_option("iceberg.eager_file_planning", true)
             .with_workers(2)
             .configure_session(|mut state| {
                 let session = state.config().get_or_insert_default();
@@ -50,7 +51,6 @@ mod tests {
         let harness = IcebergTestHarness::builder()
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(table_of_files([[3_000, 4_000, 5_000, 10_000, 90_000, 100_000]]).await?)
-            .with_config_option("iceberg.eager_file_planning", true)
             .with_workers(2)
             .configure_session(|mut state| {
                 let session = state.config().get_or_insert_default();
@@ -77,7 +77,6 @@ mod tests {
         let harness = IcebergTestHarness::builder()
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(table_of_files([[10_000; 4]]).await?)
-            .with_config_option("iceberg.eager_file_planning", true)
             .with_workers(2)
             .configure_session(|mut state| {
                 let session = state.config().get_or_insert_default();
@@ -105,7 +104,6 @@ mod tests {
         let harness = IcebergTestHarness::builder()
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(table_of_files([[10_000], [10_000], [10_000], [10_000]]).await?)
-            .with_config_option("iceberg.eager_file_planning", true)
             .with_workers(2)
             .configure_session(|mut state| {
                 let session = state.config().get_or_insert_default();
@@ -127,35 +125,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_assignment_cycles_partitions_in_size_order() -> Result<(), Box<dyn Error>> {
-        // Each inner array is one commit, with one file per row count.
-        let harness = IcebergTestHarness::builder()
-            .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
-            .with_table(table_of_files([[3_000, 4_000, 5_000, 10_000, 90_000, 100_000]]).await?)
-            .with_config_option("iceberg.eager_file_planning", true)
-            .configure_session(|mut state| {
-                let session = state.config().get_or_insert_default();
-                session.options_mut().execution.target_partitions = 2;
-                Ok(state)
-            })?
-            .build()
-            .await?;
-        let plan = harness.scan().await?;
-        insta::assert_snapshot!(assignments(&plan)?, @r"
-        task 0: 2120470 bytes
-          partition 0: [1-00005.parquet (1003586 bytes), 1-00003.parquet (98128 bytes), 1-00001.parquet (38605 bytes)]
-          partition 1: [1-00004.parquet (902316 bytes), 1-00002.parquet (48732 bytes), 1-00000.parquet (29103 bytes)]
-        ");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn empty_scan_keeps_local_partitions() -> Result<(), Box<dyn Error>> {
+    async fn empty_scan_has_one_upstream_partition() -> Result<(), Box<dyn Error>> {
         // Each inner array is one commit, with one file per row count.
         let harness = IcebergTestHarness::builder()
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(table_of_files([[]]).await?)
-            .with_config_option("iceberg.eager_file_planning", true)
             .configure_session(|mut state| {
                 let session = state.config().get_or_insert_default();
                 session.options_mut().execution.target_partitions = 2;
@@ -167,7 +141,6 @@ mod tests {
         insta::assert_snapshot!(assignments(&plan)?, @"
         task 0: 0 bytes
           partition 0: []
-          partition 1: []
         ");
         Ok(())
     }
@@ -179,7 +152,7 @@ mod tests {
             if let Some(leaf) = node.downcast_ref::<DistributedLeafExec>() {
                 scans.extend(leaf.variants().iter().cloned());
             } else if let Some(exec) = node.downcast_ref::<DataSourceExec>()
-                && exec.data_source().is::<EagerIcebergDataSource>()
+                && exec.data_source().is::<IcebergDataSource>()
             {
                 scans.push(Arc::clone(node));
             }
@@ -192,13 +165,16 @@ mod tests {
                 .downcast_ref::<DataSourceExec>()
                 .unwrap()
                 .data_source()
-                .downcast_ref::<EagerIcebergDataSource>()
+                .downcast_ref::<IcebergDataSource>()
                 .unwrap();
-            let bytes: u64 = source.planned_files().map(|file| file.length()).sum();
+            let provider = (source.file_scan_task_provider() as &dyn Any)
+                .downcast_ref::<EagerFileScanTaskProvider>()
+                .unwrap();
+            let bytes: u64 = provider.tasks().map(|file| file.length()).sum();
             writeln!(output, "task {task}: {bytes} bytes")?;
             for partition in 0..source.output_partitioning().partition_count() {
-                let files = source
-                    .planned_partition_tasks(partition)?
+                let files = provider.groups()[partition]
+                    .iter()
                     .map(|file| {
                         format!(
                             "{} ({} bytes)",

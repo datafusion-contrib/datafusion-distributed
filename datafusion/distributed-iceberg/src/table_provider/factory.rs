@@ -17,7 +17,7 @@ use iceberg::table::StaticTable;
 use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 
 use crate::IcebergStaticTableProvider;
-use crate::common::df_err;
+use iceberg_datafusion::to_datafusion_error as df_err;
 
 const SNAPSHOT_ID_OPTION: &str = "iceberg.snapshot_id";
 

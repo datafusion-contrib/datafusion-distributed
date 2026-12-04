@@ -4,6 +4,7 @@ use datafusion::common::extensions_options;
 use datafusion::config::{ConfigExtension, ConfigOptions};
 use datafusion::execution::TaskContext;
 use datafusion::prelude::SessionConfig;
+use iceberg::arrow::ArrowReaderOptions;
 
 extensions_options! {
     /// Configuration for Iceberg table reads.
@@ -14,16 +15,8 @@ extensions_options! {
         pub row_group_filtering_enabled: bool, default = true
         /// Whether to apply row-level selections while reading Parquet files.
         pub row_selection_enabled: bool, default = false
-        /// Whether to include column statistics read during planning
+        /// Whether discovery retains column metrics for upstream scan statistics.
         pub column_stats_enabled: bool, default = false
-        /// Discover and retain file tasks during physical planning instead of execution.
-        pub eager_file_planning: bool, default = false
-        /// (Experimental) Whether Iceberg scans use the dynamic filters pushed into them. When
-        /// on, joins, sorts with a limit and aggregates build these filters while the query
-        /// runs. Scans use them to skip files whose partition value can't match. Scans also give
-        /// them to iceberg-rust's Parquet reader, which uses them to skip row groups and to drop
-        /// the rows that don't match.
-        pub dynamic_filtering_enabled: bool, default = false
     }
 }
 
@@ -51,6 +44,36 @@ impl IcebergConfig {
     pub fn from_task_context(ctx: &Arc<TaskContext>) -> Self {
         Self::from_session_config(ctx.session_config())
     }
+}
+
+/// Translate the existing DFD reader settings at the upstream source boundary.
+/// Typed options win and must be installed on each worker if used by an application.
+pub(crate) fn reader_config(config: &SessionConfig) -> SessionConfig {
+    if config.get_extension::<ArrowReaderOptions>().is_some() {
+        return config.clone();
+    }
+    let iceberg = IcebergConfig::from_session_config(config);
+    let options = ArrowReaderOptions::builder()
+        .with_batch_size(config.batch_size())
+        .with_data_file_concurrency_limit(iceberg.data_file_concurrency_limit)
+        .with_row_group_filtering_enabled(iceberg.row_group_filtering_enabled)
+        .with_row_selection_enabled(iceberg.row_selection_enabled)
+        .build();
+    config.clone().with_extension(Arc::new(options))
+}
+
+// TaskContext is not Clone. Preserve every query service when adapting configuration.
+pub(crate) fn task_context_with_config(ctx: &TaskContext, config: SessionConfig) -> TaskContext {
+    TaskContext::new(
+        ctx.task_id(),
+        ctx.session_id(),
+        config,
+        ctx.scalar_functions().clone(),
+        ctx.higher_order_functions().clone(),
+        ctx.aggregate_functions().clone(),
+        ctx.window_functions().clone(),
+        ctx.runtime_env(),
+    )
 }
 
 #[cfg(test)]

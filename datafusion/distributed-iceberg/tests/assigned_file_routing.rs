@@ -1,4 +1,6 @@
 mod tests {
+    use datafusion_distributed_iceberg::EagerFileScanTaskProvider;
+    use std::any::Any;
     use std::sync::{Arc, Mutex};
 
     use datafusion_distributed_iceberg_test_tools::{IcebergTestHarness, data_file_name};
@@ -12,7 +14,7 @@ mod tests {
     use datafusion_distributed::{
         DistributedExt, RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandler, ok_or_some_err,
     };
-    use datafusion_distributed_iceberg::EagerIcebergDataSource;
+    use datafusion_distributed_iceberg::IcebergDataSource;
     use datafusion_distributed_iceberg_test_tools::create_taxi_table;
 
     #[tokio::test]
@@ -22,7 +24,6 @@ mod tests {
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(create_taxi_table().await?)
             .with_workers(3)
-            .with_config_option("iceberg.eager_file_planning", true)
             .configure_session(|state| {
                 state
                     .with_distributed_route_task_handler(routes.clone())
@@ -45,7 +46,6 @@ mod tests {
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(create_taxi_table().await?)
             .with_workers(3)
-            .with_config_option("iceberg.eager_file_planning", true)
             .configure_session(|state| {
                 state
                     .with_distributed_route_task_handler(routes.clone())
@@ -84,11 +84,14 @@ mod tests {
             ok_or_some_err!(ev.task_specialized_plan.apply(|plan| {
                 if let Some(source) = plan
                     .downcast_ref::<DataSourceExec>()
-                    .and_then(|exec| exec.data_source().downcast_ref::<EagerIcebergDataSource>())
+                    .and_then(|exec| exec.data_source().downcast_ref::<IcebergDataSource>())
                 {
+                    let provider = (source.file_scan_task_provider() as &dyn Any)
+                        .downcast_ref::<EagerFileScanTaskProvider>()
+                        .unwrap();
                     files.extend(
-                        source
-                            .planned_files()
+                        provider
+                            .tasks()
                             .map(|file| data_file_name(file.data_file_path()).to_owned()),
                     );
                 }

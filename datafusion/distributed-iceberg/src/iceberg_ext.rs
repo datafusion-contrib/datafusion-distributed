@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_distributed::DistributedExt;
@@ -8,11 +7,10 @@ use delegate::delegate;
 use iceberg::io::StorageFactory;
 use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 
-use crate::LazyIcebergCodec;
 use crate::distributed_desired_task_count_handler::iceberg_desired_task_count;
 use crate::distributed_scale_up_handler::iceberg_scale_up;
-use crate::{EagerIcebergCodec, IcebergFileIOCodec};
-use crate::{IcebergConfig, IcebergTableProviderFactory, LazyIcebergDataSource};
+use crate::{IcebergCodec, IcebergFileIOCodec};
+use crate::{IcebergConfig, IcebergTableProviderFactory};
 
 /// Configuration required to register the Iceberg SQL integration.
 #[derive(Clone)]
@@ -115,21 +113,13 @@ const TABLE_FACTORY_IDENTIFIER: &str = "ICEBERG";
 
 fn set_iceberg_integration(state: &mut SessionState, options: IcebergIntegrationOptions) {
     iceberg_config_mut(state.config_mut());
-    let lazy = LazyIcebergCodec::new(
+    let mut codec = IcebergCodec::new(
         Arc::clone(&options.storage_factory),
         options.iceberg_runtime.clone(),
     );
-    let eager = EagerIcebergCodec::new(
-        Arc::clone(&options.storage_factory),
-        options.iceberg_runtime.clone(),
-    );
-    let (lazy, eager) = match options.file_io_codec {
-        Some(codec) => (
-            lazy.with_file_io_codec(Arc::clone(&codec)),
-            eager.with_file_io_codec(codec),
-        ),
-        None => (lazy, eager),
-    };
+    if let Some(custom) = options.file_io_codec {
+        codec = codec.with_file_io_codec(custom);
+    }
     state.table_factories_mut().insert(
         TABLE_FACTORY_IDENTIFIER.to_string(),
         Arc::new(IcebergTableProviderFactory::new_with_runtime(
@@ -138,35 +128,20 @@ fn set_iceberg_integration(state: &mut SessionState, options: IcebergIntegration
         )),
     );
     state.set_distributed_desired_task_count_handler(iceberg_desired_task_count);
-    // Eager sources specialize their file groups; only lazy sources register feeds.
     state.set_distributed_scale_up_leaf_node_handler(iceberg_scale_up);
-    state.set_distributed_work_unit_feed(|plan: &DataSourceExec| {
-        plan.data_source()
-            .downcast_ref::<LazyIcebergDataSource>()
-            .map(LazyIcebergDataSource::feed)
-    });
-    state.set_distributed_user_codec(lazy);
-    state.set_distributed_user_codec(eager);
+    state.set_distributed_user_codec(codec);
 }
 
 impl IcebergExt for SessionStateBuilder {
     fn set_iceberg_integration(&mut self, options: IcebergIntegrationOptions) {
         iceberg_config_mut(self.config().get_or_insert_default());
-        let lazy = LazyIcebergCodec::new(
+        let mut codec = IcebergCodec::new(
             Arc::clone(&options.storage_factory),
             options.iceberg_runtime.clone(),
         );
-        let eager = EagerIcebergCodec::new(
-            Arc::clone(&options.storage_factory),
-            options.iceberg_runtime.clone(),
-        );
-        let (lazy, eager) = match options.file_io_codec {
-            Some(codec) => (
-                lazy.with_file_io_codec(Arc::clone(&codec)),
-                eager.with_file_io_codec(codec),
-            ),
-            None => (lazy, eager),
-        };
+        if let Some(custom) = options.file_io_codec {
+            codec = codec.with_file_io_codec(custom);
+        }
         self.table_factories().get_or_insert_default().insert(
             TABLE_FACTORY_IDENTIFIER.to_string(),
             Arc::new(IcebergTableProviderFactory::new_with_runtime(
@@ -177,13 +152,7 @@ impl IcebergExt for SessionStateBuilder {
         self.set_distributed_desired_task_count_handler(iceberg_desired_task_count);
         // Same hooks as SessionState, registered before the builder creates the state.
         self.set_distributed_scale_up_leaf_node_handler(iceberg_scale_up);
-        self.set_distributed_work_unit_feed(|plan: &DataSourceExec| {
-            plan.data_source()
-                .downcast_ref::<LazyIcebergDataSource>()
-                .map(LazyIcebergDataSource::feed)
-        });
-        self.set_distributed_user_codec(lazy);
-        self.set_distributed_user_codec(eager);
+        self.set_distributed_user_codec(codec);
     }
 
     delegate! {
