@@ -2097,38 +2097,39 @@ dependencies = [
 [[package]]
 name = "datafusion"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
+source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "arrow-schema",
  "async-trait",
  "bzip2",
  "chrono",
- "datafusion-catalog 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-catalog-listing 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-common-runtime 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-datasource-arrow 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-datasource-csv 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-datasource-json 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-datasource-parquet 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions-aggregate 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions-nested 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions-table 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions-window 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-optimizer 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-adapter 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-optimizer 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-session 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-sql 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
+ "datafusion-catalog 57.0.0-dev",
+ "datafusion-catalog-listing 57.0.0-dev",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-common-runtime 57.0.0-dev",
+ "datafusion-datasource 57.0.0-dev",
+ "datafusion-datasource-arrow 57.0.0-dev",
+ "datafusion-datasource-avro 57.0.0-dev",
+ "datafusion-datasource-csv 57.0.0-dev",
+ "datafusion-datasource-json 57.0.0-dev",
+ "datafusion-datasource-parquet 57.0.0-dev",
+ "datafusion-execution 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-expr-common 57.0.0-dev",
+ "datafusion-functions 57.0.0-dev",
+ "datafusion-functions-aggregate 57.0.0-dev",
+ "datafusion-functions-nested 57.0.0-dev",
+ "datafusion-functions-table 57.0.0-dev",
+ "datafusion-functions-window 57.0.0-dev",
+ "datafusion-optimizer 57.0.0-dev",
+ "datafusion-physical-expr 57.0.0-dev",
+ "datafusion-physical-expr-adapter 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
+ "datafusion-physical-optimizer 57.0.0-dev",
+ "datafusion-physical-plan 57.0.0-dev",
+ "datafusion-session 57.0.0-dev",
+ "datafusion-sql 57.0.0-dev",
  "flate2",
  "futures",
  "indexmap 2.14.2",
@@ -2144,55 +2145,6 @@ dependencies = [
  "url",
  "uuid",
  "zstd 0.14.4",
-]
-
-[[package]]
-name = "datafusion"
-version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
-dependencies = [
- "arrow",
- "arrow-schema",
- "async-trait",
- "chrono",
- "datafusion-catalog 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-catalog-listing 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-common-runtime 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource-arrow 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource-avro 57.0.0-dev",
- "datafusion-datasource-csv 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource-json 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource-parquet 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions-aggregate 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions-nested 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions-table 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions-window 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-optimizer 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-adapter 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-optimizer 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-session 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-sql 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "futures",
- "indexmap 2.14.2",
- "itertools 0.15.0",
- "log",
- "object_store",
- "parking_lot 0.13.0",
- "parquet",
- "sqlparser",
- "tempfile",
- "tokio",
- "url",
- "uuid",
 ]
 
 [[package]]
@@ -2223,43 +2175,19 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "async-trait",
- "dashmap",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-common-runtime 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-session 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "futures",
- "itertools 0.15.0",
- "log",
- "object_store",
- "parking_lot 0.13.0",
- "tokio",
-]
-
-[[package]]
-name = "datafusion-catalog"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "async-trait",
  "dashmap",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-common-runtime 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-session 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-common-runtime 57.0.0-dev",
+ "datafusion-datasource 57.0.0-dev",
+ "datafusion-execution 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-physical-expr 57.0.0-dev",
+ "datafusion-physical-plan 57.0.0-dev",
+ "datafusion-session 57.0.0-dev",
  "futures",
  "itertools 0.15.0",
  "log",
@@ -2295,44 +2223,20 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog-listing"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "async-trait",
- "datafusion-catalog 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-adapter 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-pruning 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "futures",
- "itertools 0.15.0",
- "log",
- "object_store",
- "percent-encoding",
-]
-
-[[package]]
-name = "datafusion-catalog-listing"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "async-trait",
- "datafusion-catalog 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-adapter 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-pruning 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-catalog 57.0.0-dev",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-datasource 57.0.0-dev",
+ "datafusion-execution 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-physical-expr 57.0.0-dev",
+ "datafusion-physical-expr-adapter 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
+ "datafusion-physical-plan 57.0.0-dev",
+ "datafusion-pruning 57.0.0-dev",
  "futures",
  "itertools 0.15.0",
  "log",
@@ -2400,7 +2304,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
+source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2425,46 +2329,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "datafusion-common"
-version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
-dependencies = [
- "arrow",
- "arrow-ipc",
- "arrow-schema",
- "arrow-select",
- "chrono",
- "foldhash 0.2.0",
- "half",
- "hashbrown 0.17.1",
- "indexmap 2.14.2",
- "itertools 0.15.0",
- "libc",
- "log",
- "num-traits",
- "object_store",
- "parquet",
- "sqlparser",
- "tokio",
- "uuid",
- "web-time",
-]
-
-[[package]]
 name = "datafusion-common-runtime"
 version = "56.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "246405c03e299611d487086288109ad2295477538d2ae6247484a745c8eea66f"
-dependencies = [
- "futures",
- "log",
- "tokio",
-]
-
-[[package]]
-name = "datafusion-common-runtime"
-version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
 dependencies = [
  "futures",
  "log",
@@ -2488,7 +2356,7 @@ dependencies = [
  "arrow",
  "aws-config",
  "aws-credential-types",
- "datafusion 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion 57.0.0-dev",
  "futures",
  "indicatif",
  "object_store",
@@ -2544,7 +2412,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
+source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "async-compression",
@@ -2552,15 +2420,16 @@ dependencies = [
  "bytes",
  "bzip2",
  "chrono",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-common-runtime 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-adapter 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-session 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-common-runtime 57.0.0-dev",
+ "datafusion-execution 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-physical-expr 57.0.0-dev",
+ "datafusion-physical-expr-adapter 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
+ "datafusion-physical-plan 57.0.0-dev",
+ "datafusion-proto-models",
+ "datafusion-session 57.0.0-dev",
  "flate2",
  "futures",
  "glob",
@@ -2575,37 +2444,6 @@ dependencies = [
  "tokio-util",
  "url",
  "zstd 0.14.4",
-]
-
-[[package]]
-name = "datafusion-datasource"
-version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
-dependencies = [
- "arrow",
- "async-trait",
- "bytes",
- "chrono",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-common-runtime 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-adapter 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-proto-models",
- "datafusion-session 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "futures",
- "glob",
- "itertools 0.15.0",
- "log",
- "object_store",
- "parking_lot 0.13.0",
- "pin-project-lite",
- "rand 0.9.5",
- "tokio",
- "url",
 ]
 
 [[package]]
@@ -2635,44 +2473,21 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-arrow"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "arrow-ipc",
- "async-trait",
- "bytes",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-common-runtime 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-session 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "futures",
- "itertools 0.15.0",
- "object_store",
- "tokio",
-]
-
-[[package]]
-name = "datafusion-datasource-arrow"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "arrow-ipc",
  "async-trait",
  "bytes",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-common-runtime 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-common-runtime 57.0.0-dev",
+ "datafusion-datasource 57.0.0-dev",
+ "datafusion-execution 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
+ "datafusion-physical-plan 57.0.0-dev",
  "datafusion-proto-models",
- "datafusion-session 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-session 57.0.0-dev",
  "futures",
  "itertools 0.15.0",
  "object_store",
@@ -2712,15 +2527,15 @@ dependencies = [
  "arrow-avro",
  "async-trait",
  "bytes",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-common-runtime 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-adapter 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-session 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-common-runtime 57.0.0-dev",
+ "datafusion-datasource 57.0.0-dev",
+ "datafusion-execution 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-physical-expr-adapter 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
+ "datafusion-physical-plan 57.0.0-dev",
+ "datafusion-session 57.0.0-dev",
  "futures",
  "object_store",
  "tokio",
@@ -2752,47 +2567,22 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-csv"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "async-trait",
- "bytes",
- "csv-core",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-common-runtime 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-adapter 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-session 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "futures",
- "log",
- "object_store",
- "regex",
- "tokio",
-]
-
-[[package]]
-name = "datafusion-datasource-csv"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "async-trait",
  "bytes",
  "csv-core",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-common-runtime 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-adapter 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-common-runtime 57.0.0-dev",
+ "datafusion-datasource 57.0.0-dev",
+ "datafusion-execution 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-physical-expr-adapter 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
+ "datafusion-physical-plan 57.0.0-dev",
  "datafusion-proto-models",
- "datafusion-session 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-session 57.0.0-dev",
  "futures",
  "log",
  "object_store",
@@ -2826,42 +2616,20 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-json"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "async-trait",
- "bytes",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-common-runtime 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-session 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "futures",
- "object_store",
- "tokio",
- "tokio-stream",
-]
-
-[[package]]
-name = "datafusion-datasource-json"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "async-trait",
  "bytes",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-common-runtime 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-common-runtime 57.0.0-dev",
+ "datafusion-datasource 57.0.0-dev",
+ "datafusion-execution 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
+ "datafusion-physical-plan 57.0.0-dev",
  "datafusion-proto-models",
- "datafusion-session 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-session 57.0.0-dev",
  "futures",
  "object_store",
  "tokio",
@@ -2903,57 +2671,26 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "arrow-schema",
- "async-trait",
- "bytes",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-common-runtime 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions-aggregate-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-adapter 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-pruning 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-session 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "futures",
- "itertools 0.15.0",
- "log",
- "object_store",
- "parking_lot 0.13.0",
- "parquet",
- "tokio",
-]
-
-[[package]]
-name = "datafusion-datasource-parquet"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "arrow-schema",
  "async-trait",
  "bytes",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-common-runtime 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions-aggregate-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-adapter 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-common-runtime 57.0.0-dev",
+ "datafusion-datasource 57.0.0-dev",
+ "datafusion-execution 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-functions 57.0.0-dev",
+ "datafusion-functions-aggregate-common 57.0.0-dev",
+ "datafusion-physical-expr 57.0.0-dev",
+ "datafusion-physical-expr-adapter 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
+ "datafusion-physical-plan 57.0.0-dev",
  "datafusion-proto-models",
- "datafusion-pruning 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-session 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-pruning 57.0.0-dev",
+ "datafusion-session 57.0.0-dev",
  "futures",
  "itertools 0.15.0",
  "log",
@@ -2977,7 +2714,7 @@ dependencies = [
  "chrono",
  "crossbeam-queue",
  "dashmap",
- "datafusion 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion 57.0.0-dev",
  "datafusion-datasets",
  "datafusion-proto",
  "delegate",
@@ -3017,7 +2754,7 @@ dependencies = [
  "async-trait",
  "built",
  "criterion",
- "datafusion 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion 57.0.0-dev",
  "datafusion-datasets",
  "datafusion-distributed",
  "env_logger",
@@ -3038,7 +2775,7 @@ name = "datafusion-distributed-cli"
 version = "6.0.0"
 dependencies = [
  "clap 4.6.7",
- "datafusion 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion 57.0.0-dev",
  "datafusion-cli",
  "datafusion-distributed",
  "dirs 6.0.0",
@@ -3055,7 +2792,7 @@ dependencies = [
  "async-trait",
  "color-eyre",
  "crossterm",
- "datafusion 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion 57.0.0-dev",
  "datafusion-datasets",
  "datafusion-distributed",
  "futures",
@@ -3073,7 +2810,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
- "datafusion 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion 57.0.0-dev",
  "datafusion-distributed",
  "datafusion-distributed-iceberg-test-tools",
  "datafusion-proto",
@@ -3096,7 +2833,7 @@ name = "datafusion-distributed-iceberg-benchmarks"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "datafusion 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion 57.0.0-dev",
  "datafusion-datasets",
  "datafusion-distributed-benchmarks",
  "datafusion-distributed-iceberg",
@@ -3113,7 +2850,7 @@ dependencies = [
 name = "datafusion-distributed-iceberg-test-tools"
 version = "0.1.0"
 dependencies = [
- "datafusion 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion 57.0.0-dev",
  "datafusion-distributed",
  "datafusion-proto",
  "futures",
@@ -3131,7 +2868,7 @@ dependencies = [
  "async-trait",
  "axum",
  "built",
- "datafusion 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion 57.0.0-dev",
  "datafusion-distributed",
  "datafusion-distributed-iceberg",
  "env_logger",
@@ -3153,11 +2890,6 @@ name = "datafusion-doc"
 version = "56.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "333a64bd4c46658f853aff209d9dca835a5647fdc71db2b04951a6dfef33f1b6"
-
-[[package]]
-name = "datafusion-doc"
-version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
 
 [[package]]
 name = "datafusion-doc"
@@ -3194,31 +2926,6 @@ dependencies = [
 [[package]]
 name = "datafusion-execution"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "arrow-buffer",
- "async-trait",
- "bytes",
- "dashmap",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "futures",
- "log",
- "object_store",
- "parking_lot 0.13.0",
- "pin-project-lite",
- "rand 0.9.5",
- "tempfile",
- "tokio",
- "tokio-util",
- "url",
-]
-
-[[package]]
-name = "datafusion-execution"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
@@ -3226,9 +2933,9 @@ dependencies = [
  "async-trait",
  "bytes",
  "dashmap",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
  "futures",
  "log",
  "object_store",
@@ -3268,45 +2975,23 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "arrow-schema",
- "async-trait",
- "chrono",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-doc 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions-aggregate-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions-window-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "indexmap 2.14.2",
- "itertools 0.15.0",
- "recursive",
- "serde",
- "serde_json",
- "sqlparser",
-]
-
-[[package]]
-name = "datafusion-expr"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "arrow-schema",
  "async-trait",
  "chrono",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-doc 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions-aggregate-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions-window-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-doc 57.0.0-dev",
+ "datafusion-expr-common 57.0.0-dev",
+ "datafusion-functions-aggregate-common 57.0.0-dev",
+ "datafusion-functions-window-common 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
  "datafusion-proto-common",
  "datafusion-proto-models",
  "indexmap 2.14.2",
  "itertools 0.15.0",
+ "recursive",
  "serde",
  "serde_json",
  "sqlparser",
@@ -3327,23 +3012,11 @@ dependencies = [
 [[package]]
 name = "datafusion-expr-common"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "arrow-schema",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "indexmap 2.14.2",
- "itertools 0.15.0",
-]
-
-[[package]]
-name = "datafusion-expr-common"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "arrow-schema",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
  "indexmap 2.14.2",
  "itertools 0.15.0",
 ]
@@ -3384,7 +3057,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
+source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -3394,13 +3067,13 @@ dependencies = [
  "blake3",
  "chrono",
  "chrono-tz",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-doc 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-macros 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-doc 57.0.0-dev",
+ "datafusion-execution 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-expr-common 57.0.0-dev",
+ "datafusion-macros 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
  "hex",
  "itertools 0.15.0",
  "log",
@@ -3410,34 +3083,6 @@ dependencies = [
  "rand 0.9.5",
  "regex",
  "sha2 0.11.1",
- "uuid",
-]
-
-[[package]]
-name = "datafusion-functions"
-version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
-dependencies = [
- "arrow",
- "arrow-buffer",
- "arrow-select",
- "base64 0.23.1",
- "chrono",
- "chrono-tz",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-doc 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-macros 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "hex",
- "itertools 0.15.0",
- "log",
- "memchr",
- "num-traits",
- "rand 0.9.5",
- "regex",
  "uuid",
 ]
 
@@ -3467,40 +3112,18 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "arrow-select",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-doc 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions-aggregate-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-macros 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "half",
- "hashbrown 0.17.1",
- "itertools 0.15.0",
- "log",
- "num-traits",
-]
-
-[[package]]
-name = "datafusion-functions-aggregate"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "arrow-select",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-doc 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions-aggregate-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-macros 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-doc 57.0.0-dev",
+ "datafusion-execution 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-functions-aggregate-common 57.0.0-dev",
+ "datafusion-macros 57.0.0-dev",
+ "datafusion-physical-expr 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
  "half",
  "hashbrown 0.17.1",
  "itertools 0.15.0",
@@ -3523,23 +3146,12 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate-common"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
-]
-
-[[package]]
-name = "datafusion-functions-aggregate-common"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-expr-common 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
 ]
 
 [[package]]
@@ -3570,44 +3182,20 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-nested"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "arrow-ord",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-doc 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions-aggregate 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions-aggregate-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-macros 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "hashbrown 0.17.1",
- "itertools 0.15.0",
- "itoa",
- "log",
- "memchr",
-]
-
-[[package]]
-name = "datafusion-functions-nested"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "arrow-ord",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-doc 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions-aggregate 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions-aggregate-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-macros 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-doc 57.0.0-dev",
+ "datafusion-execution 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-expr-common 57.0.0-dev",
+ "datafusion-functions 57.0.0-dev",
+ "datafusion-functions-aggregate 57.0.0-dev",
+ "datafusion-functions-aggregate-common 57.0.0-dev",
+ "datafusion-macros 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
  "hashbrown 0.17.1",
  "itertools 0.15.0",
  "itoa",
@@ -3634,30 +3222,15 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-table"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "async-trait",
- "datafusion-catalog 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "parking_lot 0.13.0",
-]
-
-[[package]]
-name = "datafusion-functions-table"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "async-trait",
- "datafusion-catalog 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-catalog 57.0.0-dev",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-physical-expr 57.0.0-dev",
+ "datafusion-physical-plan 57.0.0-dev",
  "datafusion-proto-common",
  "datafusion-proto-models",
  "parking_lot 0.13.0",
@@ -3683,32 +3256,16 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-doc 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions-window-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-macros 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "log",
-]
-
-[[package]]
-name = "datafusion-functions-window"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-doc 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions-window-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-macros 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-doc 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-functions-window-common 57.0.0-dev",
+ "datafusion-macros 57.0.0-dev",
+ "datafusion-physical-expr 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
  "log",
 ]
 
@@ -3725,19 +3282,10 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window-common"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
-]
-
-[[package]]
-name = "datafusion-functions-window-common"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
 ]
 
 [[package]]
@@ -3754,19 +3302,9 @@ dependencies = [
 [[package]]
 name = "datafusion-macros"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "datafusion-doc 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "datafusion-macros"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
- "datafusion-doc 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-doc 57.0.0-dev",
  "quote",
  "syn 3.0.10",
 ]
@@ -3794,36 +3332,18 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "chrono",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "indexmap 2.14.2",
- "itertools 0.15.0",
- "log",
- "recursive",
- "regex",
- "regex-syntax",
-]
-
-[[package]]
-name = "datafusion-optimizer"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "chrono",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-expr-common 57.0.0-dev",
+ "datafusion-physical-expr 57.0.0-dev",
  "indexmap 2.14.2",
  "itertools 0.15.0",
  "log",
+ "recursive",
  "regex",
  "regex-syntax",
 ]
@@ -3855,38 +3375,15 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "arrow-schema",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions-aggregate-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "half",
- "hashbrown 0.17.1",
- "indexmap 2.14.2",
- "itertools 0.15.0",
- "parking_lot 0.13.0",
- "petgraph",
- "recursive",
- "regex",
- "tokio",
-]
-
-[[package]]
-name = "datafusion-physical-expr"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "arrow-schema",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions-aggregate-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-expr-common 57.0.0-dev",
+ "datafusion-functions-aggregate-common 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
  "datafusion-proto-models",
  "half",
  "hashbrown 0.17.1",
@@ -3894,6 +3391,7 @@ dependencies = [
  "itertools 0.15.0",
  "parking_lot 0.13.0",
  "petgraph",
+ "recursive",
  "regex",
  "tokio",
 ]
@@ -3916,28 +3414,14 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-adapter"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "itertools 0.15.0",
-]
-
-[[package]]
-name = "datafusion-physical-expr-adapter"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-functions 57.0.0-dev",
+ "datafusion-physical-expr 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
  "itertools 0.15.0",
 ]
 
@@ -3962,29 +3446,12 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-common"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "chrono",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "hashbrown 0.17.1",
- "indexmap 2.14.2",
- "itertools 0.15.0",
- "parking_lot 0.13.0",
- "pin-project",
- "regex",
-]
-
-[[package]]
-name = "datafusion-physical-expr-common"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "chrono",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-expr-common 57.0.0-dev",
  "datafusion-proto-models",
  "hashbrown 0.17.1",
  "indexmap 2.14.2",
@@ -4018,40 +3485,21 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-optimizer"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions-window 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-pruning 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-session 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "itertools 0.15.0",
- "recursive",
-]
-
-[[package]]
-name = "datafusion-physical-optimizer"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions-window 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-pruning 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-session 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-execution 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-expr-common 57.0.0-dev",
+ "datafusion-functions-window 57.0.0-dev",
+ "datafusion-physical-expr 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
+ "datafusion-physical-plan 57.0.0-dev",
+ "datafusion-pruning 57.0.0-dev",
+ "datafusion-session 57.0.0-dev",
  "itertools 0.15.0",
+ "recursive",
 ]
 
 [[package]]
@@ -4095,43 +3543,6 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "arrow-data",
- "arrow-ipc",
- "arrow-ord",
- "arrow-schema",
- "arrow-select",
- "async-trait",
- "bytes",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-common-runtime 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions-aggregate-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions-window-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "futures",
- "half",
- "hashbrown 0.17.1",
- "indexmap 2.14.2",
- "itertools 0.15.0",
- "log",
- "num-traits",
- "parking_lot 0.13.0",
- "pin-project-lite",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "datafusion-physical-plan"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
@@ -4142,16 +3553,16 @@ dependencies = [
  "arrow-select",
  "async-trait",
  "bytes",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-common-runtime 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions-aggregate-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions-window-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-common-runtime 57.0.0-dev",
+ "datafusion-execution 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-expr-common 57.0.0-dev",
+ "datafusion-functions 57.0.0-dev",
+ "datafusion-functions-aggregate-common 57.0.0-dev",
+ "datafusion-functions-window-common 57.0.0-dev",
+ "datafusion-physical-expr 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
  "datafusion-proto-common",
  "datafusion-proto-models",
  "futures",
@@ -4174,20 +3585,20 @@ version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
- "datafusion-catalog 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-catalog-listing 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource-arrow 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource-csv 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource-json 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource-parquet 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions-table 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-catalog 57.0.0-dev",
+ "datafusion-catalog-listing 57.0.0-dev",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-datasource 57.0.0-dev",
+ "datafusion-datasource-arrow 57.0.0-dev",
+ "datafusion-datasource-csv 57.0.0-dev",
+ "datafusion-datasource-json 57.0.0-dev",
+ "datafusion-datasource-parquet 57.0.0-dev",
+ "datafusion-execution 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-functions-table 57.0.0-dev",
+ "datafusion-physical-expr 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
+ "datafusion-physical-plan 57.0.0-dev",
  "datafusion-proto-common",
  "datafusion-proto-models",
  "object_store",
@@ -4200,7 +3611,7 @@ version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
  "prost",
 ]
 
@@ -4209,7 +3620,7 @@ name = "datafusion-proto-models"
 version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
  "datafusion-proto-common",
  "prost",
 ]
@@ -4233,30 +3644,15 @@ dependencies = [
 [[package]]
 name = "datafusion-pruning"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "log",
-]
-
-[[package]]
-name = "datafusion-pruning"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-datasource 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-expr-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-datasource 57.0.0-dev",
+ "datafusion-expr-common 57.0.0-dev",
+ "datafusion-physical-expr 57.0.0-dev",
+ "datafusion-physical-expr-common 57.0.0-dev",
+ "datafusion-physical-plan 57.0.0-dev",
  "log",
 ]
 
@@ -4279,29 +3675,14 @@ dependencies = [
 [[package]]
 name = "datafusion-session"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow-schema",
- "async-trait",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "futures",
- "parking_lot 0.13.0",
-]
-
-[[package]]
-name = "datafusion-session"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow-schema",
  "async-trait",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-execution 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-physical-plan 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-execution 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-physical-plan 57.0.0-dev",
  "futures",
  "parking_lot 0.13.0",
 ]
@@ -4361,39 +3742,21 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "57.0.0-dev"
-source = "git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0#27391811b2fb8510e940603b5a99c9032e5fdbf0"
-dependencies = [
- "arrow",
- "arrow-schema",
- "bigdecimal",
- "chrono",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "datafusion-functions-nested 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
- "indexmap 2.14.2",
- "log",
- "recursive",
- "regex",
- "sqlparser",
- "stacker",
-]
-
-[[package]]
-name = "datafusion-sql"
-version = "57.0.0-dev"
 source = "git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd#5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd"
 dependencies = [
  "arrow",
  "arrow-schema",
  "bigdecimal",
  "chrono",
- "datafusion-common 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-expr 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
- "datafusion-functions-nested 57.0.0-dev (git+https://github.com/apache/datafusion?rev=5e3d7e2618f4f7e5b74104201b2fe685fd04ebcd)",
+ "datafusion-common 57.0.0-dev",
+ "datafusion-expr 57.0.0-dev",
+ "datafusion-functions-nested 57.0.0-dev",
  "indexmap 2.14.2",
  "log",
+ "recursive",
  "regex",
  "sqlparser",
+ "stacker",
 ]
 
 [[package]]
@@ -5435,12 +4798,12 @@ dependencies = [
 [[package]]
 name = "iceberg-datafusion"
 version = "0.12.0"
-source = "git+https://github.com/Rich-T-kid/datafusion-iceberg.git?rev=2e96794101a83e002d9dd89cd8d25b52ac29fe2c#2e96794101a83e002d9dd89cd8d25b52ac29fe2c"
+source = "git+https://github.com/Rich-T-kid/datafusion-iceberg.git?rev=85caf70d0c532d5b8486672c3e670992b8f42eac#85caf70d0c532d5b8486672c3e670992b8f42eac"
 dependencies = [
  "async-trait",
  "bytes",
  "dashmap",
- "datafusion 57.0.0-dev (git+https://github.com/apache/datafusion?rev=27391811b2fb8510e940603b5a99c9032e5fdbf0)",
+ "datafusion 57.0.0-dev",
  "futures",
  "iceberg",
  "parquet",
