@@ -193,7 +193,9 @@ impl ExecutionPlan for DistributedLeafExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let d_ctx = DistributedTaskContext::from_ctx(&context);
-        if d_ctx.task_count == 1 {
+        // A single variant covers all the data with the advertised partitioning, so it is
+        // executed even in a single task: the original may have a different partition count.
+        if d_ctx.task_count == 1 && self.variants.len() != 1 {
             return self.original.execute(partition, context);
         }
 
