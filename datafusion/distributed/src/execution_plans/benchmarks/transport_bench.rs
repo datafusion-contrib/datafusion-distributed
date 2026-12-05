@@ -269,6 +269,7 @@ impl TransportFixture {
             num: 0,
             workers: self.input_stage_tasks.clone(),
             runtime_stats: Arc::new(RuntimeStatistics::default()),
+            snapshot: None,
         });
 
         let mut join_set = JoinSet::default();

@@ -355,6 +355,7 @@ mod tests {
                 num: 0,
                 workers: vec![worker.url.clone()],
                 runtime_stats: Arc::new(RuntimeStatistics::default()),
+                snapshot: None,
             };
             Ok(Self {
                 pool: WorkerConnectionPool::new(1),

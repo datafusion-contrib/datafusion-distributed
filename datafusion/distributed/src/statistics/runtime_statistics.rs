@@ -45,6 +45,9 @@ impl Default for RuntimeStatistics {
 
 impl RuntimeStatistics {
     pub(crate) fn resolved(&self) -> BoxFuture<'static, Result<()>> {
+        if matches!(self.state, State::NotStarted(_)) {
+            return Box::pin(futures::future::ready(Ok(())));
+        }
         let mut watch_rx = self.watch_rx.clone();
         Box::pin(async move {
             match watch_rx.wait_for(|v| v.is_some()).await.as_deref() {

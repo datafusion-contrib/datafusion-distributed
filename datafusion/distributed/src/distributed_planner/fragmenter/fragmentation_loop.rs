@@ -104,8 +104,14 @@ use uuid::Uuid;
 /// Builders that finish on their first poll, like the cardinality-based one used for static
 /// planning, have their pending node swapped right away within the same walk, so static planning
 /// delimits every stage in a single walk.
+///
+/// # Replanning the remainder
+///
+/// Every time stages finish building, the `remainder_replanner` gets a chance to reshape the part
+/// of the plan that was not delimited into a stage yet, before the next walk goes over it.
 pub(crate) async fn fragmentation_loop(
     mut plan: Arc<dyn ExecutionPlan>,
+    remainder_replanner: impl RemainderReplanner,
     nb_builder: impl NetworkBoundaryBuilder + Send + Sync + 'static,
     session_cfg: &SessionConfig,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -132,7 +138,22 @@ pub(crate) async fn fragmentation_loop(
         futures::future::select_all(futures).await;
 
         plan = pending_nb_resolution_pass(plan, &mut ctx.annotations)?.plan;
+
+        plan = remainder_replanner.replan(plan, &mut ctx.annotations, ctx.cfg)?;
     }
+}
+
+/// Reshapes the part of the plan that was not delimited into stages yet, every time
+/// [fragmentation_loop] finishes waiting for stages to build.
+pub(crate) trait RemainderReplanner: Send + Sync {
+    /// Returns the replanned `plan`. Implementations must keep `annotations` up to date for any
+    /// network boundary they replace.
+    fn replan(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        annotations: &mut AnnotationHashMap<TaskCountAnnotation>,
+        cfg: &SessionConfig,
+    ) -> Result<Arc<dyn ExecutionPlan>>;
 }
 
 pub(crate) struct FragmentationContext<'a> {
@@ -230,10 +251,17 @@ fn fragmentation_pass(
 
     let broadcast_joins_enabled = nb_ctx.d_cfg.broadcast_joins;
 
+    let defers_probe_side = defers_probe_side(&plan, nb_ctx);
     let mut processed_children = Vec::with_capacity(plan.children().len());
     let mut any_children_transformed = false;
     let mut pending_stages = vec![];
     for child in plan.children() {
+        if defers_probe_side && !pending_stages.is_empty() {
+            // The build side is still building: the probe side is left as it is, see
+            // [defers_probe_side].
+            processed_children.push(Arc::clone(child));
+            continue;
+        }
         let result = fragmentation_pass(Arc::clone(child), Some(&plan), nb_ctx)?;
         any_children_transformed |= result.transformed;
         pending_stages.extend(result.pending_stages);
@@ -458,6 +486,41 @@ fn fragmentation_pass(
         let plan = nb_ctx.annotations.with(plan, task_count);
         Ok(FragmentationResult::new(plan, any_children_transformed))
     }
+}
+
+/// Whether the walk leaves the probe side of `plan` alone while its build side has pending stages.
+///
+/// When the remainder replanner can turn a partitioned join into a broadcast join, it decides so
+/// once the build side is built, from its runtime statistics. If the probe side was walked in the
+/// meantime, its hash repartition already is a shuffle stage, and the most a broadcast can do is
+/// turning it into a round-robin shuffle. Left alone, the probe side is not a stage yet when the
+/// join is decided, so a broadcast join can drop its hash repartition and keep the probe side in
+/// the join's stage:
+///
+/// ```text
+/// HashJoinExec: Partitioned               HashJoinExec: CollectLeft
+/// ├─ Pending(Stage 1)            ──>      ├─ CoalescePartitionsExec
+/// └─ RepartitionExec: Hash([b.k])         │  └─ [Stage 1] NetworkBroadcastExec
+///    └─ DataSourceExec: b                 └─ DataSourceExec: b
+/// ```
+///
+/// A join that stays partitioned gets its probe side delimited by the next walk, which starts it
+/// later than if it had been walked along with its build side.
+fn defers_probe_side(plan: &Arc<dyn ExecutionPlan>, nb_ctx: &FragmentationContext<'_>) -> bool {
+    let Some(join) = plan.downcast_ref::<HashJoinExec>() else {
+        return false;
+    };
+    let probe_is_hash_repartition = join
+        .right()
+        .downcast_ref::<RepartitionExec>()
+        .is_some_and(|r| matches!(r.partitioning(), Partitioning::Hash(_, _)));
+    nb_ctx.d_cfg.dynamic_plan_remainder_replanning
+        && nb_ctx.d_cfg.broadcast_joins
+        && nb_ctx.cfg.options().optimizer.join_reordering
+        && join.mode == PartitionMode::Partitioned
+        && !join.null_aware
+        && is_left_broadcast_safe(join.join_type())
+        && probe_is_hash_repartition
 }
 
 /// Swaps every [PendingNetworkBoundaryExec] whose stage is ready for its network boundary,
