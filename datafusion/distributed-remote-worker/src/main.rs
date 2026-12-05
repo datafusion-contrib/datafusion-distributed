@@ -1,15 +1,18 @@
+mod dial9_telemetry;
+
+use crate::dial9_telemetry::{
+    record_query_completed, record_query_plan_completed, record_query_start,
+};
 use async_trait::async_trait;
 use axum::{Json, Router, extract::Query, http::StatusCode, routing::get};
 use datafusion::catalog::memory::DataSourceExec;
 use datafusion::common::DataFusionError;
 use datafusion::common::instant::Instant;
 use datafusion::common::runtime::SpawnedTask;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::object_store::aws::AmazonS3Builder;
-use datafusion::physical_plan::metrics::MetricsSet;
-use datafusion::physical_plan::{ExecutionPlan, execute_stream};
+use datafusion::physical_plan::execute_stream;
 use datafusion::prelude::SessionContext;
 use datafusion_distributed::test_utils::work_unit_file_scan::{
     WorkUnitFileScanCodec, WorkUnitFileScanConfig, work_unit_file_scan_desired_task_count,
@@ -17,18 +20,19 @@ use datafusion_distributed::test_utils::work_unit_file_scan::{
 };
 use datafusion_distributed::{
     ChannelResolver, DistributedExt, DistributedMetricsFormat, GeneratePlanDumpOptions,
-    NetworkBoundaryExt, SessionStateBuilderExt, Stage, Worker, WorkerQueryContext, WorkerResolver,
-    display_plan_ascii, generate_plan_dump, get_distributed_channel_resolver,
-    get_distributed_worker_resolver, rewrite_distributed_plan_with_metrics,
+    SessionStateBuilderExt, Worker, WorkerQueryContext, WorkerResolver, display_plan_ascii,
+    generate_plan_dump, get_distributed_channel_resolver, get_distributed_worker_resolver,
+    rewrite_distributed_plan_with_metrics,
 };
-use futures::{StreamExt, TryFutureExt};
+use dial9::Dial9TokioHandle;
+use dial9::memory::Dial9Allocator;
+use futures::StreamExt;
 use log::{error, info, warn};
 use serde::Serialize;
-use sketches_ddsketch::{Config, DDSketch};
 use std::error::Error;
 use std::fmt::Display;
 use std::io;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use structopt::StructOpt;
@@ -46,7 +50,9 @@ fn configure_session(builder: SessionStateBuilder) -> SessionStateBuilder {
 }
 
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: Dial9Allocator<mimalloc::MiMalloc> = Dial9Allocator::new(mimalloc::MiMalloc);
+
+static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Network and object-store options for the remote benchmark worker.
 #[derive(Debug, StructOpt, Clone)]
@@ -64,8 +70,11 @@ struct RemoteWorkerOpt {
     worker_dns_name: String,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+#[dial9::main(
+    config = dial9_telemetry::recorder_from_env,
+    graceful_shutdown = Duration::from_secs(5)
+)]
+async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     env_logger::builder()
         .filter_level(log::LevelFilter::Info)
         .parse_default_env()
@@ -122,130 +131,121 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let ctx = SessionContext::from(state);
     let ctx_clone = ctx.clone();
 
+    let info_endpoint = get(move || async move {
+        let ctx = ctx_clone.clone();
+
+        let worker_resolver =
+            get_distributed_worker_resolver(ctx.state_ref().read().config()).map_err(err)?;
+        let channel_resolver = get_distributed_channel_resolver(ctx.task_ctx().as_ref());
+
+        let mut worker_urls = vec![];
+        let mut errors = vec![];
+        for worker_url in worker_resolver.get_urls().map_err(err)? {
+            if let Err(err) = channel_resolver
+                .get_worker_client_for_url(&worker_url)
+                .await
+            {
+                errors.push(err.to_string())
+            } else {
+                worker_urls.push(worker_url);
+            };
+        }
+        let worker_urls = worker_urls.into_iter().map(|v| v.to_string()).collect();
+
+        Ok::<_, (StatusCode, String)>(Json(WorkerInfo {
+            worker_urls,
+            git_commit_hash: built_info::GIT_COMMIT_HASH.unwrap_or_default().to_string(),
+            build_time_utc: built_info::BUILT_TIME_UTC.to_string(),
+            errors,
+        }))
+    });
+
+    let main_endpoint = get(move |Query(params): Query<QueryParameters>| async move {
+        let ctx = ctx.clone();
+        let sql = params.get("sql").ok_or(err("Missing 'sql' parameter"))?;
+
+        let mut df_opt = None;
+        for sql in sql.split(";") {
+            if sql.trim().is_empty() {
+                continue;
+            }
+            let df = ctx.sql(sql).await.map_err(err)?;
+            df_opt = Some(df);
+        }
+        let Some(df) = df_opt else {
+            return Err(err("Empty 'sql' parameter"));
+        };
+
+        let start = Instant::now();
+        let query_id = params
+            .get("query_id")
+            .cloned()
+            .unwrap_or_else(|| format!("q{}", NEXT_QUERY_ID.fetch_add(1, Ordering::Relaxed)));
+        record_query_start(&query_id);
+
+        let result = async {
+            info!("Executing query...");
+            let abort_notifier = AbortNotifier::new("Query aborted");
+            let abort_notifier_clone = abort_notifier.clone();
+            let task = SpawnedTask::spawn(async move {
+                let _ = abort_notifier_clone;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    info!("Query still running...");
+                }
+            });
+            let physical = df.create_physical_plan().await.map_err(err)?;
+            record_query_plan_completed(&query_id, start.elapsed().as_micros() as u64);
+            let mut stream = execute_stream(physical.clone(), ctx.task_ctx()).map_err(err)?;
+            let mut count = 0;
+            while let Some(batch) = stream.next().await {
+                count += batch.map_err(err)?.num_rows();
+                info!("Gathered {count} rows, query still in progress..")
+            }
+            let physical =
+                rewrite_distributed_plan_with_metrics(physical, DistributedMetricsFormat::PerTask)
+                    .await
+                    .map_err(err)?;
+            let plan = display_plan_ascii(physical.as_ref(), true);
+            drop(task);
+
+            let elapsed = start.elapsed();
+            let ms = elapsed.as_secs_f64() * 1000.0;
+            // Generated after measuring, so it doesn't count towards the query time.
+            let plan_dump =
+                generate_plan_dump(&physical, GeneratePlanDumpOptions::default()).map_err(err)?;
+            record_query_completed(&query_id, elapsed.as_micros() as u64, count, None);
+            info!("Finished executing query:\n{sql}\n\n{plan}");
+            info!("Returned {count} rows in {ms} ms");
+            abort_notifier.finished();
+
+            Ok::<_, (StatusCode, String)>(Json(QueryResult {
+                count,
+                plan,
+                plan_dump,
+                elapsed_ms: ms,
+            }))
+        }
+        .await;
+
+        if let Err((_, ref msg)) = result {
+            error!("Error executing query: {msg}");
+            record_query_completed(
+                &query_id,
+                start.elapsed().as_micros() as u64,
+                0,
+                Some(msg.clone()),
+            );
+        }
+
+        result
+    });
+
     let http_server = axum::serve(
         listener,
         Router::new()
-            .route(
-                "/info",
-                get(move || async move {
-                    let ctx = ctx_clone.clone();
-
-                    let worker_resolver =
-                        get_distributed_worker_resolver(ctx.state_ref().read().config())
-                            .map_err(err)?;
-                    let channel_resolver =
-                        get_distributed_channel_resolver(ctx.task_ctx().as_ref());
-
-                    let mut worker_urls = vec![];
-                    let mut errors = vec![];
-                    for worker_url in worker_resolver.get_urls().map_err(err)? {
-                        if let Err(err) = channel_resolver
-                            .get_worker_client_for_url(&worker_url)
-                            .await
-                        {
-                            errors.push(err.to_string())
-                        } else {
-                            worker_urls.push(worker_url);
-                        };
-                    }
-                    let worker_urls = worker_urls.into_iter().map(|v| v.to_string()).collect();
-
-                    Ok::<_, (StatusCode, String)>(Json(WorkerInfo {
-                        worker_urls,
-                        git_commit_hash: built_info::GIT_COMMIT_HASH
-                            .unwrap_or_default()
-                            .to_string(),
-                        build_time_utc: built_info::BUILT_TIME_UTC.to_string(),
-                        errors,
-                    }))
-                }),
-            )
-            .route(
-                "/",
-                get(move |Query(params): Query<QueryParameters>| {
-                    let ctx = ctx.clone();
-
-                    async move {
-                        let sql = params.get("sql").ok_or(err("Missing 'sql' parameter"))?;
-
-                        let mut df_opt = None;
-                        for sql in sql.split(";") {
-                            if sql.trim().is_empty() {
-                                continue;
-                            }
-                            let df = ctx.sql(sql).await.map_err(err)?;
-                            df_opt = Some(df);
-                        }
-                        let Some(df) = df_opt else {
-                            return Err(err("Empty 'sql' parameter"));
-                        };
-
-                        let start = Instant::now();
-
-                        info!("Executing query...");
-                        let abort_notifier = AbortNotifier::new("Query aborted");
-                        let abort_notifier_clone = abort_notifier.clone();
-                        let task = SpawnedTask::spawn(async move {
-                            let _ = abort_notifier_clone;
-                            loop {
-                                tokio::time::sleep(Duration::from_secs(5)).await;
-                                info!("Query still running...");
-                            }
-                        });
-                        let physical = df.create_physical_plan().await.map_err(err)?;
-                        let mut stream =
-                            execute_stream(physical.clone(), ctx.task_ctx()).map_err(err)?;
-                        let mut count = 0;
-                        while let Some(batch) = stream.next().await {
-                            count += batch.map_err(err)?.num_rows();
-                            info!("Gathered {count} rows, query still in progress..")
-                        }
-                        let physical = rewrite_distributed_plan_with_metrics(
-                            physical,
-                            DistributedMetricsFormat::PerTask,
-                        )
-                        .await
-                        .map_err(err)?;
-                        let stats_q_error = stats_estimation_q_error(&physical);
-                        let plan = display_plan_ascii(physical.as_ref(), true);
-                        drop(task);
-
-                        let mut task_count = 0;
-                        physical
-                            .apply(|plan| {
-                                let Some(nb) = plan.as_network_boundary() else {
-                                    return Ok(TreeNodeRecursion::Continue);
-                                };
-                                task_count += nb.input_stage().task_count();
-                                Ok(TreeNodeRecursion::Continue)
-                            })
-                            .expect(".apply failed");
-
-                        let elapsed = start.elapsed();
-                        let ms = elapsed.as_secs_f64() * 1000.0;
-                        // Generated after measuring, so it doesn't count towards the query time.
-                        let plan_dump =
-                            generate_plan_dump(&physical, GeneratePlanDumpOptions::default())
-                                .map_err(err)?;
-                        info!("Finished executing query:\n{sql}\n\n{plan}");
-                        info!("Returned {count} rows in {ms} ms");
-                        abort_notifier.finished();
-
-                        Ok::<_, (StatusCode, String)>(Json(QueryResult {
-                            count,
-                            plan,
-                            plan_dump,
-                            elapsed_ms: ms,
-                            tasks: task_count,
-                            stats_q_error_p50: stats_q_error.map(|q_error| q_error.p50),
-                            stats_q_error_p95: stats_q_error.map(|q_error| q_error.p95),
-                        }))
-                    }
-                    .inspect_err(|(_, msg)| {
-                        error!("Error executing query: {msg}");
-                    })
-                }),
-            ),
+            .route("/info", info_endpoint)
+            .route("/", main_endpoint),
     );
     let dns_worker_resolver = Arc::new(DnsWorkerResolver::new(cmd.worker_dns_name));
     let grpc_server = Server::builder()
@@ -256,12 +256,47 @@ async fn main() -> Result<(), Box<dyn Error>> {
     info!("Started listener HTTP server in {LISTENER_ADDR}");
     info!("Started distributed DataFusion worker in {WORKER_ADDR}");
 
+    // `main` is driven by `block_on`, not as a Tokio task, so dial9 cannot trace it. Spawn the
+    // servers as traced tasks instead, and exit cleanly on SIGTERM/SIGINT so `dial9::main` flushes
+    // and seals the final trace segment.
+    let handle = Dial9TokioHandle::current();
+    let http_task = handle.spawn(async move { http_server.await });
+    let grpc_task = handle.spawn(grpc_server);
+    let http_abort = http_task.abort_handle();
+    let grpc_abort = grpc_task.abort_handle();
+
     tokio::select! {
-        result = http_server => result?,
-        result = grpc_server => result?,
+        result = http_task => result??,
+        result = grpc_task => result??,
+        _ = shutdown_signal() => {
+            info!("Received shutdown signal, shutting down...");
+            http_abort.abort();
+            grpc_abort.abort();
+        }
     }
 
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 #[allow(clippy::disallowed_types)]
@@ -279,9 +314,6 @@ struct QueryResult {
     plan_dump: String,
     count: usize,
     elapsed_ms: f64,
-    tasks: usize,
-    stats_q_error_p50: Option<f64>,
-    stats_q_error_p95: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -290,46 +322,6 @@ struct WorkerInfo {
     git_commit_hash: String,
     build_time_utc: String,
     errors: Vec<String>,
-}
-
-#[derive(Clone, Copy)]
-struct StatsEstimationQError {
-    p50: f64,
-    p95: f64,
-}
-
-fn stats_estimation_q_error(plan: &Arc<dyn ExecutionPlan>) -> Option<StatsEstimationQError> {
-    let mut boundary_q_errors = DDSketch::new(Config::defaults());
-
-    let _ = plan.apply(|node| {
-        if let Some(boundary) = node.as_network_boundary()
-            && let Stage::Local(input_stage) = boundary.input_stage()
-            && let Some(sampled_bytes) = metric_total(&input_stage.metrics_set, "sampled_bytes")
-            && let Some(actual_bytes) = node
-                .metrics()
-                .and_then(|metrics| metric_total(&metrics, "output_bytes"))
-        {
-            boundary_q_errors.add(q_error(sampled_bytes, actual_bytes));
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-
-    Some(StatsEstimationQError {
-        p50: boundary_q_errors.quantile(0.50).ok().flatten()?,
-        p95: boundary_q_errors.quantile(0.95).ok().flatten()?,
-    })
-}
-
-fn metric_total(metrics: &MetricsSet, name: &str) -> Option<usize> {
-    metrics
-        .sum(|metric| metric.value().name() == name)
-        .map(|value| value.as_usize())
-}
-
-fn q_error(estimated: usize, actual: usize) -> f64 {
-    let estimated = estimated.max(1) as f64;
-    let actual = actual.max(1) as f64;
-    (estimated / actual).max(actual / estimated)
 }
 
 struct AbortNotifier {
@@ -363,7 +355,7 @@ fn err(s: impl Display) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, s.to_string())
 }
 
-async fn get_self_url() -> Result<Url, Box<dyn Error>> {
+async fn get_self_url() -> Result<Url, Box<dyn Error + Send + Sync>> {
     let pod_ip = std::env::var("POD_IP")
         .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "POD_IP is not set"))?;
     Ok(Url::parse(&format!("http://{pod_ip}:9001"))?)
@@ -408,8 +400,7 @@ async fn background_dns_worker_resolver(urls: Arc<RwLock<Vec<Url>>>, worker_dns_
 impl DnsWorkerResolver {
     fn new(worker_dns_name: String) -> Self {
         let urls = Arc::new(RwLock::new(Vec::new()));
-        #[allow(clippy::disallowed_methods)]
-        tokio::spawn(background_dns_worker_resolver(
+        Dial9TokioHandle::current().spawn(background_dns_worker_resolver(
             urls.clone(),
             worker_dns_name,
         ));

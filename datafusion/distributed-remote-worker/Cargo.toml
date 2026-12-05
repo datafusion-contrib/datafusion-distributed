@@ -15,13 +15,21 @@ datafusion-distributed = { path = "../distributed", features = [
   "system-metrics",
 ] }
 datafusion-distributed-iceberg = { path = "../distributed-iceberg" }
+dial9 = { version = "0.5", features = [
+  "tokio",
+  "schedule-latency",
+  "cpu-profiling",
+  "memory-profiling",
+  "process-resource",
+  "linux-socket",
+  "worker-s3",
+] }
 env_logger = "0.11.8"
 futures = "0.3.31"
 log = "0.4.27"
 mimalloc = "0.1"
 object_store = { version = "0.14", features = ["aws"] }
 serde = { version = "1.0.219", features = ["derive"] }
-sketches-ddsketch = "0.3"
 structopt = "0.3.26"
 tokio = { version = "1.48", features = ["full"] }
 tonic = { version = "0.14.1", features = ["transport"] }
@@ -29,6 +37,11 @@ url = "2.5.7"
 
 [build-dependencies]
 built = { version = "0.8", features = ["git2", "chrono"] }
+
+[features]
+# Linux-only async task dumps at idle yield points (requires `--cfg tokio_unstable`
+# on Linux x86, x86_64, or aarch64).
+taskdump = ["dial9/taskdump"]
 
 [[bin]]
 name = "worker"
