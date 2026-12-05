@@ -2,15 +2,16 @@ use crate::common::TreeNodeExt;
 use crate::coordinator::distributed::PreparedPlan;
 use crate::coordinator::query_coordinator::QueryCoordinator;
 use crate::distributed_planner::{
-    InjectNetworkBoundaryContext, NetworkBoundaryBuilder, NetworkBoundaryBuilderResult,
-    ProducerHead, calculate_cost, inject_network_boundaries,
+    AnnotationHashMap, NetworkBoundaryBuilder, NetworkBoundaryBuilderResult,
+    PendingNetworkBoundaryContext, ProducerHead, calculate_cost, fragmentation_loop, max_tasks,
+    seal_task_counts,
 };
 use crate::execution_plans::SamplerExec;
 use crate::stage::{LocalStage, RemoteStage};
 use crate::statistics::SamplingTopology;
 use crate::{
-    BytesCounterMetric, CoordinatorToWorkerMsg, NetworkBoundaryExt, NetworkCoalesceExec,
-    RuntimeStatistics, Stage, TaskCountAnnotation,
+    BytesCounterMetric, CoordinatorToWorkerMsg, DistributedConfig, NetworkBoundaryExt,
+    NetworkCoalesceExec, RuntimeStatistics, Stage, TaskCountAnnotation,
 };
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -30,13 +31,13 @@ pub(super) async fn prepare_dynamic_plan(
     query_coordinator: &Arc<QueryCoordinator>,
     base_plan: &Arc<dyn ExecutionPlan>,
 ) -> Result<PreparedPlan> {
-    let plans_for_viz = PlanReconstructor::default();
+    let plans_for_viz = Arc::new(PlanReconstructor::default());
 
-    let head_stage = inject_network_boundaries(
+    let head_stage = fragmentation_loop(
         Arc::clone(base_plan),
         DynamicPlanBuilder {
-            query_coordinator,
-            plans_for_viz: &plans_for_viz,
+            query_coordinator: Arc::clone(query_coordinator),
+            plans_for_viz: Arc::clone(&plans_for_viz),
         },
         query_coordinator.session_config(),
     )
@@ -48,24 +49,22 @@ pub(super) async fn prepare_dynamic_plan(
     })
 }
 
-struct DynamicPlanBuilder<'a> {
-    query_coordinator: &'a Arc<QueryCoordinator>,
-    plans_for_viz: &'a PlanReconstructor,
+struct DynamicPlanBuilder {
+    query_coordinator: Arc<QueryCoordinator>,
+    plans_for_viz: Arc<PlanReconstructor>,
 }
 
 #[async_trait]
-impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
-    async fn build<'a>(
-        &'a self,
-        mut input_stage: LocalStage,
-        nb_type: TypeId,
-        nb_ctx: &'a InjectNetworkBoundaryContext<'a>,
+impl NetworkBoundaryBuilder for DynamicPlanBuilder {
+    async fn build(
+        &self,
+        ctx: PendingNetworkBoundaryContext,
     ) -> Result<NetworkBoundaryBuilderResult> {
         let metrics = ExecutionPlanMetricsSet::default();
 
-        all_remote_stages_below_sampled(&input_stage.plan).await?;
+        all_remote_stages_below_sampled(&ctx.plan).await?;
 
-        // At this point, input_stage.plan has two kind of leaf nodes:
+        // At this point, plan has two kind of leaf nodes:
         // - The ones that naturally do not read from any children, like DataSourceExec
         // - Network boundaries whose Stage was set to Stage::Remote by a previous iteration
         //   of this same function.
@@ -75,7 +74,7 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
         //   data source, like parquet files.
         // - Network boundaries contain statistics collected from runtime information, gathered
         //   by the SamplerExec injected by this same function.
-        let cost = calculate_cost(&input_stage.plan)?;
+        let cost = calculate_cost(&ctx.plan)?;
         metrics.register(BytesCounterMetric::new_metric(
             "cpu_cost",
             *cost.cpu.get_value().unwrap_or(&0),
@@ -88,44 +87,43 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
             "network_cost",
             *cost.network.get_value().unwrap_or(&0),
         ));
+        let d_cfg = DistributedConfig::from_session_config(&ctx.session_config)?;
         let compute_based_task_count = *cost.cpu.get_value().unwrap_or(&0) as f64
-            / nb_ctx.d_cfg.dynamic_bytes_per_partition.max(1) as f64
-            / input_stage
-                .plan
-                .output_partitioning()
-                .partition_count()
-                .max(1) as f64;
-        let compute_based_task_count = compute_based_task_count.min(nb_ctx.max_tasks()? as f64);
-        let task_count = nb_ctx
-            .task_count(&input_stage.plan)?
+            / d_cfg.dynamic_bytes_per_partition.max(1) as f64
+            / ctx.plan.output_partitioning().partition_count().max(1) as f64;
+        let compute_based_task_count =
+            compute_based_task_count.min(max_tasks(&ctx.session_config)? as f64);
+        let task_count = ctx
+            .propagated_task_count
             .merge(TaskCountAnnotation::soft(compute_based_task_count))?;
 
         // Propagate the final task_count inferred based on runtime statistics and compute cost.
         // Here is where leaf nodes are scaled up by ScaleUpLeafNodeHandler, and the
         // plan is finally left ready for distribution.
-        input_stage.plan =
-            nb_ctx.propagate_task_count_until_network_boundaries(&input_stage.plan, task_count)?;
-        input_stage.tasks = task_count.as_usize();
+        let mut annotations = AnnotationHashMap::default();
+        let transformed =
+            seal_task_counts(ctx.plan, task_count, &mut annotations, &ctx.session_config)?;
+        let plan = transformed.data;
+
         // In order to infer the compute the cost of the stage above this one, here a sampler
         // is injected to gather runtime statistics.
-        input_stage.plan = ProducerHead::insert_sampler(input_stage.plan)?;
+        let plan = ProducerHead::insert_sampler(plan)?;
 
-        let mut load_info_rxs = Vec::with_capacity(input_stage.tasks);
+        let task_count = task_count.as_usize();
 
-        let mut stage_coordinator = self.query_coordinator.stage_coordinator(
-            &input_stage.plan,
-            input_stage.query_id,
-            input_stage.num,
-            input_stage.tasks,
-        );
+        let mut load_info_rxs = Vec::with_capacity(task_count);
 
-        let mut futures = Vec::with_capacity(input_stage.tasks);
-        for task_i in 0..input_stage.tasks {
+        let mut stage_coordinator =
+            self.query_coordinator
+                .stage_coordinator(&plan, ctx.query_id, ctx.stage_id, task_count);
+
+        let mut futures = Vec::with_capacity(task_count);
+        for task_i in 0..task_count {
             futures.push(stage_coordinator.init_bidirectional_stream(task_i));
         }
         let results = futures::future::try_join_all(futures).await?;
 
-        let mut workers = Vec::with_capacity(input_stage.tasks);
+        let mut workers = Vec::with_capacity(task_count);
         for (task_i, (url, worker_tx, worker_rx_stream)) in results.into_iter().enumerate() {
             workers.push(url);
             load_info_rxs.push({
@@ -139,19 +137,19 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
 
         let mut runtime_stats = RuntimeStatistics::default();
 
-        if nb_type != TypeId::of::<NetworkCoalesceExec>() {
+        if ctx.nb_type != TypeId::of::<NetworkCoalesceExec>() {
             runtime_stats.start_sampling(
                 futures::stream::select_all(load_info_rxs),
                 SamplingTopology {
-                    n_cols: input_stage.plan.schema().fields.len(),
-                    partition_count: match find_sampler(&input_stage.plan) {
+                    n_cols: plan.schema().fields.len(),
+                    partition_count: match find_sampler(&plan) {
                         Some(sampler) => sampler.properties().partitioning.partition_count(),
                         None => return plan_err!("Could not find recently inserted sampler"),
                     },
-                    task_count: input_stage.tasks,
+                    task_count,
                 },
-                estimated_driver_path_leaf_rows(&input_stage.plan),
-                nb_ctx.d_cfg.dynamic_bytes_ready_sample_percentage,
+                estimated_driver_path_leaf_rows(&plan),
+                d_cfg.dynamic_bytes_ready_sample_percentage,
                 metrics.clone(),
             )?
         };
@@ -159,11 +157,10 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
         // Capture the output partitioning of the (rescaled, sampler-wrapped) input plan
         // before it's moved: the returned stage is remote and carries no plan to read it
         // back from.
-        let input_properties = Arc::clone(input_stage.plan.properties());
-        self.plans_for_viz
-            .insert(input_stage.num, input_stage.plan, metrics);
+        let input_properties = Arc::clone(plan.properties());
+        self.plans_for_viz.insert(ctx.stage_id, plan, metrics);
         Ok(NetworkBoundaryBuilderResult {
-            consumer_task_count: match nb_type == TypeId::of::<NetworkCoalesceExec>() {
+            consumer_task_count: match ctx.nb_type == TypeId::of::<NetworkCoalesceExec>() {
                 true => TaskCountAnnotation::exact(NonZeroUsize::MIN, 0.0),
                 // returning Desired(0) here is our way to tell the planner that we don't care
                 // about the task count assigned to the network boundary in the consumer stage,
@@ -174,12 +171,13 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
                 false => TaskCountAnnotation::soft(0.0),
             },
             input_stage: Stage::Remote(RemoteStage {
-                query_id: input_stage.query_id,
-                num: input_stage.num,
+                query_id: ctx.query_id,
+                num: ctx.stage_id,
                 workers,
                 runtime_stats: Arc::new(runtime_stats),
             }),
             input_properties,
+            annotations,
         })
     }
 }
