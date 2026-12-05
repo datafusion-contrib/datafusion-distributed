@@ -91,7 +91,7 @@ tonic-prost = "0.14.2"
 arrow-flight = { version = "60", optional = true }
 arrow-select = { version = "60", optional = true }
 arrow-ipc = { version = "60", features = ["zstd"], optional = true }
-tonic = { version = "0.14.1", features = ["transport"], optional = true }
+tonic = { version = "0.14.9", features = ["transport"], optional = true }
 tower = { version = "0.5.2", optional = true }
 
 # integration_tests deps
