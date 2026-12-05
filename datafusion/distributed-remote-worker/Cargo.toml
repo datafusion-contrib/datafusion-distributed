@@ -32,7 +32,7 @@ object_store = { version = "0.14", features = ["aws"] }
 serde = { version = "1.0.219", features = ["derive"] }
 structopt = "0.3.26"
 tokio = { version = "1.48", features = ["full"] }
-tonic = { version = "0.14.1", features = ["transport"] }
+tonic = { version = "0.14.9", features = ["transport"] }
 url = "2.5.7"
 
 [build-dependencies]
