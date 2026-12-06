@@ -50,31 +50,3 @@ where
     }
     one
 }
-
-/// Reduces a collection of same-length `f32` vectors into a single vector by averaging element-wise.
-/// Empty inner vecs are skipped; returns an empty vec if all inputs are empty.
-pub(crate) fn vec_avg_reduce(vecs: Vec<Vec<f32>>) -> Result<Vec<f32>> {
-    let sample_count = vecs.len();
-    let mut iter = vecs.into_iter();
-    let mut acc = loop {
-        let Some(v) = iter.next() else {
-            return Ok(vec![]);
-        };
-        if !v.is_empty() {
-            break v;
-        }
-    };
-    for v in iter {
-        if v.is_empty() {
-            continue;
-        } else if acc.len() != v.len() {
-            return internal_err!(
-                "vec_avg_reduce: length mismatch — first vec has {} elements, got {}",
-                acc.len(),
-                v.len()
-            );
-        }
-        acc = element_wise_sum(acc, &v)?;
-    }
-    Ok(vec_div(acc, sample_count as f32))
-}
