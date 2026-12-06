@@ -106,10 +106,11 @@ count using the runtime behavior observed from Stage 1:
 
 Stage 2 is then sent to its workers. In this example, Stage 2 feeds a
 `NetworkCoalesceExec`, whose consumer is the single-task head stage. The head
-task count is already fixed, so Stage 2 does not need to be sampled. It begins
-normal execution when the head requests its output. In plans with more
-intermediate stages, the sampling process repeats until the coordinator reaches
-such a final coalescing boundary.
+task count is already fixed, so the statistics of Stage 2 are not needed. It
+still gets a `SamplerExec` on top, only so that it starts executing right away
+instead of when the head requests its output. In plans with more intermediate
+stages, the sampling process repeats until the coordinator reaches such a final
+coalescing boundary.
 
 The resulting distributed plan might look like this, with each task count
 decided using the best statistics available at that point:
@@ -119,11 +120,12 @@ decided using the best statistics available at that point:
 │ SortPreservingMergeExec           │
 │   [Stage 2] NetworkCoalesceExec   │
 └───────────────────────────────────┘
-  ┌───── Stage 2 ── tasks=2 ──────────┐
-  │ SortExec                          │
-  │   AggregateExec: Final            │
-  │     [Stage 1] NetworkShuffleExec  │
-  └───────────────────────────────────┘
+  ┌───── Stage 2 ── tasks=2 ────────────┐
+  │ SamplerExec                         │
+  │   SortExec                          │
+  │     AggregateExec: Final            │
+  │       [Stage 1] NetworkShuffleExec  │
+  └─────────────────────────────────────┘
     ┌───── Stage 1 ── tasks=4 ──────────┐
     │ RepartitionExec                   │
     │   SamplerExec                     │

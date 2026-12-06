@@ -158,11 +158,11 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder {
         // the stage above is planned, so a stage reading dynamic filters produced above it is
         // not sampled, as it would read its input before those filters exist. It runs once the
         // stage above pulls from it, and that stage is planned with its estimated statistics.
-        let is_sampled = ctx.nb_type != TypeId::of::<NetworkCoalesceExec>()
-            && !consumes_remote_dynamic_filters(&plan, &ctx.session_config)?;
-        let plan = match is_sampled {
-            true => ProducerHead::insert_sampler(plan)?,
-            false => plan,
+        let no_dyn_filters = !consumes_remote_dynamic_filters(&plan, &ctx.session_config)?;
+        let is_coalesced_stage = ctx.nb_type == TypeId::of::<NetworkCoalesceExec>();
+        let (plan, sampler_injected) = match no_dyn_filters {
+            true => (ProducerHead::insert_sampler(plan)?, true),
+            false => (plan, false),
         };
 
         let task_count = task_count.as_usize();
@@ -175,7 +175,7 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder {
 
         let mut runtime_stats = RuntimeStatistics::default();
 
-        if is_sampled {
+        if sampler_injected && !is_coalesced_stage {
             runtime_stats.start_sampling(
                 futures::stream::select_all(worker_connection_result.per_task_load_info_streams),
                 SamplingTopology {
@@ -1001,20 +1001,21 @@ mod tests {
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
           [Stage 3] => NetworkCoalesceExec: output_partitions=4, input_tasks=1
-            SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-              HashJoinExec: mode=Partitioned, join_type=Right, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@2, MaxTemp@0]
-                [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                  RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
-                    SamplerExec: partitions=4
-                      FilterExec: abs(Rainfall@1) > 5, projection=[MaxTemp@0, RainToday@2]
-                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                          DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MaxTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) > 5
-                [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                  RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
-                    SamplerExec: partitions=4
-                      FilterExec: abs(Rainfall@1) >= 0, projection=[MinTemp@0, RainToday@2]
-                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                          DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
+            SamplerExec: partitions=4
+              SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
+                HashJoinExec: mode=Partitioned, join_type=Right, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@2, MaxTemp@0]
+                  [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                    RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
+                      SamplerExec: partitions=4
+                        FilterExec: abs(Rainfall@1) > 5, projection=[MaxTemp@0, RainToday@2]
+                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MaxTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) > 5
+                  [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                    RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
+                      SamplerExec: partitions=4
+                        FilterExec: abs(Rainfall@1) >= 0, projection=[MinTemp@0, RainToday@2]
+                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
         ");
 
         assert_eq!(non_dynamic, dynamic);
@@ -1071,23 +1072,24 @@ mod tests {
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, cnt@1 ASC NULLS LAST]
           [Stage 4] => NetworkCoalesceExec: output_partitions=4, input_tasks=1
-            SortExec: expr=[MinTemp@0 ASC NULLS LAST, cnt@1 ASC NULLS LAST], preserve_partitioning=[true]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@0, RainToday@1)], projection=[MinTemp@2, cnt@1]
-                CoalescePartitionsExec
-                  [Stage 3] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=4, input_tasks=1
-                    BroadcastExec: input_partitions=4, consumer_tasks=1, output_partitions=4
-                      SamplerExec: partitions=4
-                        ProjectionExec: expr=[RainToday@0 as RainToday, count(Int64(1))@1 as cnt]
-                          AggregateExec: mode=FinalPartitioned, gby=[RainToday@0 as RainToday], aggr=[count(Int64(1))]
-                            [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                              RepartitionExec: partitioning=Hash([RainToday@0], 4), input_partitions=3
-                                SamplerExec: partitions=3
-                                  AggregateExec: mode=Partial, gby=[RainToday@0 as RainToday], aggr=[count(Int64(1))]
-                                    DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[RainToday], file_type=parquet
-                [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                    SamplerExec: partitions=3
-                      DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
+            SamplerExec: partitions=4
+              SortExec: expr=[MinTemp@0 ASC NULLS LAST, cnt@1 ASC NULLS LAST], preserve_partitioning=[true]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@0, RainToday@1)], projection=[MinTemp@2, cnt@1]
+                  CoalescePartitionsExec
+                    [Stage 3] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=4, input_tasks=1
+                      BroadcastExec: input_partitions=4, consumer_tasks=1, output_partitions=4
+                        SamplerExec: partitions=4
+                          ProjectionExec: expr=[RainToday@0 as RainToday, count(Int64(1))@1 as cnt]
+                            AggregateExec: mode=FinalPartitioned, gby=[RainToday@0 as RainToday], aggr=[count(Int64(1))]
+                              [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                                RepartitionExec: partitioning=Hash([RainToday@0], 4), input_partitions=3
+                                  SamplerExec: partitions=3
+                                    AggregateExec: mode=Partial, gby=[RainToday@0 as RainToday], aggr=[count(Int64(1))]
+                                      DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[RainToday], file_type=parquet
+                  [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                      SamplerExec: partitions=3
+                        DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
         ");
 
         assert_eq!(non_dynamic, dynamic);
@@ -1147,21 +1149,22 @@ mod tests {
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
           [Stage 3] => NetworkCoalesceExec: output_partitions=4, input_tasks=1
-            SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@2, MaxTemp@0]
-                CoalescePartitionsExec
-                  [Stage 2] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=4, input_tasks=3
-                    BroadcastExec: input_partitions=4, consumer_tasks=1, output_partitions=4
+            SamplerExec: partitions=4
+              SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@2, MaxTemp@0]
+                  CoalescePartitionsExec
+                    [Stage 2] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=4, input_tasks=3
+                      BroadcastExec: input_partitions=4, consumer_tasks=1, output_partitions=4
+                        SamplerExec: partitions=4
+                          FilterExec: abs(Rainfall@1) > 20, projection=[MaxTemp@0, RainToday@2]
+                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                              DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MaxTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) > 20
+                  [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=4
                       SamplerExec: partitions=4
-                        FilterExec: abs(Rainfall@1) > 20, projection=[MaxTemp@0, RainToday@2]
+                        FilterExec: abs(Rainfall@1) >= 0, projection=[MinTemp@0, RainToday@2]
                           RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MaxTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) > 20
-                [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=4
-                    SamplerExec: partitions=4
-                      FilterExec: abs(Rainfall@1) >= 0, projection=[MinTemp@0, RainToday@2]
-                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                          DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
+                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
         ");
 
         assert_eq!(non_dynamic, dynamic);
@@ -1221,18 +1224,19 @@ mod tests {
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
           [Stage 2] => NetworkCoalesceExec: output_partitions=12, input_tasks=3
-            SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@0, MaxTemp@2]
-                CoalescePartitionsExec
-                  [Stage 1] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=12, input_tasks=3
-                    BroadcastExec: input_partitions=4, consumer_tasks=3, output_partitions=12
-                      SamplerExec: partitions=4
-                        FilterExec: abs(Rainfall@1) > 20, projection=[MinTemp@0, RainToday@2]
-                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) > 20
-                FilterExec: abs(Rainfall@1) >= 0, projection=[MaxTemp@0, RainToday@2]
-                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                    DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MaxTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
+            SamplerExec: partitions=4
+              SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@0, MaxTemp@2]
+                  CoalescePartitionsExec
+                    [Stage 1] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=12, input_tasks=3
+                      BroadcastExec: input_partitions=4, consumer_tasks=3, output_partitions=12
+                        SamplerExec: partitions=4
+                          FilterExec: abs(Rainfall@1) > 20, projection=[MinTemp@0, RainToday@2]
+                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                              DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) > 20
+                  FilterExec: abs(Rainfall@1) >= 0, projection=[MaxTemp@0, RainToday@2]
+                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                      DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MaxTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
         ");
 
         assert_eq!(non_dynamic, dynamic);
@@ -1294,21 +1298,22 @@ mod tests {
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
           [Stage 3] => NetworkCoalesceExec: output_partitions=4, input_tasks=1
-            SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@2, MaxTemp@0]
-                CoalescePartitionsExec
-                  [Stage 1] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=4, input_tasks=3
-                    BroadcastExec: input_partitions=4, consumer_tasks=1, output_partitions=4
+            SamplerExec: partitions=4
+              SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@2, MaxTemp@0]
+                  CoalescePartitionsExec
+                    [Stage 1] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=4, input_tasks=3
+                      BroadcastExec: input_partitions=4, consumer_tasks=1, output_partitions=4
+                        SamplerExec: partitions=4
+                          FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
+                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                              DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
+                  [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=4
                       SamplerExec: partitions=4
-                        FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
+                        FilterExec: abs(Rainfall@1) >= 0, projection=[MinTemp@0, RainToday@2]
                           RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
-                [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=4
-                    SamplerExec: partitions=4
-                      FilterExec: abs(Rainfall@1) >= 0, projection=[MinTemp@0, RainToday@2]
-                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                          DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
+                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
         ");
 
         assert_eq!(non_dynamic, dynamic);
@@ -1369,21 +1374,22 @@ mod tests {
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
           [Stage 3] => NetworkCoalesceExec: output_partitions=4, input_tasks=1
-            SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@0, MaxTemp@2]
-                CoalescePartitionsExec
-                  [Stage 2] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=4, input_tasks=3
-                    BroadcastExec: input_partitions=4, consumer_tasks=1, output_partitions=4
+            SamplerExec: partitions=4
+              SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@0, MaxTemp@2]
+                  CoalescePartitionsExec
+                    [Stage 2] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=4, input_tasks=3
+                      BroadcastExec: input_partitions=4, consumer_tasks=1, output_partitions=4
+                        SamplerExec: partitions=4
+                          FilterExec: abs(Rainfall@1) > 20, projection=[MinTemp@0, RainToday@2]
+                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                              DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) > 20
+                  [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=4
                       SamplerExec: partitions=4
-                        FilterExec: abs(Rainfall@1) > 20, projection=[MinTemp@0, RainToday@2]
+                        FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
                           RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) > 20
-                [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=4
-                    SamplerExec: partitions=4
-                      FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
-                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                          DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
+                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
         ");
 
         assert_eq!(non_dynamic, dynamic);
@@ -1447,20 +1453,21 @@ mod tests {
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
           [Stage 3] => NetworkCoalesceExec: output_partitions=4, input_tasks=1
-            SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-              HashJoinExec: mode=Partitioned, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@0, MaxTemp@2]
-                [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                  RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
-                    SamplerExec: partitions=4
-                      FilterExec: abs(Rainfall@1) > 5, projection=[MinTemp@0, RainToday@2]
-                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                          DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) > 5
-                [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                  RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
-                    SamplerExec: partitions=4
-                      FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
-                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                          DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
+            SamplerExec: partitions=4
+              SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
+                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@0, MaxTemp@2]
+                  [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                    RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
+                      SamplerExec: partitions=4
+                        FilterExec: abs(Rainfall@1) > 5, projection=[MinTemp@0, RainToday@2]
+                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) > 5
+                  [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                    RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
+                      SamplerExec: partitions=4
+                        FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
+                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
         ");
 
         assert_eq!(non_dynamic, dynamic);
@@ -1518,18 +1525,19 @@ mod tests {
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
           [Stage 3] => NetworkCoalesceExec: output_partitions=4, input_tasks=1
-            SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-              HashJoinExec: mode=Partitioned, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@2, MaxTemp@0]
-                [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                  RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
-                    SamplerExec: partitions=4
-                      FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
-                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                          DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
-                [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                  RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=3
-                    SamplerExec: partitions=3
-                      DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
+            SamplerExec: partitions=4
+              SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
+                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@2, MaxTemp@0]
+                  [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                    RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
+                      SamplerExec: partitions=4
+                        FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
+                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
+                  [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                    RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=3
+                      SamplerExec: partitions=3
+                        DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
         ");
 
         assert_eq!(non_dynamic, dynamic);
@@ -1587,23 +1595,24 @@ mod tests {
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
           [Stage 3] => NetworkCoalesceExec: output_partitions=4, input_tasks=1
-            ProjectionExec: expr=[MinTemp@1 as MinTemp, MaxTemp@0 as MaxTemp]
-              ProjectionExec: expr=[MaxTemp@1 as MaxTemp, MinTemp@0 as MinTemp]
-                SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-                  NestedLoopJoinExec: join_type=Inner, filter=MinTemp@0 < MaxTemp@1
-                    CoalescePartitionsExec
-                      [Stage 2] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=4, input_tasks=3
-                        BroadcastExec: input_partitions=4, consumer_tasks=1, output_partitions=4
+            SamplerExec: partitions=4
+              ProjectionExec: expr=[MinTemp@1 as MinTemp, MaxTemp@0 as MaxTemp]
+                ProjectionExec: expr=[MaxTemp@1 as MaxTemp, MinTemp@0 as MinTemp]
+                  SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
+                    NestedLoopJoinExec: join_type=Inner, filter=MinTemp@0 < MaxTemp@1
+                      CoalescePartitionsExec
+                        [Stage 2] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=4, input_tasks=3
+                          BroadcastExec: input_partitions=4, consumer_tasks=1, output_partitions=4
+                            SamplerExec: partitions=4
+                              FilterExec: abs(Rainfall@1) > 20, projection=[MinTemp@0]
+                                RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                                  DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall], file_type=parquet, predicate=abs(Rainfall@2) > 20
+                      [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=4
                           SamplerExec: partitions=4
-                            FilterExec: abs(Rainfall@1) > 20, projection=[MinTemp@0]
+                            FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1]
                               RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                                DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall], file_type=parquet, predicate=abs(Rainfall@2) > 20
-                    [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=4
-                        SamplerExec: partitions=4
-                          FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1]
-                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                              DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
+                                DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
         ");
 
         assert_eq!(non_dynamic, dynamic);
@@ -1659,23 +1668,24 @@ mod tests {
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
           [Stage 3] => NetworkCoalesceExec: output_partitions=4, input_tasks=1
-            ProjectionExec: expr=[MinTemp@1 as MinTemp, MaxTemp@0 as MaxTemp]
-              ProjectionExec: expr=[MaxTemp@1 as MaxTemp, MinTemp@0 as MinTemp]
-                SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-                  CrossJoinExec
-                    CoalescePartitionsExec
-                      [Stage 2] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=4, input_tasks=3
-                        BroadcastExec: input_partitions=4, consumer_tasks=1, output_partitions=4
+            SamplerExec: partitions=4
+              ProjectionExec: expr=[MinTemp@1 as MinTemp, MaxTemp@0 as MaxTemp]
+                ProjectionExec: expr=[MaxTemp@1 as MaxTemp, MinTemp@0 as MinTemp]
+                  SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
+                    CrossJoinExec
+                      CoalescePartitionsExec
+                        [Stage 2] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=4, input_tasks=3
+                          BroadcastExec: input_partitions=4, consumer_tasks=1, output_partitions=4
+                            SamplerExec: partitions=4
+                              FilterExec: abs(Rainfall@1) > 20, projection=[MinTemp@0]
+                                RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                                  DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall], file_type=parquet, predicate=abs(Rainfall@2) > 20
+                      [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=4
                           SamplerExec: partitions=4
-                            FilterExec: abs(Rainfall@1) > 20, projection=[MinTemp@0]
+                            FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1]
                               RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                                DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall], file_type=parquet, predicate=abs(Rainfall@2) > 20
-                    [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=4
-                        SamplerExec: partitions=4
-                          FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1]
-                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                              DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
+                                DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
         ");
 
         assert_eq!(non_dynamic, dynamic);
@@ -1735,14 +1745,15 @@ mod tests {
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
           [Stage 2] => NetworkCoalesceExec: output_partitions=9, input_tasks=3
-            SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@0, MaxTemp@2]
-                CoalescePartitionsExec
-                  [Stage 1] => NetworkBroadcastExec: partitions_per_consumer=3, stage_partitions=9, input_tasks=3
-                    BroadcastExec: input_partitions=3, consumer_tasks=3, output_partitions=9
-                      SamplerExec: partitions=3
-                        DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
-                DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MaxTemp, RainToday], file_type=parquet
+            SamplerExec: partitions=3
+              SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@0, MaxTemp@2]
+                  CoalescePartitionsExec
+                    [Stage 1] => NetworkBroadcastExec: partitions_per_consumer=3, stage_partitions=9, input_tasks=3
+                      BroadcastExec: input_partitions=3, consumer_tasks=3, output_partitions=9
+                        SamplerExec: partitions=3
+                          DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
+                  DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MaxTemp, RainToday], file_type=parquet
         ");
 
         assert_eq!(non_dynamic, dynamic);
@@ -1790,14 +1801,15 @@ mod tests {
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
           [Stage 2] => NetworkCoalesceExec: output_partitions=9, input_tasks=3
-            SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@0, MaxTemp@2]
-                CoalescePartitionsExec
-                  [Stage 1] => NetworkBroadcastExec: partitions_per_consumer=3, stage_partitions=9, input_tasks=3
-                    BroadcastExec: input_partitions=3, consumer_tasks=3, output_partitions=9
-                      SamplerExec: partitions=3
-                        DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
-                DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MaxTemp, RainToday], file_type=parquet
+            SamplerExec: partitions=3
+              SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@0, MaxTemp@2]
+                  CoalescePartitionsExec
+                    [Stage 1] => NetworkBroadcastExec: partitions_per_consumer=3, stage_partitions=9, input_tasks=3
+                      BroadcastExec: input_partitions=3, consumer_tasks=3, output_partitions=9
+                        SamplerExec: partitions=3
+                          DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
+                  DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MaxTemp, RainToday], file_type=parquet
         ");
 
         assert_eq!(non_dynamic, dynamic);
@@ -1853,16 +1865,17 @@ mod tests {
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
           [Stage 2] => NetworkCoalesceExec: output_partitions=12, input_tasks=3
-            SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@0, MaxTemp@2]
-                CoalescePartitionsExec
-                  [Stage 1] => NetworkBroadcastExec: partitions_per_consumer=3, stage_partitions=9, input_tasks=3
-                    BroadcastExec: input_partitions=3, consumer_tasks=3, output_partitions=9
-                      SamplerExec: partitions=3
-                        DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
-                FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
-                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                    DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
+            SamplerExec: partitions=4
+              SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@0, MaxTemp@2]
+                  CoalescePartitionsExec
+                    [Stage 1] => NetworkBroadcastExec: partitions_per_consumer=3, stage_partitions=9, input_tasks=3
+                      BroadcastExec: input_partitions=3, consumer_tasks=3, output_partitions=9
+                        SamplerExec: partitions=3
+                          DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
+                  FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
+                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                      DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
         ");
 
         assert_eq!(non_dynamic, dynamic);
@@ -1917,14 +1930,16 @@ mod tests {
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
           [Stage 2] => NetworkCoalesceExec: output_partitions=3, input_tasks=1
-            SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@2, MaxTemp@0]
-                CoalescePartitionsExec
-                  [Stage 1] => NetworkCoalesceExec: output_partitions=12, input_tasks=3
-                    FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
-                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                        DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
-                DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
+            SamplerExec: partitions=3
+              SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@2, MaxTemp@0]
+                  CoalescePartitionsExec
+                    [Stage 1] => NetworkCoalesceExec: output_partitions=12, input_tasks=3
+                      SamplerExec: partitions=4
+                        FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
+                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
+                  DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
         ");
 
         assert_eq!(non_dynamic, dynamic);
@@ -1969,16 +1984,17 @@ mod tests {
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
           [Stage 3] => NetworkCoalesceExec: output_partitions=4, input_tasks=1
-            SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-              HashJoinExec: mode=Partitioned, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@0, MaxTemp@2]
-                [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                  RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=3
-                    SamplerExec: partitions=3
-                      DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
-                [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                  RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=3
-                    SamplerExec: partitions=3
-                      DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MaxTemp, RainToday], file_type=parquet
+            SamplerExec: partitions=4
+              SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
+                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@0, MaxTemp@2]
+                  [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                    RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=3
+                      SamplerExec: partitions=3
+                        DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
+                  [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                    RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=3
+                      SamplerExec: partitions=3
+                        DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MaxTemp, RainToday], file_type=parquet
         ");
 
         assert_eq!(non_dynamic, dynamic);
@@ -2026,20 +2042,21 @@ mod tests {
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
           [Stage 3] => NetworkCoalesceExec: output_partitions=4, input_tasks=1
-            SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-              HashJoinExec: mode=Partitioned, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@2, MaxTemp@0]
-                [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                  RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
-                    SamplerExec: partitions=4
-                      FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
-                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                          DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
-                [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                  RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
-                    SamplerExec: partitions=4
-                      FilterExec: abs(Rainfall@1) >= 0, projection=[MinTemp@0, RainToday@2]
-                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                          DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
+            SamplerExec: partitions=4
+              SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
+                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@2, MaxTemp@0]
+                  [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                    RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
+                      SamplerExec: partitions=4
+                        FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
+                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
+                  [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                    RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
+                      SamplerExec: partitions=4
+                        FilterExec: abs(Rainfall@1) >= 0, projection=[MinTemp@0, RainToday@2]
+                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
         ");
 
         assert_eq!(non_dynamic, dynamic);
@@ -2085,28 +2102,29 @@ mod tests {
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST, Rainfall@2 ASC NULLS LAST]
           [Stage 4] => NetworkCoalesceExec: output_partitions=4, input_tasks=1
-            SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST, Rainfall@2 ASC NULLS LAST], preserve_partitioning=[true]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@2, RainToday@3), (MinTemp@0, MinTemp@1)], projection=[MinTemp@3, MaxTemp@5, Rainfall@1]
-                CoalescePartitionsExec
-                  [Stage 2] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=4, input_tasks=3
-                    BroadcastExec: input_partitions=4, consumer_tasks=1, output_partitions=4
-                      SamplerExec: partitions=4
-                        FilterExec: abs(Rainfall@1) > 20
-                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) > 20
-                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(RainToday@1, RainToday@2)], projection=[MinTemp@0, MinTemp@2, MaxTemp@3, RainToday@4]
-                  [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                    RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
-                      SamplerExec: partitions=4
-                        FilterExec: abs(Rainfall@1) >= 0, projection=[MinTemp@0, RainToday@2]
-                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
-                  [Stage 3] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                    RepartitionExec: partitioning=Hash([RainToday@2], 4), input_partitions=4
-                      SamplerExec: partitions=4
-                        FilterExec: abs(Rainfall@2) >= 0, projection=[MinTemp@0, MaxTemp@1, RainToday@3]
-                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
+            SamplerExec: partitions=4
+              SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST, Rainfall@2 ASC NULLS LAST], preserve_partitioning=[true]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@2, RainToday@3), (MinTemp@0, MinTemp@1)], projection=[MinTemp@3, MaxTemp@5, Rainfall@1]
+                  CoalescePartitionsExec
+                    [Stage 2] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=4, input_tasks=3
+                      BroadcastExec: input_partitions=4, consumer_tasks=1, output_partitions=4
+                        SamplerExec: partitions=4
+                          FilterExec: abs(Rainfall@1) > 20
+                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                              DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) > 20
+                  HashJoinExec: mode=Partitioned, join_type=Inner, on=[(RainToday@1, RainToday@2)], projection=[MinTemp@0, MinTemp@2, MaxTemp@3, RainToday@4]
+                    [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                      RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
+                        SamplerExec: partitions=4
+                          FilterExec: abs(Rainfall@1) >= 0, projection=[MinTemp@0, RainToday@2]
+                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                              DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
+                    [Stage 3] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                      RepartitionExec: partitioning=Hash([RainToday@2], 4), input_partitions=4
+                        SamplerExec: partitions=4
+                          FilterExec: abs(Rainfall@2) >= 0, projection=[MinTemp@0, MaxTemp@1, RainToday@3]
+                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                              DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
         ");
 
         assert_eq!(non_dynamic, dynamic);
