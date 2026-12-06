@@ -118,7 +118,8 @@ impl ProducerHead {
         Ok(plan)
     }
 
-    /// Injects a [SamplerExec] right below a [RepartitionExec] or [BroadcastExec].
+    /// Injects a [SamplerExec] right below a [RepartitionExec] or [BroadcastExec] head, or on top
+    /// of a stage with no head.
     pub(crate) fn insert_sampler(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
         if let Some(r_exec) = input.downcast_ref::<RepartitionExec>() {
             let child = Arc::clone(r_exec.input());
@@ -133,7 +134,7 @@ impl ProducerHead {
                 ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
             )
         } else {
-            Ok(input)
+            Ok(Arc::new(SamplerExec::new(input)))
         }
     }
 }
