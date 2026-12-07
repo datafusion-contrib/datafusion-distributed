@@ -1,21 +1,19 @@
 use crate::common::TreeNodeExt;
 use crate::distributed_planner::blacklisted_nodes::contains_blacklisted_node;
 use crate::distributed_planner::cardinality_based_network_boundary_builder::CardinalityBasedNetworkBoundaryBuilder;
-use crate::distributed_planner::fragmenter::{
-    AnnotationHashMap, FragmentationControlFlow, RemainderReplanner, fragmentation_loop,
-};
+use crate::distributed_planner::fragmenter::fragmentation_loop;
 use crate::distributed_planner::insert_broadcast::insert_broadcast_execs;
 use crate::distributed_planner::insert_children_isolator_union::insert_children_isolator_unions;
 use crate::distributed_planner::normalize_collect_joins::normalize_collect_joins;
 use crate::distributed_planner::partial_reduce_below_network_shuffles::partial_reduce_below_network_shuffles;
 use crate::distributed_planner::prepare_network_boundaries::prepare_network_boundaries;
 use crate::distributed_planner::push_fetch_into_network_coalesce::push_fetch_into_network_coalesce;
-use crate::events::{ScaleUpLeafNodeEvent, ScaleUpLeafNodeHandlers, TaskCountAnnotation};
+use crate::distributed_planner::{NoopFragmentationControlFlow, NoopRemainderReplanner};
+use crate::events::{ScaleUpLeafNodeEvent, ScaleUpLeafNodeHandlers};
 use crate::explain_analyze::DistributedAnalyzeExec;
 use crate::{DistributedConfig, DistributedExec, NetworkBoundaryExt};
 use async_trait::async_trait;
 use datafusion::catalog::Session;
-use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::execution::context::QueryPlanner;
 use datafusion::logical_expr::LogicalPlan;
@@ -25,7 +23,6 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions,
 };
 use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
-use datafusion::prelude::SessionConfig;
 use futures::future::BoxFuture;
 use std::sync::Arc;
 
@@ -190,36 +187,6 @@ fn create_distributed_exec(
             .with_metrics_collection(d_cfg.collect_metrics)
             .with_dynamic_filter_collection(d_cfg.collect_dynamic_filters),
     )
-}
-
-/// Static planning has no runtime information to replan with, so the remainder stays as it is.
-struct NoopRemainderReplanner;
-
-impl RemainderReplanner for NoopRemainderReplanner {
-    fn replan(
-        &self,
-        plan: Arc<dyn ExecutionPlan>,
-        _: &mut AnnotationHashMap<TaskCountAnnotation>,
-        _: &SessionConfig,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(plan)
-    }
-}
-
-/// Static planning has no remainder replanning that could benefit from walking a child later, so
-/// every child is walked as soon as possible.
-struct NoopFragmentationControlFlow;
-
-impl FragmentationControlFlow for NoopFragmentationControlFlow {
-    fn defers_input(
-        &self,
-        _: &Arc<dyn ExecutionPlan>,
-        _: &[Arc<dyn ExecutionPlan>],
-        _: usize,
-        _: &SessionConfig,
-    ) -> Result<bool> {
-        Ok(false)
-    }
 }
 
 #[cfg(test)]
