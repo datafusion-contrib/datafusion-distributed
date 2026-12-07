@@ -249,8 +249,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     );
     let dns_worker_resolver = Arc::new(DnsWorkerResolver::new(cmd.worker_dns_name));
     let grpc_server = Server::builder()
-        .initial_stream_window_size(Some(8 * 1024 * 1024))
-        .initial_connection_window_size(Some(16 * 1024 * 1024))
+        .http2_adaptive_window(Some(true))
         .max_frame_size(Some(1024 * 1024))
         .tcp_nodelay(true)
         .add_service(worker.with_observability_service(dns_worker_resolver))

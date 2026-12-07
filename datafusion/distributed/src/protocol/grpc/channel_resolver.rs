@@ -72,8 +72,7 @@ impl DefaultChannelResolver {
                             "Invalid URL '{url}' returned by WorkerResolver implementation: {err}"
                         )
                     })?
-                    .initial_stream_window_size(Some(8 * 1024 * 1024))
-                    .initial_connection_window_size(Some(16 * 1024 * 1024))
+                    .http2_adaptive_window(true)
                     .max_frame_size(Some(1024 * 1024))
                     .tcp_nodelay(true);
                 let mut channel = endpoint.connect().await.map_err(|err| {
