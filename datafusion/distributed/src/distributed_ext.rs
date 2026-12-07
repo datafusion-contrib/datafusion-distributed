@@ -672,6 +672,22 @@ pub trait DistributedExt: Sized {
         dynamic_broadcast_join_threshold_bytes: usize,
     ) -> Result<(), DataFusionError>;
 
+    /// If plan remainder replanning is enabled, a join's build side estimated at this many rows or
+    /// more is not broadcast, whatever its size in bytes. Unlike
+    /// `datafusion.optimizer.hash_join_single_partition_threshold_rows`, it only affects
+    /// distributed replanning.
+    fn with_distributed_dynamic_broadcast_join_threshold_rows(
+        self,
+        dynamic_broadcast_join_threshold_rows: usize,
+    ) -> Result<Self, DataFusionError>;
+
+    /// Same as [DistributedExt::with_distributed_dynamic_broadcast_join_threshold_rows] but with
+    /// an in-place mutation.
+    fn set_distributed_dynamic_broadcast_join_threshold_rows(
+        &mut self,
+        dynamic_broadcast_join_threshold_rows: usize,
+    ) -> Result<(), DataFusionError>;
+
     /// If plan remainder replanning is enabled, a partitioned join is only turned into a broadcast
     /// join if its probe side is estimated to be at least this many times bigger than its build
     /// side. Defaults to `3.0`.
@@ -1153,6 +1169,15 @@ impl DistributedExt for SessionConfig {
         Ok(())
     }
 
+    fn set_distributed_dynamic_broadcast_join_threshold_rows(
+        &mut self,
+        dynamic_broadcast_join_threshold_rows: usize,
+    ) -> Result<(), DataFusionError> {
+        let d_cfg = DistributedConfig::from_config_options_mut(self.options_mut())?;
+        d_cfg.dynamic_broadcast_join_threshold_rows = dynamic_broadcast_join_threshold_rows;
+        Ok(())
+    }
+
     fn set_distributed_dynamic_broadcast_join_min_probe_ratio(
         &mut self,
         dynamic_broadcast_join_min_probe_ratio: f64,
@@ -1306,6 +1331,9 @@ impl DistributedExt for SessionConfig {
             #[call(set_distributed_dynamic_broadcast_join_threshold_bytes)]
             #[expr($?;Ok(self))]
             fn with_distributed_dynamic_broadcast_join_threshold_bytes(mut self, dynamic_broadcast_join_threshold_bytes: usize) -> Result<Self, DataFusionError>;
+            #[call(set_distributed_dynamic_broadcast_join_threshold_rows)]
+            #[expr($?;Ok(self))]
+            fn with_distributed_dynamic_broadcast_join_threshold_rows(mut self, dynamic_broadcast_join_threshold_rows: usize) -> Result<Self, DataFusionError>;
 
             #[call(set_distributed_dynamic_broadcast_join_min_probe_ratio)]
             #[expr($?;Ok(self))]
@@ -1495,9 +1523,13 @@ impl DistributedExt for SessionStateBuilder {
             fn with_distributed_dynamic_bytes_ready_sample_percentage(mut self, dynamic_bytes_ready_sample_percentage: f64) -> Result<Self, DataFusionError>;
 
             fn set_distributed_dynamic_broadcast_join_threshold_bytes(&mut self, dynamic_broadcast_join_threshold_bytes: usize) -> Result<(), DataFusionError>;
+            fn set_distributed_dynamic_broadcast_join_threshold_rows(&mut self, dynamic_broadcast_join_threshold_rows: usize) -> Result<(), DataFusionError>;
             #[call(set_distributed_dynamic_broadcast_join_threshold_bytes)]
             #[expr($?;Ok(self))]
             fn with_distributed_dynamic_broadcast_join_threshold_bytes(mut self, dynamic_broadcast_join_threshold_bytes: usize) -> Result<Self, DataFusionError>;
+            #[call(set_distributed_dynamic_broadcast_join_threshold_rows)]
+            #[expr($?;Ok(self))]
+            fn with_distributed_dynamic_broadcast_join_threshold_rows(mut self, dynamic_broadcast_join_threshold_rows: usize) -> Result<Self, DataFusionError>;
 
             fn set_distributed_dynamic_broadcast_join_min_probe_ratio(&mut self, dynamic_broadcast_join_min_probe_ratio: f64) -> Result<(), DataFusionError>;
             #[call(set_distributed_dynamic_broadcast_join_min_probe_ratio)]
@@ -1697,9 +1729,13 @@ impl DistributedExt for SessionState {
             fn with_distributed_dynamic_bytes_ready_sample_percentage(mut self, dynamic_bytes_ready_sample_percentage: f64) -> Result<Self, DataFusionError>;
 
             fn set_distributed_dynamic_broadcast_join_threshold_bytes(&mut self, dynamic_broadcast_join_threshold_bytes: usize) -> Result<(), DataFusionError>;
+            fn set_distributed_dynamic_broadcast_join_threshold_rows(&mut self, dynamic_broadcast_join_threshold_rows: usize) -> Result<(), DataFusionError>;
             #[call(set_distributed_dynamic_broadcast_join_threshold_bytes)]
             #[expr($?;Ok(self))]
             fn with_distributed_dynamic_broadcast_join_threshold_bytes(mut self, dynamic_broadcast_join_threshold_bytes: usize) -> Result<Self, DataFusionError>;
+            #[call(set_distributed_dynamic_broadcast_join_threshold_rows)]
+            #[expr($?;Ok(self))]
+            fn with_distributed_dynamic_broadcast_join_threshold_rows(mut self, dynamic_broadcast_join_threshold_rows: usize) -> Result<Self, DataFusionError>;
 
             fn set_distributed_dynamic_broadcast_join_min_probe_ratio(&mut self, dynamic_broadcast_join_min_probe_ratio: f64) -> Result<(), DataFusionError>;
             #[call(set_distributed_dynamic_broadcast_join_min_probe_ratio)]
@@ -1892,9 +1928,13 @@ impl DistributedExt for SessionContext {
             fn with_distributed_dynamic_bytes_ready_sample_percentage(self, dynamic_bytes_ready_sample_percentage: f64) -> Result<Self, DataFusionError>;
 
             fn set_distributed_dynamic_broadcast_join_threshold_bytes(&mut self, dynamic_broadcast_join_threshold_bytes: usize) -> Result<(), DataFusionError>;
+            fn set_distributed_dynamic_broadcast_join_threshold_rows(&mut self, dynamic_broadcast_join_threshold_rows: usize) -> Result<(), DataFusionError>;
             #[call(set_distributed_dynamic_broadcast_join_threshold_bytes)]
             #[expr($?;Ok(self))]
             fn with_distributed_dynamic_broadcast_join_threshold_bytes(self, dynamic_broadcast_join_threshold_bytes: usize) -> Result<Self, DataFusionError>;
+            #[call(set_distributed_dynamic_broadcast_join_threshold_rows)]
+            #[expr($?;Ok(self))]
+            fn with_distributed_dynamic_broadcast_join_threshold_rows(self, dynamic_broadcast_join_threshold_rows: usize) -> Result<Self, DataFusionError>;
 
             fn set_distributed_dynamic_broadcast_join_min_probe_ratio(&mut self, dynamic_broadcast_join_min_probe_ratio: f64) -> Result<(), DataFusionError>;
             #[call(set_distributed_dynamic_broadcast_join_min_probe_ratio)]

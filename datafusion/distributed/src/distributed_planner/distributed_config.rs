@@ -104,11 +104,21 @@ extensions_options! {
         /// planning, but separately tunable because broadcasting replicates the build side over
         /// the network.
         pub dynamic_broadcast_join_threshold_bytes: usize, default = 64 * 1024 * 1024
+        /// If `dynamic_plan_remainder_replanning` is enabled, a join's build side estimated at this
+        /// many rows or more is not broadcast, whatever its size in bytes. It plays the role
+        /// `datafusion.optimizer.hash_join_single_partition_threshold_rows` plays in single-node
+        /// planning: every consumer task builds the whole hash table of a broadcast build side.
+        pub dynamic_broadcast_join_threshold_rows: usize, default = 2 * 1024 * 1024
         /// If `dynamic_plan_remainder_replanning` is enabled, a partitioned join is only turned into
         /// a broadcast join if its probe side is estimated to be at least this many times bigger
         /// than its build side. Broadcasting replicates the build side to every consumer task, so
         /// it only pays off over shuffling both sides when the probe side is much bigger.
         pub dynamic_broadcast_join_min_probe_ratio: f64, default = 3.0
+        /// If `dynamic_plan_remainder_replanning` is enabled, a join's build and probe sides are
+        /// only swapped if its build side is estimated to be more than this many times bigger than
+        /// its probe side. Estimates are rough, so swapping sides of similar size risks building
+        /// the bigger one for little gain.
+        pub dynamic_join_swap_min_probe_ratio: f64, default = 3.0
     }
 }
 
