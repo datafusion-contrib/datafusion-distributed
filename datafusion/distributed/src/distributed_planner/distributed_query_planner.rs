@@ -2,7 +2,7 @@ use crate::common::TreeNodeExt;
 use crate::distributed_planner::blacklisted_nodes::contains_blacklisted_node;
 use crate::distributed_planner::cardinality_based_network_boundary_builder::CardinalityBasedNetworkBoundaryBuilder;
 use crate::distributed_planner::fragmenter::{
-    AnnotationHashMap, RemainderReplanner, fragmentation_loop,
+    AnnotationHashMap, FragmentationControlFlow, RemainderReplanner, fragmentation_loop,
 };
 use crate::distributed_planner::insert_broadcast::insert_broadcast_execs;
 use crate::distributed_planner::insert_children_isolator_union::insert_children_isolator_unions;
@@ -163,6 +163,7 @@ pub fn create_distributed_plan(
         plan = fragmentation_loop(
             plan,
             NoopRemainderReplanner,
+            NoopFragmentationControlFlow,
             CardinalityBasedNetworkBoundaryBuilder,
             session_cfg,
         )
@@ -202,6 +203,22 @@ impl RemainderReplanner for NoopRemainderReplanner {
         _: &SessionConfig,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         Ok(plan)
+    }
+}
+
+/// Static planning has no remainder replanning that could benefit from walking a child later, so
+/// every child is walked as soon as possible.
+struct NoopFragmentationControlFlow;
+
+impl FragmentationControlFlow for NoopFragmentationControlFlow {
+    fn defers_input(
+        &self,
+        _: &Arc<dyn ExecutionPlan>,
+        _: &[Arc<dyn ExecutionPlan>],
+        _: usize,
+        _: &SessionConfig,
+    ) -> Result<bool> {
+        Ok(false)
     }
 }
 
