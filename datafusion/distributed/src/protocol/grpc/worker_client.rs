@@ -17,6 +17,7 @@ use crate::{
 use arrow_flight::FlightData;
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::error::FlightError;
+use arrow_ipc::MessageHeader;
 use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::instant::Instant;
@@ -363,6 +364,7 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 let _ = &task; // <- keep the task that polls data from the network alive.
                 data
             });
+            let stream = stream.inspect_ok(log_misaligned_record_batch_body);
             let stream = FlightRecordBatchStream::new_from_flight_data(stream);
             let stream = stream.map_err(map_flight_to_datafusion_error);
             let stream = stream.with_elapsed_compute(elapsed_compute_clone.clone());
@@ -396,6 +398,32 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
             version: response.version,
         })
     }
+}
+
+fn log_misaligned_record_batch_body(data: &FlightData) {
+    if !log::log_enabled!(log::Level::Debug) || data.data_body.is_empty() {
+        return;
+    }
+
+    let address = data.data_body.as_ptr() as usize;
+    let Ok(message) = arrow_ipc::root_as_message(&data.data_header) else {
+        return;
+    };
+    if record_batch_body_requires_copy(message.header_type(), address, data.data_body.len()) {
+        log::debug!(
+            "copying misaligned Flight record batch body before IPC decode: body_bytes={}, address_mod_64={}",
+            data.data_body.len(),
+            address % 64,
+        );
+    }
+}
+
+fn record_batch_body_requires_copy(
+    message_type: MessageHeader,
+    address: usize,
+    body_len: usize,
+) -> bool {
+    body_len != 0 && message_type == MessageHeader::RecordBatch && !address.is_multiple_of(64)
 }
 
 type WorkerMsg = Result<(FlightData, FlightReservation), Status>;
@@ -878,6 +906,44 @@ mod tests {
     use datafusion_proto::protobuf::PhysicalExprNode;
     use futures::StreamExt;
     use futures::stream::unfold;
+
+    #[test]
+    fn record_batch_body_copy_requires_64_byte_alignment() {
+        assert!(!record_batch_body_requires_copy(
+            MessageHeader::RecordBatch,
+            64,
+            1024,
+        ));
+        assert!(record_batch_body_requires_copy(
+            MessageHeader::RecordBatch,
+            8,
+            1024,
+        ));
+        assert!(record_batch_body_requires_copy(
+            MessageHeader::RecordBatch,
+            1,
+            1024,
+        ));
+    }
+
+    #[test]
+    fn record_batch_body_copy_ignores_empty_and_non_batch_messages() {
+        assert!(!record_batch_body_requires_copy(
+            MessageHeader::RecordBatch,
+            1,
+            0,
+        ));
+        assert!(!record_batch_body_requires_copy(
+            MessageHeader::DictionaryBatch,
+            1,
+            1024,
+        ));
+        assert!(!record_batch_body_requires_copy(
+            MessageHeader::Schema,
+            1,
+            1024,
+        ));
+    }
 
     /// The message must determine ordering even when the supplied plan has no
     /// existing RepartitionExec from which to infer that setting.
