@@ -33,7 +33,7 @@ use uuid::Uuid;
 /// and leaves scaled up for their task count, the returned plan has the same shape as the input.
 ///
 /// Task counts are recorded in an [AnnotationHashMap] keyed by node pointer, not in the plan
-/// itself. Task counts pre-assigned by user-defined handlers are recorded before the first walk.
+/// itself. Task counts pre-assigned by user-defined handlers are recorded before each walk.
 ///
 /// # The loop
 ///

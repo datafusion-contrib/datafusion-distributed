@@ -2125,4 +2125,74 @@ mod tests {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn dynamic_join_reordering_keeps_the_task_count_of_scans_repartitioned_again()
+    -> Result<()> {
+        // Same scenario as [dynamic_join_reordering_swap_leaves_the_joins_below_it_untouched], but
+        // with `repartition_file_min_size` low enough for the weather files to be split into byte
+        // ranges. Every time the replanner swaps a join it runs `EnsureRequirements` again, which
+        // splits the scans that were not delimited into a stage yet once more, into the same
+        // ranges but as new nodes.
+        let query = r#"
+        SELECT a."MinTemp", b."MaxTemp", c."Rainfall"
+        FROM (SELECT * FROM weather WHERE abs("Rainfall") >= 0) a
+        JOIN (SELECT * FROM weather WHERE abs("Rainfall") >= 0) b
+          ON a."RainToday" = b."RainToday"
+        JOIN (SELECT * FROM weather WHERE abs("Rainfall") > 20) c
+          ON b."RainToday" = c."RainToday" AND b."MinTemp" = c."MinTemp"
+        ORDER BY 1, 2, 3
+        "#;
+
+        let (non_dynamic, _) = TestPlanBuilder::default()
+            .dynamic_filters(false)
+            .broadcast_joins(true)
+            .hash_join_single_partition_threshold(1024)
+            .hash_join_single_partition_threshold_rows(10)
+            .repartition_file_min_size(0)
+            .executed_plan_as_string(query)
+            .await;
+
+        // The scans of `b` and `c` are split again by the replanner, and still run in 3 tasks,
+        // like the scan of `a` that was already delimited into Stage 1.
+        let (dynamic, physical_plan_ascii) = TestPlanBuilder::default()
+            .dynamic_filters(false)
+            .broadcast_joins(true)
+            .hash_join_single_partition_threshold(1024)
+            .hash_join_single_partition_threshold_rows(10)
+            .repartition_file_min_size(0)
+            .distributed_dynamic_task_count(true)
+            .distributed_dynamic_bytes_ready_sample_percentage(1.0)
+            .distributed_dynamic_plan_remainder_replanning(true)
+            .executed_plan_as_string(query)
+            .await;
+        assert_snapshot!(physical_plan_ascii, @r"
+        SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST, Rainfall@2 ASC NULLS LAST]
+          [Stage 4] => NetworkCoalesceExec: output_partitions=4, input_tasks=1
+            SamplerExec: partitions=4
+              SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST, Rainfall@2 ASC NULLS LAST], preserve_partitioning=[true]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@2, RainToday@3), (MinTemp@0, MinTemp@1)], projection=[MinTemp@3, MaxTemp@5, Rainfall@1]
+                  CoalescePartitionsExec
+                    [Stage 2] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=4, input_tasks=3
+                      BroadcastExec: input_partitions=4, consumer_tasks=1, output_partitions=4
+                        SamplerExec: partitions=4
+                          FilterExec: abs(Rainfall@1) > 20
+                            DistributedLeafExec: DataSourceExec: file_groups={4 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000000.parquet:<int>..<int>, /testdata/weather/result-000001.parquet:<int>..<int>], [/testdata/weather/result-000001.parquet:<int>..<int>, /testdata/weather/result-000002.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) > 20
+                  HashJoinExec: mode=Partitioned, join_type=Inner, on=[(RainToday@1, RainToday@2)], projection=[MinTemp@0, MinTemp@2, MaxTemp@3, RainToday@4]
+                    [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                      RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
+                        SamplerExec: partitions=4
+                          FilterExec: abs(Rainfall@1) >= 0, projection=[MinTemp@0, RainToday@2]
+                            DistributedLeafExec: DataSourceExec: file_groups={4 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000000.parquet:<int>..<int>, /testdata/weather/result-000001.parquet:<int>..<int>], [/testdata/weather/result-000001.parquet:<int>..<int>, /testdata/weather/result-000002.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
+                    [Stage 3] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                      RepartitionExec: partitioning=Hash([RainToday@2], 4), input_partitions=4
+                        SamplerExec: partitions=4
+                          FilterExec: abs(Rainfall@2) >= 0, projection=[MinTemp@0, MaxTemp@1, RainToday@3]
+                            DistributedLeafExec: DataSourceExec: file_groups={4 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000000.parquet:<int>..<int>, /testdata/weather/result-000001.parquet:<int>..<int>], [/testdata/weather/result-000001.parquet:<int>..<int>, /testdata/weather/result-000002.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[MinTemp, MaxTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
+        ");
+
+        assert_eq!(non_dynamic, dynamic);
+
+        Ok(())
+    }
 }

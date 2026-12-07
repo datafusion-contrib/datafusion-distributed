@@ -172,6 +172,7 @@ pub(crate) struct TestPlanBuilder {
     join_reordering: Option<bool>,
     hash_join_single_partition_threshold: Option<usize>,
     hash_join_single_partition_threshold_rows: Option<usize>,
+    repartition_file_min_size: Option<usize>,
     distributed_blacklisted_nodes: Vec<fn(&mut SessionConfig)>,
     dynamic_filters: bool,
     distributed_dynamic_task_count: bool,
@@ -200,6 +201,7 @@ impl TestPlanBuilder {
             join_reordering: None,
             hash_join_single_partition_threshold: None,
             hash_join_single_partition_threshold_rows: None,
+            repartition_file_min_size: None,
             distributed_blacklisted_nodes: vec![],
             dynamic_filters: true,
             distributed_dynamic_task_count: false,
@@ -252,6 +254,11 @@ impl TestPlanBuilder {
 
     pub fn hash_join_single_partition_threshold_rows(mut self, v: usize) -> Self {
         self.hash_join_single_partition_threshold_rows = Some(v);
+        self
+    }
+
+    pub fn repartition_file_min_size(mut self, v: usize) -> Self {
+        self.repartition_file_min_size = Some(v);
         self
     }
 
@@ -376,6 +383,9 @@ impl TestPlanBuilder {
         if let Some(value) = self.hash_join_single_partition_threshold_rows {
             opts.optimizer.hash_join_single_partition_threshold_rows = value
         }
+        if let Some(value) = self.repartition_file_min_size {
+            opts.optimizer.repartition_file_min_size = value
+        }
         opts.optimizer.enable_aggregate_dynamic_filter_pushdown = self.dynamic_filters;
         opts.optimizer.enable_dynamic_filter_pushdown = self.dynamic_filters;
         opts.optimizer.enable_join_dynamic_filter_pushdown = self.dynamic_filters;
@@ -486,6 +496,7 @@ impl Default for TestPlanBuilder {
             join_reordering: None,
             hash_join_single_partition_threshold: None,
             hash_join_single_partition_threshold_rows: None,
+            repartition_file_min_size: None,
             distributed_blacklisted_nodes: vec![],
             dynamic_filters: true,
             distributed_dynamic_task_count: false,
