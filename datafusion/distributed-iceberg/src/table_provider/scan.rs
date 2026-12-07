@@ -2,9 +2,12 @@ use crate::common::df_err;
 use crate::common::scan_config::ScanConfig;
 use crate::eager::assign_files;
 use crate::eager::planned_files::PlannedFiles;
-use crate::table_provider::column_statistics::compute_column_stats;
+use crate::table_provider::column_statistics::{
+    column_stats_names, compute_column_stats, selected_column_statistics,
+};
 use crate::{EagerIcebergDataSource, IcebergConfig, IcebergWorkUnitFeed, LazyIcebergDataSource};
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::common::stats::Precision;
 use datafusion::common::{Result, config_err, exec_err};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
@@ -60,7 +63,26 @@ pub(crate) async fn plan_scan(
             .unwrap_or_else(iceberg::Runtime::current),
         &context,
     );
-    let planned = if IcebergConfig::from_task_context(&context).eager_file_planning {
+    // The columns whose statistics are requested, with the schema that names them.
+    let stats_fields = if IcebergConfig::from_task_context(&context).column_stats_enabled {
+        let schema = match &table_snapshot {
+            Some(snap) => snap.schema(table.metadata()).map_err(df_err)?,
+            // empty table
+            None => table.metadata().current_schema().clone(),
+        };
+        let fields = schema.as_struct().fields();
+        let fields: Vec<_> = match opts.projection {
+            Some(projection) => projection
+                .iter()
+                .map(|&idx| Arc::clone(&fields[idx]))
+                .collect(),
+            None => fields.to_vec(),
+        };
+        Some((schema, fields))
+    } else {
+        None
+    };
+    if IcebergConfig::from_task_context(&context).eager_file_planning {
         if partitioning.partition_count() == 0 {
             return config_err!("Iceberg scan requires at least one output partition");
         }
@@ -74,6 +96,10 @@ pub(crate) async fn plan_scan(
         if let Some(predicates) = &predicates {
             builder = builder.with_filter(predicates.clone());
         }
+        if let Some((schema, fields)) = &stats_fields {
+            // Keep each file's metrics on its task, so statistics need no second manifest pass.
+            builder = builder.with_column_stats(column_stats_names(schema, fields)?);
+        }
         let table_scan = builder.build().map_err(df_err)?;
         // File discovery runs on Iceberg's I/O runtime and is canceled if planning is dropped.
         let (_cancel_on_drop, canceled) = oneshot::channel::<()>();
@@ -84,34 +110,23 @@ pub(crate) async fn plan_scan(
                 planned = PlannedFiles::collect(table_scan, &planning_context) => planned,
             }
         });
-        Some(Arc::new(task.await.map_err(df_err)??))
-    } else {
-        None
-    };
-    let may_filter_rows = predicates.is_some()
-        || planned
-            .as_ref()
-            .is_some_and(|files| files.tasks().iter().any(|task| !task.deletes().is_empty()));
-    let column_stats = if IcebergConfig::from_task_context(&context).column_stats_enabled
-        && !(planned.is_some() && may_filter_rows)
-    {
-        let schema = match &table_snapshot {
-            Some(snap) => snap.schema(table.metadata()).map_err(df_err)?,
-            // empty table
-            None => table.metadata().current_schema().clone(),
-        };
-        let fields = schema.as_struct().fields().to_vec();
-        let field_ids: Vec<i32> = match opts.projection {
-            Some(projection) => projection.iter().map(|&idx| fields[idx].id).collect(),
-            None => fields.iter().map(|f| f.id).collect(),
-        };
-        Some(compute_column_stats(table.clone(), field_ids, table_snapshot.clone()).await?)
-    } else {
-        None
-    };
-    if let Some(planned) = planned {
+        let planned = Arc::new(task.await.map_err(df_err)??);
+        let may_filter_rows = predicates.is_some()
+            || planned
+                .tasks()
+                .iter()
+                .any(|task| !task.deletes().is_empty());
         let mut statistics = planned.statistics(&scan.schema, may_filter_rows);
-        if let Some(column_stats) = column_stats {
+        if let Some((_, fields)) = &stats_fields
+            && let Some(snapshot) = &table_snapshot
+        {
+            let column_stats =
+                selected_column_statistics(&table, snapshot, fields, planned.tasks());
+            if let Some(bytes) = column_stats.iter().try_fold(0_usize, |total, column| {
+                total.checked_add(*column.byte_size.get_value()?)
+            }) {
+                statistics.total_byte_size = Precision::Inexact(bytes);
+            }
             statistics.column_statistics = column_stats;
         }
         let partitions = assign_files(planned.tasks().iter(), 1, partitioning.partition_count())?
@@ -124,6 +139,12 @@ pub(crate) async fn plan_scan(
             partitions: partitions.into(),
         }));
     }
+    let column_stats = if let Some((_, fields)) = stats_fields {
+        let field_ids = fields.iter().map(|field| field.id).collect();
+        Some(compute_column_stats(table.clone(), field_ids, table_snapshot.clone()).await?)
+    } else {
+        None
+    };
     let feed = WorkUnitFeed::new(IcebergWorkUnitFeed {
         iceberg_table: table,
         snapshot_id: opts.snapshot_id,

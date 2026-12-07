@@ -66,10 +66,11 @@ mod tests {
             .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
             .with_table(create_taxi_table().await?)
             .with_config_option("iceberg.eager_file_planning", true)
+            .with_config_option("iceberg.column_stats_enabled", true)
             .configure_session(|mut state| {
                 let session = state.config().get_or_insert_default();
                 session.options_mut().execution.target_partitions = 2;
-                state.with_distributed_file_scan_config_bytes_per_partition(1)
+                state.with_distributed_file_scan_config_bytes_per_partition(200_000)
             })?
             .build()
             .await?;
@@ -83,7 +84,7 @@ mod tests {
             Some(7)
         );
         let plan = harness
-            .physical_plan("SELECT pickup_date FROM taxi WHERE pickup_date = DATE '2024-01-10'")
+            .physical_plan("SELECT pickup_date FROM taxi WHERE pickup_date <= DATE '2024-01-09'")
             .await?;
         let mut estimates = Vec::new();
         plan.apply(|node| {
@@ -101,7 +102,8 @@ mod tests {
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
-        assert_eq!(estimates, vec![Some(1)]);
+        // Both selected files count toward scheduling even for a narrow projection.
+        assert_eq!(estimates, vec![Some(2)]);
         Ok(())
     }
 

@@ -13,15 +13,21 @@ mod tests {
     use datafusion::arrow::array::record_batch;
     // `record_batch!` refers to `arrow_schema` by name.
     use datafusion::arrow::datatypes as arrow_schema;
+    use datafusion::common::internal_datafusion_err;
     use datafusion::common::stats::Precision;
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::common::{ColumnStatistics, Statistics};
+    use datafusion::datasource::source::DataSourceExec;
     use datafusion::error::Result;
     use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
     use datafusion::parquet::schema::types::ColumnPath;
+    use datafusion::physical_plan::ExecutionPlan;
     use datafusion::physical_plan::displayable;
     use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
     use datafusion::scalar::ScalarValue;
     use iceberg::TableIdent;
+    use iceberg::puffin::APACHE_DATASKETCHES_THETA_V1;
+    use iceberg::spec::{BlobMetadata, StatisticsFile};
     use iceberg::spec::{
         DataFile, MAIN_BRANCH, NestedField, Operation, PrimitiveType, Schema, Snapshot, Summary,
         TableMetadata, Type,
@@ -202,6 +208,65 @@ mod tests {
         assert_eq!(
             stats.column_statistics,
             vec![passenger_count, vendor_id, trip_distance]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn eager_statistics_follow_the_selected_files() -> Result<(), Box<dyn Error>> {
+        let (table, files) = create_metrics_table().await?;
+        let harness = IcebergTestHarness::builder()
+            .with_session_extension(|state| state.with_iceberg_integration(Default::default()))
+            .with_table(table)
+            .with_metadata(vendor_id_ndv_sketch)
+            .with_config_option("iceberg.eager_file_planning", true)
+            .with_config_option("iceberg.column_stats_enabled", true)
+            .with_config_option("datafusion.execution.target_partitions", 2)
+            .build()
+            .await?;
+        // Both files contribute to the complete scan. Only the coordinator has the snapshot NDV.
+        let plan = harness.scan().await?;
+        let source = plan.downcast_ref::<DataSourceExec>().unwrap().data_source();
+        let stats = source.partition_statistics(None)?;
+        let mut expected = expected_column_statistics(&files);
+        expected[0].distinct_count = Precision::Inexact(8);
+        assert_eq!(stats.column_statistics, expected);
+        assert_eq!(
+            source.partition_statistics(Some(0))?.column_statistics[0].distinct_count,
+            Precision::Absent
+        );
+        let limited = source
+            .with_fetch(Some(1))
+            .unwrap()
+            .partition_statistics(None)?;
+        assert_eq!(
+            limited.column_statistics[0].distinct_count,
+            Precision::Inexact(2)
+        );
+
+        // Only the first file can match. Its four rows cap the snapshot estimate of eight.
+        let scan = scan_node(
+            &harness
+                .physical_plan("SELECT trip_distance, vendor_id FROM metrics WHERE vendor_id > 5")
+                .await?,
+        )?;
+        let stats = StatisticsContext::new().compute(scan.as_ref(), &StatisticsArgs::new())?;
+        let vendor = &stats.column_statistics[scan.schema().index_of("vendor_id")?];
+        assert_eq!(stats.num_rows, Precision::Inexact(4));
+        assert_eq!(
+            vendor.min_value,
+            Precision::Inexact(ScalarValue::Int32(Some(2)))
+        );
+        assert_eq!(vendor.distinct_count, Precision::Inexact(4));
+        assert_eq!(vendor.null_count, Precision::Inexact(2));
+        assert_eq!(
+            stats.column_statistics[scan.schema().index_of("trip_distance")?].null_count,
+            Precision::Exact(0)
+        );
+        let sizes = files[0].column_sizes();
+        assert_eq!(
+            stats.total_byte_size,
+            Precision::Inexact((sizes[&1] + sizes[&3]) as usize)
         );
         Ok(())
     }
@@ -454,6 +519,47 @@ mod tests {
                 .await?,
         );
         Ok((table, files))
+    }
+
+    fn scan_node(plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut source = None;
+        plan.apply(|node| {
+            if node.is::<DataSourceExec>() {
+                source = Some(Arc::clone(node));
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        source.ok_or_else(|| internal_datafusion_err!("expected an Iceberg scan"))
+    }
+
+    // Attaches a snapshot statistics file claiming eight distinct vendor ids.
+    fn vendor_id_ndv_sketch(metadata: &TableMetadata) -> TableMetadata {
+        let snapshot = metadata.current_snapshot().expect("metrics has a snapshot");
+        let statistics = StatisticsFile {
+            snapshot_id: snapshot.snapshot_id(),
+            statistics_path: format!(
+                "{}/metadata/unopened-statistics.puffin",
+                metadata.location()
+            ),
+            file_size_in_bytes: 0,
+            file_footer_size_in_bytes: 0,
+            key_metadata: None,
+            blob_metadata: vec![BlobMetadata {
+                r#type: APACHE_DATASKETCHES_THETA_V1.to_owned(),
+                snapshot_id: snapshot.snapshot_id(),
+                sequence_number: snapshot.sequence_number(),
+                fields: vec![1],
+                properties: [("ndv".to_owned(), "8".to_owned())].into(),
+            }],
+        };
+        metadata
+            .clone()
+            .into_builder(None)
+            .set_statistics(statistics)
+            .build()
+            .expect("metrics metadata stays valid")
+            .metadata
     }
 
     // The column statistics of the metrics table, in schema order, with column stats enabled.

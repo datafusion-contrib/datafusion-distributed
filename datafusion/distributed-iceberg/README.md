@@ -84,10 +84,9 @@ reading and deliver descriptors through the coordinator's feed.
 
 Eager scans derive row counts and bytes from selected files and cap task estimates
 by the number of selected files. Predicates or deletes make row counts inexact;
-empty selections have exactly zero rows. Whole-snapshot column statistics are
-skipped when they would describe a different row set. Lazy scans retain snapshot
-statistics and task-size estimates. Selected-file column statistics remain a
-separate change. Task-local eager variants and decoded plans report unknown
+empty selections have exactly zero rows. When column statistics are enabled,
+eager scans aggregate selected-file metrics. Lazy scans retain snapshot statistics
+and task-size estimates. Task-local eager variants and decoded plans report unknown
 statistics rather than applying whole-snapshot aggregates to a subset.
 
 Both scans keep the filters DataFusion pushes into them, including the dynamic
@@ -102,6 +101,16 @@ checks the latest version of the filters:
 - It skips the file if the file's partition value can't match them.
 - Otherwise, it gives the filters to the Parquet reader, which uses them to skip row groups,
   and to drop the rows that don't match.
+
+With `iceberg.column_stats_enabled=true`, eager scans retain the projected fields’
+manifest metrics on each file task during discovery. Bounds are inexact. A predicate
+or delete can reduce a positive null count, while a known zero stays exact.
+Snapshot NDV estimates are capped at the selected row count when available.
+
+The planner estimates projected bytes from compressed leaf sizes when every size
+is available. It falls back to whole-file bytes otherwise. The scheduler uses
+whole-file bytes for task sizing in either case. Retained file metrics count
+toward the planning memory reservation and travel with the file tasks to workers.
 
 ```bash
 cargo test -p datafusion-distributed-iceberg -p datafusion-distributed-iceberg-test-tools
