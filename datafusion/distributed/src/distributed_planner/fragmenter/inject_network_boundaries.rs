@@ -859,15 +859,15 @@ mod tests {
             .desired_task_count_handler(fractional_leaf_desired_task_count_handler);
         let annotated = annotate_test_plan(test_plan_builder, query).await;
         assert_snapshot!(annotated, @r"
-        ChildrenIsolatorUnionExec: task_count=TaskCountAnnotation: soft=0.53, exact=1
-          AggregateExec: task_count=TaskCountAnnotation: soft=0.53, exact=1
-            NetworkShuffleExec: task_count=TaskCountAnnotation: soft=0.53, exact=1
+        InterleaveExec: task_count=TaskCountAnnotation: soft=0.27, exact=1
+          AggregateExec: task_count=TaskCountAnnotation: soft=0.27, exact=1
+            NetworkShuffleExec: task_count=TaskCountAnnotation: soft=0.27, exact=1
               RepartitionExec(Hash): task_count=TaskCountAnnotation: soft=0.40, exact=1
                 AggregateExec: task_count=TaskCountAnnotation: soft=0.40, exact=1
                   DistributedLeafExec: task_count=TaskCountAnnotation: soft=0.40, exact=1
-          ProjectionExec: task_count=TaskCountAnnotation: soft=0.53, exact=1
-            AggregateExec: task_count=TaskCountAnnotation: soft=0.53, exact=1
-              NetworkShuffleExec: task_count=TaskCountAnnotation: soft=0.53, exact=1
+          ProjectionExec: task_count=TaskCountAnnotation: soft=0.27, exact=1
+            AggregateExec: task_count=TaskCountAnnotation: soft=0.27, exact=1
+              NetworkShuffleExec: task_count=TaskCountAnnotation: soft=0.27, exact=1
                 RepartitionExec(Hash): task_count=TaskCountAnnotation: soft=0.40, exact=1
                   AggregateExec: task_count=TaskCountAnnotation: soft=0.40, exact=1
                     DistributedLeafExec: task_count=TaskCountAnnotation: soft=0.40, exact=1
