@@ -49,6 +49,10 @@ name = "dfbench"
 path = "src/main.rs"
 
 [[bench]]
+name = "broadcast"
+harness = false
+
+[[bench]]
 name = "broadcast_cache_scenarios"
 harness = false
 
