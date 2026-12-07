@@ -19,7 +19,10 @@ use arrow_flight::encode::{DictionaryHandling, FlightDataEncoder, FlightDataEnco
 use arrow_flight::error::FlightError;
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use async_trait::async_trait;
-use datafusion::arrow::array::{Array, AsArray, RecordBatch, RecordBatchOptions};
+use datafusion::arrow::array::{
+    Array, AsArray, GenericByteViewArray, RecordBatch, RecordBatchOptions,
+};
+use datafusion::arrow::datatypes::ByteViewType;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::ipc::CompressionType;
 use datafusion::arrow::ipc::writer::IpcWriteOptions;
@@ -489,9 +492,9 @@ fn garbage_collect_arrays(
             if let Some(array) = array.as_any_dictionary_opt() {
                 garbage_collect_any_dictionary(array)
             } else if let Some(array) = array.as_string_view_opt() {
-                Ok(Arc::new(array.gc()) as Arc<dyn Array>)
+                Ok(Arc::new(gc_view_if_worthwhile(array)) as Arc<dyn Array>)
             } else if let Some(array) = array.as_binary_view_opt() {
-                Ok(Arc::new(array.gc()) as Arc<dyn Array>)
+                Ok(Arc::new(gc_view_if_worthwhile(array)) as Arc<dyn Array>)
             } else {
                 Ok(array)
             }
@@ -503,6 +506,21 @@ fn garbage_collect_arrays(
         arrays,
         &RecordBatchOptions::new().with_row_count(Some(row_count)),
     )?)
+}
+
+fn gc_view_if_worthwhile<T: ByteViewType + ?Sized>(
+    array: &GenericByteViewArray<T>,
+) -> GenericByteViewArray<T> {
+    let retained_bytes = array.total_buffer_bytes_used();
+    let allocated_bytes = array.data_buffers().iter().map(|buffer| buffer.len()).sum();
+
+    // Arrow's gc() always copies non-inline values. Only pay that cost when the
+    // copy releases more buffer memory than it retains.
+    if retained_bytes.saturating_mul(2) < allocated_bytes {
+        array.gc()
+    } else {
+        array.clone()
+    }
 }
 
 /// Refuses a call whose task key headers do not name the [TaskKey] decoded from its body, so a
@@ -525,8 +543,37 @@ fn check_task_key_headers(metadata: &MetadataMap, task_key: &TaskKey) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::array::StringViewArray;
     use datafusion::physical_expr::expressions::lit;
     use datafusion::prelude::SessionContext;
+
+    #[test]
+    fn view_gc_only_copies_when_it_releases_most_buffer_bytes() {
+        let values = (0..100)
+            .map(|i| format!("value-{i:03}-longer-than-inline"))
+            .collect::<Vec<_>>();
+        let array = StringViewArray::from_iter_values(&values);
+
+        let compact = gc_view_if_worthwhile(&array);
+        assert!(compact.data_buffers()[0].ptr_eq(&array.data_buffers()[0]));
+
+        let sliced = array.slice(0, 1);
+        let collected = gc_view_if_worthwhile(&sliced);
+        assert!(!collected.data_buffers()[0].ptr_eq(&array.data_buffers()[0]));
+        assert_eq!(collected.value(0), array.value(0));
+        assert!(
+            collected
+                .data_buffers()
+                .iter()
+                .map(|buffer| buffer.len())
+                .sum::<usize>()
+                < sliced
+                    .data_buffers()
+                    .iter()
+                    .map(|buffer| buffer.len())
+                    .sum::<usize>()
+        );
+    }
 
     #[test]
     fn encode_produced_dynamic_filter() {
