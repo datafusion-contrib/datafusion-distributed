@@ -25,16 +25,13 @@ use crate::{
     WorkerToCoordinatorMsg, get_distributed_channel_resolver,
 };
 use async_trait::async_trait;
-use datafusion::common::format::MetricCategory;
 use datafusion::common::instant::Instant;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
     DataFusionError, HashSet, Result, exec_datafusion_err, internal_datafusion_err, internal_err,
 };
 use datafusion::execution::TaskContext;
-use datafusion::physical_expr_common::metrics::{
-    ExecutionPlanMetricsSet, Label, MetricBuilder, MetricValue, Time,
-};
+use datafusion::physical_expr_common::metrics::{ExecutionPlanMetricsSet, Label, MetricBuilder};
 use datafusion::physical_plan::metrics::{Count, Gauge};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
@@ -62,7 +59,7 @@ const WORK_UNIT_FEED_CHUNK_SIZE: usize = 256;
 /// [StageCoordinator] scoped to each individual stage.
 pub(super) struct QueryCoordinator {
     task_ctx: Arc<TaskContext>,
-    metrics: ExecutionPlanMetricsSet,
+    pub(super) metrics: ExecutionPlanMetricsSet,
     pub(super) coordinator_to_worker_metrics: CoordinatorToWorkerMetrics,
     metrics_store: Option<Arc<Store<TaskMetrics>>>,
     completed_dynamic_filter_store: Option<Arc<Store<TaskCompletedDynamicFilters>>>,
@@ -617,17 +614,13 @@ struct TaskSpecializedPlan {
     work_unit_feed_declarations: Vec<WorkUnitFeedDeclaration>,
 }
 
-type LazyTime = LazyLock<Time, Box<dyn FnOnce() -> Time + Send>>;
-
 /// Metrics that measure network details about communications between [DistributedExec] and a worker.
 #[derive(Clone)]
 pub(super) struct CoordinatorToWorkerMetrics {
     pub(super) local_coordinator_channels: Count,
     pub(super) remote_coordinator_channels: Count,
     pub(super) plan_send_latency: Arc<LatencyMetric>,
-    pub(super) remainder_replanning_elapsed_compute: Arc<LazyTime>,
     pub(super) instantiation_time: usize,
-    pub(super) remainder_replanning_joins_swapped: Count,
     // This is intentionally query-level with one instance per query, so worker sets never need to
     // be aggregated across metric instances.
     // TODO(#946): Support coordinator-collected stage metrics.
@@ -658,21 +651,6 @@ impl CoordinatorToWorkerMetrics {
                 with_task_id_label,
                 metrics,
             )),
-            remainder_replanning_elapsed_compute: {
-                let metrics = metrics.clone();
-                Arc::new(LazyLock::new(Box::new(move || {
-                    let time = Time::new();
-                    MetricBuilder::new(&metrics)
-                        .with_category(MetricCategory::Timing)
-                        .build(MetricValue::Time {
-                            name: "remainder_replanning_elapsed_compute".into(),
-                            time: time.clone(),
-                        });
-                    time
-                })))
-            },
-            remainder_replanning_joins_swapped: MetricBuilder::new(metrics)
-                .global_counter("remainder_replanning_joins_swapped"),
             instantiation_time: now_ns(),
             workers: Arc::new(Mutex::new(HashSet::new())),
             num_workers,
