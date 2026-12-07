@@ -766,6 +766,7 @@ mod tests {
             │ dynamic_filter_updates_received=0
             │ local_coordinator_channels=0
             │ plan_bytes_sent=<bytes>
+            │ remainder_replanning_joins_swapped=0
             │ remote_coordinator_channels=3
             │ num_workers=3
             │ plan_send_latency_avg=<time>
@@ -804,6 +805,7 @@ mod tests {
             │ dynamic_filter_updates_received=0
             │ local_coordinator_channels=0
             │ plan_bytes_sent=<bytes>
+            │ remainder_replanning_joins_swapped=0
             │ remote_coordinator_channels=3
             │ num_workers=3
             │ plan_send_latency_avg=<time>
