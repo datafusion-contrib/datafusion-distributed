@@ -90,6 +90,18 @@ impl EagerIcebergDataSource {
             .map(|index| &self.files.tasks()[index])
     }
 
+    pub(crate) fn file_count_and_bytes(&self) -> Option<(usize, usize)> {
+        let mut count = 0;
+        let mut bytes = 0usize;
+        for group in self.partitions.iter() {
+            count += group.len();
+            for &index in group {
+                bytes = bytes.checked_add(self.files.tasks()[index].length().try_into().ok()?)?;
+            }
+        }
+        Some((count, bytes))
+    }
+
     fn file_indices(&self) -> Vec<usize> {
         let mut indices: Vec<_> = self.partitions.iter().flatten().copied().collect();
         indices.sort_unstable();
@@ -181,8 +193,30 @@ impl DataSource for EagerIcebergDataSource {
     fn eq_properties(&self) -> EquivalenceProperties {
         EquivalenceProperties::new(Arc::clone(&self.scan.schema))
     }
-    fn partition_statistics(&self, _partition: Option<usize>) -> Result<Arc<Statistics>> {
-        Ok(Arc::clone(&self.statistics))
+    fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
+        let partitions = self.partitions.len();
+        if let Some(index) = partition {
+            if index >= partitions {
+                return exec_err!("Invalid Iceberg scan partition {index}");
+            }
+            if partitions > 1 {
+                // The cached estimates, including snapshot NDV, cover the complete assignment.
+                return Ok(Arc::new(Statistics::new_unknown(&self.scan.schema)));
+            }
+        }
+        let Some(fetch) = self.scan.fetch else {
+            return Ok(Arc::clone(&self.statistics));
+        };
+        let mut stats = self.statistics.as_ref().clone();
+        if partitions > 1 {
+            // Fetch is per partition, and files need not be evenly distributed.
+            stats = stats.to_inexact();
+        }
+        Ok(Arc::new(stats.with_fetch(
+            fetch.checked_mul(partitions),
+            0,
+            1,
+        )?))
     }
 
     fn with_fetch(&self, fetch: Option<usize>) -> Option<Arc<dyn DataSource>> {
