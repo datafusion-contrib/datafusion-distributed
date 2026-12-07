@@ -20,6 +20,7 @@ use datafusion::physical_expr::equivalence::{
     AcrossPartitions, ConstExpr, EquivalenceClass, EquivalenceGroup,
 };
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::sorts::partitioned_topk::{PartitionedTopKExec, WindowFnKind};
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning, PlanProperties};
 use datafusion::prelude::SessionConfig;
@@ -287,6 +288,46 @@ impl PhysicalExtensionCodec for DistributedCodec {
             DistributedExecNode::Sampler(SamplerExecProto {}) => {
                 Ok(Arc::new(SamplerExec::new(require_one_child(inputs)?)))
             }
+            DistributedExecNode::PartitionedTopK(PartitionedTopKExecProto {
+                expr,
+                partition_prefix_len,
+                fetch,
+                fn_kind,
+                ranking_field,
+            }) => {
+                let input = require_one_child(inputs)?;
+                let decode_ctx = PhysicalPlanDecodeContext::new(ctx, self);
+                let expr = parse_physical_sort_exprs(
+                    &expr,
+                    &decode_ctx,
+                    input.schema().as_ref(),
+                    proto_converter,
+                )?;
+                let expr = datafusion::physical_expr::LexOrdering::new(expr)
+                    .ok_or_else(|| proto_error("PartitionedTopKExec is missing ordering"))?;
+                let fn_kind = match fn_kind {
+                    0 => WindowFnKind::RowNumber,
+                    1 => WindowFnKind::Rank,
+                    2 => WindowFnKind::DenseRank,
+                    value => {
+                        return Err(proto_error(format!(
+                            "Unknown PartitionedTopKExec window function {value}"
+                        )));
+                    }
+                };
+                let exec = PartitionedTopKExec::try_new(
+                    input,
+                    expr,
+                    partition_prefix_len as usize,
+                    fetch as usize,
+                    fn_kind,
+                )?;
+                let exec = match ranking_field {
+                    Some(field) => exec.with_ranking_field(Arc::new((&field).try_into()?))?,
+                    None => exec,
+                };
+                Ok(Arc::new(exec))
+            }
         }
     }
 
@@ -445,6 +486,31 @@ impl PhysicalExtensionCodec for DistributedCodec {
             };
 
             wrapper.encode(buf).map_err(|e| proto_error(format!("{e}")))
+        } else if let Some(node) = node.downcast_ref::<PartitionedTopKExec>() {
+            let fn_kind = match node.fn_kind() {
+                WindowFnKind::RowNumber => 0,
+                WindowFnKind::Rank => 1,
+                WindowFnKind::DenseRank => 2,
+            };
+            let inner = PartitionedTopKExecProto {
+                expr: serialize_physical_sort_exprs(
+                    node.expr().iter().cloned(),
+                    self,
+                    proto_converter,
+                )?,
+                partition_prefix_len: node.partition_prefix_len() as u64,
+                fetch: node.fetch() as u64,
+                fn_kind,
+                ranking_field: node
+                    .ranking_field()
+                    .map(|field| field.as_ref().try_into())
+                    .transpose()?,
+            };
+            DistributedExecProto {
+                node: Some(DistributedExecNode::PartitionedTopK(inner)),
+            }
+            .encode(buf)
+            .map_err(|e| proto_error(format!("{e}")))
         } else {
             Err(proto_error(format!("Unexpected plan {}", node.name())))
         }
@@ -589,7 +655,7 @@ pub struct ExecutionTaskProto {
 
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DistributedExecProto {
-    #[prost(oneof = "DistributedExecNode", tags = "1, 2, 3, 4, 5, 6, 7")]
+    #[prost(oneof = "DistributedExecNode", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub node: Option<DistributedExecNode>,
 }
 
@@ -608,6 +674,8 @@ pub enum DistributedExecNode {
     Broadcast(BroadcastExecProto),
     #[prost(message, tag = "7")]
     Sampler(SamplerExecProto),
+    #[prost(message, tag = "8")]
+    PartitionedTopK(PartitionedTopKExecProto),
 }
 
 /// Protobuf representation of the [NetworkShuffleExec] physical node. It serves as
@@ -769,6 +837,20 @@ pub struct BroadcastExecProto {
 
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SamplerExecProto {}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PartitionedTopKExecProto {
+    #[prost(message, repeated, tag = "1")]
+    expr: Vec<protobuf::PhysicalSortExprNode>,
+    #[prost(uint64, tag = "2")]
+    partition_prefix_len: u64,
+    #[prost(uint64, tag = "3")]
+    fetch: u64,
+    #[prost(uint32, tag = "4")]
+    fn_kind: u32,
+    #[prost(message, optional, tag = "5")]
+    ranking_field: Option<protobuf::Field>,
+}
 
 fn new_network_broadcast_exec(
     partitioning: Partitioning,
@@ -932,6 +1014,31 @@ mod tests {
         let decoded = codec.try_decode(&buf, &[sort], &ctx, &default_proto_converter())?;
         assert_eq!(repr(&plan), repr(&decoded));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_roundtrip_partitioned_topk() -> datafusion::common::Result<()> {
+        let codec = DistributedCodec;
+        let ctx = create_context();
+        let schema = schema_i32("partition_key");
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema.clone()));
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new_default(col(
+            "partition_key",
+            &schema,
+        )?)])
+        .unwrap();
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            PartitionedTopKExec::try_new(input.clone(), ordering, 1, 5, WindowFnKind::Rank)?
+                .with_ranking_field(Arc::new(Field::new("rank", DataType::UInt64, false)))?,
+        );
+
+        let mut buf = Vec::new();
+        codec.try_encode(plan.clone(), &mut buf, &default_proto_converter())?;
+        let decoded = codec.try_decode(&buf, &[input], &ctx, &default_proto_converter())?;
+
+        assert_eq!(repr(&plan), repr(&decoded));
+        assert_eq!(plan.schema(), decoded.schema());
         Ok(())
     }
 
