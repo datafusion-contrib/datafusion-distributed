@@ -15,7 +15,7 @@ use crate::{
 
 use crate::worker::CoordinatorChannelResult;
 use arrow_flight::FlightData;
-use arrow_flight::encode::{DictionaryHandling, FlightDataEncoder, FlightDataEncoderBuilder};
+use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
 use arrow_flight::error::FlightError;
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use async_trait::async_trait;
@@ -26,8 +26,8 @@ use datafusion::arrow::ipc::writer::IpcWriteOptions;
 use datafusion::common::DataFusionError;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_proto::protobuf;
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::stream::{self as futures_stream, BoxStream};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use prost::Message;
 use std::sync::Arc;
 use tonic::metadata::MetadataMap;
@@ -436,39 +436,48 @@ fn missing(field: &'static str) -> impl FnOnce() -> Status {
 fn build_flight_data_stream(
     stream: SendableRecordBatchStream,
     compression_type: Option<CompressionType>,
-) -> datafusion::common::Result<FlightDataEncoder, Status> {
-    let stream = FlightDataEncoderBuilder::new()
-        .with_options(
-            IpcWriteOptions::default()
-                .try_with_compression(compression_type)
-                .map_err(|err| Status::internal(err.to_string()))?,
-        )
-        .with_schema(stream.schema())
-        // This tells the encoder to send dictionaries across the wire as-is.
-        // The alternative (`DictionaryHandling::Hydrate`) would expand the dictionaries
-        // into their value types, which can potentially blow up the size of the data transfer.
-        // The main reason to use `DictionaryHandling::Hydrate` is for compatibility with clients
-        // that do not support dictionaries, but since we are using the same server/client on both
-        // sides, we can safely use `DictionaryHandling::Resend`.
-        // Note that we do garbage collection of unused dictionary values above, so we are not sending
-        // unused dictionary values over the wire.
-        .with_dictionary_handling(DictionaryHandling::Resend)
-        // Set max flight data size to unlimited.
-        // This requires servers and clients to also be configured to handle unlimited sizes.
-        // Using unlimited sizes avoids splitting RecordBatches into multiple FlightData messages,
-        // which could add significant overhead for large RecordBatches.
-        // The only reason to split them really is if the client/server are configured with a message size limit,
-        // which mainly makes sense in a public network scenario where you want to avoid DoS attacks.
-        // Since all of our Arrow Flight communication happens within trusted data plane networks,
-        // we can safely use unlimited sizes here.
-        .with_max_flight_data_size(usize::MAX)
-        .build(
-            stream
-                // Apply garbage collection of dictionary and view arrays before sending over the network
-                .and_then(|rb| std::future::ready(garbage_collect_arrays(rb)))
-                .map_err(|err| FlightError::Tonic(Box::new(datafusion_error_to_tonic_status(err)))),
-        );
-    Ok(stream)
+) -> datafusion::common::Result<BoxStream<'static, Result<FlightData, FlightError>>, Status> {
+    let options = IpcWriteOptions::default()
+        .try_with_compression(compression_type)
+        .map_err(|err| Status::internal(err.to_string()))?;
+    let schema = stream.schema();
+    let stream = stream
+        // Apply garbage collection of dictionary and view arrays before sending over the network
+        .and_then(|rb| std::future::ready(garbage_collect_arrays(rb)))
+        .map_err(|err| FlightError::Tonic(Box::new(datafusion_error_to_tonic_status(err))));
+
+    Ok(async move {
+        let (first, rest) = stream.into_future().await;
+        let Some(first) = first else {
+            return futures_stream::empty().boxed();
+        };
+
+        FlightDataEncoderBuilder::new()
+            .with_options(options)
+            .with_schema(schema)
+            // This tells the encoder to send dictionaries across the wire as-is.
+            // The alternative (`DictionaryHandling::Hydrate`) would expand the dictionaries
+            // into their value types, which can potentially blow up the size of the data transfer.
+            // The main reason to use `DictionaryHandling::Hydrate` is for compatibility with clients
+            // that do not support dictionaries, but since we are using the same server/client on both
+            // sides, we can safely use `DictionaryHandling::Resend`.
+            // Note that we do garbage collection of unused dictionary values above, so we are not sending
+            // unused dictionary values over the wire.
+            .with_dictionary_handling(DictionaryHandling::Resend)
+            // Set max flight data size to unlimited.
+            // This requires servers and clients to also be configured to handle unlimited sizes.
+            // Using unlimited sizes avoids splitting RecordBatches into multiple FlightData messages,
+            // which could add significant overhead for large RecordBatches.
+            // The only reason to split them really is if the client/server are configured with a message size limit,
+            // which mainly makes sense in a public network scenario where you want to avoid DoS attacks.
+            // Since all of our Arrow Flight communication happens within trusted data plane networks,
+            // we can safely use unlimited sizes here.
+            .with_max_flight_data_size(usize::MAX)
+            .build(futures_stream::once(async move { first }).chain(rest))
+            .boxed()
+    }
+    .flatten_stream()
+    .boxed())
 }
 
 /// Garbage collects values sub-arrays.
@@ -525,8 +534,52 @@ fn check_task_key_headers(metadata: &MetadataMap, task_key: &TaskKey) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_flight::decode::FlightRecordBatchStream;
+    use datafusion::arrow::array::Int32Array;
+    use datafusion::arrow::datatypes::{DataType, Field};
     use datafusion::physical_expr::expressions::lit;
+    use datafusion::physical_plan::EmptyRecordBatchStream;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use datafusion::prelude::SessionContext;
+
+    #[tokio::test]
+    async fn empty_flight_data_stream_emits_no_messages() {
+        let input = Box::pin(EmptyRecordBatchStream::new(Arc::new(Schema::empty())));
+        let messages = build_flight_data_stream(input, None)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        assert!(messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn flight_data_stream_preserves_first_batch() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures_stream::iter([Ok(batch.clone())]),
+        ));
+
+        let decoded = FlightRecordBatchStream::new_from_flight_data(
+            build_flight_data_stream(input, None).unwrap(),
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+
+        assert_eq!(decoded, vec![batch]);
+    }
 
     #[test]
     fn encode_produced_dynamic_filter() {
