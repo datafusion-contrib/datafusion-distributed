@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{HashSet, Result, internal_err, plan_err};
 use datafusion::physical_expr::Partitioning;
+use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::combine_partial_final_agg::CombinePartialFinalAggregate;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
@@ -28,7 +29,7 @@ use datafusion::physical_optimizer::output_requirements::OutputRequirements;
 use datafusion::physical_optimizer::update_aggr_exprs::OptimizeAggregateOrder;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::joins::{
-    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
+    CrossJoinExec, HashJoinExec, HashJoinExecBuilder, NestedLoopJoinExec, PartitionMode,
 };
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -283,9 +284,10 @@ fn consumes_remote_dynamic_filters(
         .into_iter()
         .map(|producer| producer.id)
         .collect();
+    // A complete filter gets no more updates, like the one a swapped join dropped.
     Ok(discover_dynamic_filter_consumers(plan)?
         .iter()
-        .any(|consumer| !produced.contains(&consumer.id)))
+        .any(|consumer| !produced.contains(&consumer.id) && !consumer.expression.is_complete()))
 }
 
 /// Decides the joins whose inputs are already built stages with their runtime statistics, and
@@ -374,10 +376,17 @@ fn reorder_joins(
         if let Some(join) = plan.downcast_ref::<HashJoinExec>()
             && !join.null_aware
         {
-            let supports_swap =
-                join.dynamic_expressions_produced().is_empty() && join.join_type.supports_swap();
+            let should_swap =
+                // Does the join type supports swapping sides?
+                join.join_type.supports_swap()
+                // Given that it can swap, is it worth it based on stats?
+                && should_swap(join.left(), join.right(), d_cfg)?;
 
-            let should_swap = supports_swap && should_swap(join.left(), join.right(), d_cfg)?;
+            // If we want to swap this join, and it has a dynamic filter, we need to drop it.
+            let no_filter_join = (should_swap && !join.dynamic_expressions_produced().is_empty())
+                .then(|| without_dynamic_filter(join))
+                .transpose()?;
+            let join = no_filter_join.as_ref().unwrap_or(join);
 
             // The build side is the left input, which after a swap is the current right input.
             let (candidate_build, candidate_probe, join_type_after_swap) = match should_swap {
@@ -446,6 +455,31 @@ fn reorder_joins(
             Ok(Transformed::no(plan))
         }
     })
+}
+
+/// Drops the dynamic filter `join` produces, which [HashJoinExec::swap_inputs] requires: the
+/// filter is completed as `true`, so that its consumers stop waiting for it, and the join is
+/// rebuilt without it.
+fn without_dynamic_filter(join: &HashJoinExec) -> Result<HashJoinExec> {
+    for filter in join.dynamic_expressions_produced() {
+        if let Some(filter) = filter.downcast_ref::<DynamicFilterPhysicalExpr>() {
+            filter.update(lit(true))?;
+            filter.mark_complete();
+        }
+    }
+    HashJoinExecBuilder::new(
+        Arc::clone(join.left()),
+        Arc::clone(join.right()),
+        join.on().to_vec(),
+        *join.join_type(),
+    )
+    .with_filter(join.filter().cloned())
+    .with_projection_ref(join.projection.clone())
+    .with_partition_mode(*join.partition_mode())
+    .with_null_equality(join.null_equality())
+    .with_null_aware(join.null_aware)
+    .with_fetch(join.fetch())
+    .build()
 }
 
 fn is_join(plan: &Arc<dyn ExecutionPlan>) -> bool {
