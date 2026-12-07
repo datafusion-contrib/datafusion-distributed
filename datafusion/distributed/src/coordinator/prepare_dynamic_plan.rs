@@ -2,9 +2,10 @@ use crate::common::TreeNodeExt;
 use crate::coordinator::distributed::PreparedPlan;
 use crate::coordinator::query_coordinator::QueryCoordinator;
 use crate::distributed_planner::{
-    AnnotationHashMap, NetworkBoundaryBuilder, NetworkBoundaryBuilderResult,
-    PendingNetworkBoundaryContext, PendingNetworkBoundaryExec, ProducerHead, RemainderReplanner,
-    calculate_cost, fragmentation_loop, is_left_broadcast_safe, max_tasks, seal_task_counts,
+    AnnotationHashMap, FragmentationControlFlow, NetworkBoundaryBuilder,
+    NetworkBoundaryBuilderResult, PendingNetworkBoundaryContext, PendingNetworkBoundaryExec,
+    ProducerHead, RemainderReplanner, calculate_cost, fragmentation_loop, is_left_broadcast_safe,
+    max_tasks, seal_task_counts,
 };
 use crate::dynamic_filtering::{
     discover_dynamic_filter_consumers, discover_dynamic_filter_producers,
@@ -34,6 +35,7 @@ use datafusion::physical_plan::joins::{
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions,
@@ -54,6 +56,7 @@ pub(super) async fn prepare_dynamic_plan(
         DynamicRemainderReplanner {
             query_coordinator: Arc::clone(query_coordinator),
         },
+        DynamicFragmentationControlFlow,
         DynamicPlanBuilder {
             query_coordinator: Arc::clone(query_coordinator),
         },
@@ -334,6 +337,108 @@ impl RemainderReplanner for DynamicRemainderReplanner {
 
         Ok(plan)
     }
+}
+
+/// Leaves the probe side of a join alone while its build side has pending stages.
+///
+/// When the remainder replanner can turn a partitioned join into a broadcast join, it decides so
+/// once the build side is built, from its runtime statistics. If the probe side was walked in the
+/// meantime, its hash repartition already is a shuffle stage, and the most a broadcast can do is
+/// turning it into a round-robin shuffle. Left alone, the probe side is not a stage yet when the
+/// join is decided, so a broadcast join can drop its hash repartition and keep the probe side in
+/// the join's stage:
+///
+/// ```text
+/// HashJoinExec: Partitioned               HashJoinExec: CollectLeft
+/// ├─ Pending(Stage 1)            ──>      ├─ CoalescePartitionsExec
+/// └─ RepartitionExec: Hash([b.k])         │  └─ [Stage 1] NetworkBroadcastExec
+///    └─ DataSourceExec: b                 └─ DataSourceExec: b
+/// ```
+///
+/// A join that stays partitioned gets its probe side delimited by the next walk, which starts it
+/// later than if it had been walked along with its build side.
+///
+/// Deferring holds back the whole probe side until the build side is built. That only pays off
+/// when a broadcast can fold the probe side into the join's stage. When the probe side has stages
+/// of its own that no broadcast can remove, like the shuffle of an aggregation or a window, they
+/// would form a chain that only starts once the build side's chain is done, so it is walked right
+/// away instead:
+///
+/// ```text
+/// HashJoinExec: Partitioned
+/// ├─ Pending(Stage 3)                          // <- build side, still building
+/// └─ RepartitionExec: Hash([b.k])              // <- walked right away, not deferred
+///    └─ AggregateExec: FinalPartitioned
+///       └─ RepartitionExec: Hash([b.k])        // <- a stage no broadcast can remove
+///          └─ AggregateExec: Partial
+///             └─ DataSourceExec: b
+/// ```
+struct DynamicFragmentationControlFlow;
+
+impl FragmentationControlFlow for DynamicFragmentationControlFlow {
+    fn defers_input(
+        &self,
+        parent: &Arc<dyn ExecutionPlan>,
+        _: &[Arc<dyn ExecutionPlan>],
+        index: usize,
+        cfg: &SessionConfig,
+    ) -> Result<bool> {
+        // The probe side is the second input of a HashJoinExec.
+        Ok(index == 1 && defers_probe_side(parent, cfg)?)
+    }
+}
+
+fn defers_probe_side(plan: &Arc<dyn ExecutionPlan>, cfg: &SessionConfig) -> Result<bool> {
+    let Some(join) = plan.downcast_ref::<HashJoinExec>() else {
+        return Ok(false);
+    };
+    let Some(probe) = join
+        .right()
+        .downcast_ref::<RepartitionExec>()
+        .filter(|r| matches!(r.partitioning(), Partitioning::Hash(_, _)))
+    else {
+        return Ok(false);
+    };
+    let d_cfg = DistributedConfig::from_session_config(cfg)?;
+    Ok(d_cfg.dynamic_plan_remainder_replanning
+        && cfg.options().optimizer.join_reordering
+        && can_become_broadcast(plan, d_cfg)
+        && !has_irreducible_stage(probe.input(), d_cfg))
+}
+
+/// Whether the remainder replanner can turn `plan` into a broadcast join, which drops the hash
+/// repartitions of its inputs.
+fn can_become_broadcast(plan: &Arc<dyn ExecutionPlan>, d_cfg: &DistributedConfig) -> bool {
+    plan.downcast_ref::<HashJoinExec>().is_some_and(|join| {
+        d_cfg.broadcast_joins
+            && join.mode == PartitionMode::Partitioned
+            && !join.null_aware
+            && is_left_broadcast_safe(join.join_type())
+    })
+}
+
+/// Whether `plan` holds a stage boundary that stays a stage whatever joins become broadcasts: a
+/// hash repartition that is not a join input, a coalesce or merge that is not a broadcast join's
+/// build side, or a stage that was already delimited.
+fn has_irreducible_stage(plan: &Arc<dyn ExecutionPlan>, d_cfg: &DistributedConfig) -> bool {
+    if plan.is_network_boundary()
+        || plan.is::<PendingNetworkBoundaryExec>()
+        || plan.is::<SortPreservingMergeExec>()
+        || (plan.is::<CoalescePartitionsExec>()
+            && !plan
+                .children()
+                .first()
+                .is_some_and(|c| c.is::<BroadcastExec>()))
+    {
+        return true;
+    }
+    let is_join_input_parent = can_become_broadcast(plan, d_cfg);
+    plan.children().into_iter().any(|child| {
+        let is_hash_repartition = child
+            .downcast_ref::<RepartitionExec>()
+            .is_some_and(|r| matches!(r.partitioning(), Partitioning::Hash(_, _)));
+        (is_hash_repartition && !is_join_input_parent) || has_irreducible_stage(child, d_cfg)
+    })
 }
 
 /// Replaces every [InterleaveExec] with a [UnionExec]. Reordering joins can change the output
@@ -2223,6 +2328,74 @@ mod tests {
                         SamplerExec: partitions=4
                           FilterExec: abs(Rainfall@1) >= 0, projection=[MinTemp@0, RainToday@2]
                             DistributedLeafExec: DataSourceExec: file_groups={4 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000000.parquet:<int>..<int>, /testdata/weather/result-000001.parquet:<int>..<int>], [/testdata/weather/result-000001.parquet:<int>..<int>, /testdata/weather/result-000002.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
+        ");
+
+        assert_eq!(non_dynamic, dynamic);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dynamic_join_reordering_walks_an_aggregated_probe_side_along_with_its_build_side()
+    -> Result<()> {
+        // Both join inputs are aggregations, so each one has a shuffle stage of its own that no
+        // broadcast join can remove.
+        let query = r#"
+        SELECT a."MinTemp", b.cnt
+        FROM (SELECT "RainToday", "MinTemp" FROM weather GROUP BY "RainToday", "MinTemp") a
+        JOIN (SELECT "RainToday", "MaxTemp", count(*) AS cnt FROM weather GROUP BY "RainToday", "MaxTemp") b
+          ON a."RainToday" = b."RainToday"
+        ORDER BY 1, 2
+        "#;
+
+        let (non_dynamic, _) = TestPlanBuilder::default()
+            .dynamic_filters(false)
+            .broadcast_joins(true)
+            .hash_join_single_partition_threshold(0)
+            .hash_join_single_partition_threshold_rows(0)
+            .executed_plan_as_string(query)
+            .await;
+
+        // The join stays partitioned, as nothing is small enough to broadcast. Holding back `b`
+        // until `a` is built could not have folded `b`'s aggregation into the join's stage, so
+        // `b`'s partial aggregation (Stage 2) is delimited in the same walk as `a`'s (Stage 1),
+        // instead of only after `a`'s final aggregation (Stage 3).
+        let (dynamic, physical_plan_ascii) = TestPlanBuilder::default()
+            .dynamic_filters(false)
+            .broadcast_joins(true)
+            .hash_join_single_partition_threshold(0)
+            .hash_join_single_partition_threshold_rows(0)
+            .distributed_dynamic_broadcast_join_threshold_bytes(1)
+            .distributed_dynamic_task_count(true)
+            .distributed_dynamic_bytes_ready_sample_percentage(1.0)
+            .distributed_dynamic_plan_remainder_replanning(true)
+            .executed_plan_as_string(query)
+            .await;
+        assert_snapshot!(physical_plan_ascii, @r"
+        SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, cnt@1 ASC NULLS LAST]
+          [Stage 5] => NetworkCoalesceExec: output_partitions=4, input_tasks=1
+            SamplerExec: partitions=4
+              SortExec: expr=[MinTemp@0 ASC NULLS LAST, cnt@1 ASC NULLS LAST], preserve_partitioning=[true]
+                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(RainToday@0, RainToday@0)], projection=[MinTemp@1, cnt@3]
+                  [Stage 3] => NetworkShuffleExec: output_partitions=4, input_tasks=1
+                    RepartitionExec: partitioning=Hash([RainToday@0], 4), input_partitions=4
+                      SamplerExec: partitions=4
+                        AggregateExec: mode=FinalPartitioned, gby=[RainToday@0 as RainToday, MinTemp@1 as MinTemp], aggr=[]
+                          [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                            RepartitionExec: partitioning=Hash([RainToday@0, MinTemp@1], 4), input_partitions=3
+                              SamplerExec: partitions=3
+                                AggregateExec: mode=Partial, gby=[RainToday@1 as RainToday, MinTemp@0 as MinTemp], aggr=[]
+                                  DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
+                  [Stage 4] => NetworkShuffleExec: output_partitions=4, input_tasks=1
+                    RepartitionExec: partitioning=Hash([RainToday@0], 4), input_partitions=4
+                      SamplerExec: partitions=4
+                        ProjectionExec: expr=[RainToday@0 as RainToday, count(Int64(1))@2 as cnt]
+                          AggregateExec: mode=FinalPartitioned, gby=[RainToday@0 as RainToday, MaxTemp@1 as MaxTemp], aggr=[count(Int64(1))]
+                            [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                              RepartitionExec: partitioning=Hash([RainToday@0, MaxTemp@1], 4), input_partitions=3
+                                SamplerExec: partitions=3
+                                  AggregateExec: mode=Partial, gby=[RainToday@1 as RainToday, MaxTemp@0 as MaxTemp], aggr=[count(Int64(1))]
+                                    DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MaxTemp, RainToday], file_type=parquet
         ");
 
         assert_eq!(non_dynamic, dynamic);

@@ -112,6 +112,7 @@ use uuid::Uuid;
 pub(crate) async fn fragmentation_loop(
     mut plan: Arc<dyn ExecutionPlan>,
     remainder_replanner: impl RemainderReplanner,
+    control_flow: impl FragmentationControlFlow,
     nb_builder: impl NetworkBoundaryBuilder + Send + Sync + 'static,
     session_cfg: &SessionConfig,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -128,7 +129,7 @@ pub(crate) async fn fragmentation_loop(
     loop {
         apply_desired_task_count_handlers(&plan, &mut ctx.annotations, session_cfg).await?;
 
-        let result = fragmentation_pass(plan, None, &mut ctx)?;
+        let result = fragmentation_pass(plan, None, &control_flow, &mut ctx)?;
         plan = result.plan;
         if result.pending_stages.is_empty() {
             return Ok(plan);
@@ -154,6 +155,25 @@ pub(crate) trait RemainderReplanner: Send + Sync {
         annotations: &mut AnnotationHashMap<TaskCountAnnotation>,
         cfg: &SessionConfig,
     ) -> Result<Arc<dyn ExecutionPlan>>;
+}
+
+/// Decides which inputs the walk of [fragmentation_loop] leaves for a later walk.
+pub(crate) trait FragmentationControlFlow: Send + Sync {
+    /// Whether the input of `parent` at `index` is left as it is in this walk, to be walked again
+    /// once the stages pending below its earlier siblings are built.
+    ///
+    /// Only asked once an earlier sibling has left pending stages in the current walk: an input
+    /// with nothing pending before it is always walked, so that every walk makes progress.
+    ///
+    /// `parent` is the node as it was before this walk. In `inputs`, the ones before `index` are
+    /// already walked, while the one at `index` and the later ones are still the original inputs.
+    fn defers_input(
+        &self,
+        parent: &Arc<dyn ExecutionPlan>,
+        inputs: &[Arc<dyn ExecutionPlan>],
+        index: usize,
+        cfg: &SessionConfig,
+    ) -> Result<bool>;
 }
 
 pub(crate) struct FragmentationContext<'a> {
@@ -243,6 +263,7 @@ impl FragmentationResult {
 fn fragmentation_pass(
     mut plan: Arc<dyn ExecutionPlan>,
     parent: Option<&Arc<dyn ExecutionPlan>>,
+    control_flow: &dyn FragmentationControlFlow,
     nb_ctx: &mut FragmentationContext<'_>,
 ) -> Result<FragmentationResult> {
     if plan.is_network_boundary() || plan.is::<PendingNetworkBoundaryExec>() {
@@ -251,21 +272,20 @@ fn fragmentation_pass(
 
     let broadcast_joins_enabled = nb_ctx.d_cfg.broadcast_joins;
 
-    let defers_probe_side = defers_probe_side(&plan, nb_ctx);
-    let mut processed_children = Vec::with_capacity(plan.children().len());
+    let mut processed_children = plan.children().into_iter().cloned().collect::<Vec<_>>();
     let mut any_children_transformed = false;
     let mut pending_stages = vec![];
-    for child in plan.children() {
-        if defers_probe_side && !pending_stages.is_empty() {
-            // The build side is still building: the probe side is left as it is, see
-            // [defers_probe_side].
-            processed_children.push(Arc::clone(child));
+    for (i, child) in plan.children().into_iter().enumerate() {
+        if !pending_stages.is_empty()
+            && control_flow.defers_input(&plan, &processed_children, i, nb_ctx.cfg)?
+        {
+            // Left as it is for a later walk, see [FragmentationControlFlow].
             continue;
         }
-        let result = fragmentation_pass(Arc::clone(child), Some(&plan), nb_ctx)?;
+        let result = fragmentation_pass(Arc::clone(child), Some(&plan), control_flow, nb_ctx)?;
         any_children_transformed |= result.transformed;
         pending_stages.extend(result.pending_stages);
-        processed_children.push(result.plan);
+        processed_children[i] = result.plan;
     }
 
     if any_children_transformed {
@@ -486,41 +506,6 @@ fn fragmentation_pass(
         let plan = nb_ctx.annotations.with(plan, task_count);
         Ok(FragmentationResult::new(plan, any_children_transformed))
     }
-}
-
-/// Whether the walk leaves the probe side of `plan` alone while its build side has pending stages.
-///
-/// When the remainder replanner can turn a partitioned join into a broadcast join, it decides so
-/// once the build side is built, from its runtime statistics. If the probe side was walked in the
-/// meantime, its hash repartition already is a shuffle stage, and the most a broadcast can do is
-/// turning it into a round-robin shuffle. Left alone, the probe side is not a stage yet when the
-/// join is decided, so a broadcast join can drop its hash repartition and keep the probe side in
-/// the join's stage:
-///
-/// ```text
-/// HashJoinExec: Partitioned               HashJoinExec: CollectLeft
-/// ├─ Pending(Stage 1)            ──>      ├─ CoalescePartitionsExec
-/// └─ RepartitionExec: Hash([b.k])         │  └─ [Stage 1] NetworkBroadcastExec
-///    └─ DataSourceExec: b                 └─ DataSourceExec: b
-/// ```
-///
-/// A join that stays partitioned gets its probe side delimited by the next walk, which starts it
-/// later than if it had been walked along with its build side.
-fn defers_probe_side(plan: &Arc<dyn ExecutionPlan>, nb_ctx: &FragmentationContext<'_>) -> bool {
-    let Some(join) = plan.downcast_ref::<HashJoinExec>() else {
-        return false;
-    };
-    let probe_is_hash_repartition = join
-        .right()
-        .downcast_ref::<RepartitionExec>()
-        .is_some_and(|r| matches!(r.partitioning(), Partitioning::Hash(_, _)));
-    nb_ctx.d_cfg.dynamic_plan_remainder_replanning
-        && nb_ctx.d_cfg.broadcast_joins
-        && nb_ctx.cfg.options().optimizer.join_reordering
-        && join.mode == PartitionMode::Partitioned
-        && !join.null_aware
-        && is_left_broadcast_safe(join.join_type())
-        && probe_is_hash_repartition
 }
 
 /// Swaps every [PendingNetworkBoundaryExec] whose stage is ready for its network boundary,
@@ -1560,6 +1545,18 @@ mod tests {
         Some(Ok(DesiredTaskCountEventResponse::exactly_one()))
     }
 
+    impl FragmentationControlFlow for () {
+        fn defers_input(
+            &self,
+            _: &Arc<dyn ExecutionPlan>,
+            _: &[Arc<dyn ExecutionPlan>],
+            _: usize,
+            _: &SessionConfig,
+        ) -> Result<bool> {
+            Ok(false)
+        }
+    }
+
     async fn annotate_test_plan(test_plan_builder: TestPlanBuilder, query: &str) -> String {
         let test_plan = test_plan_builder.build().await;
         let plan = test_plan.physical_plan(query).await;
@@ -1593,7 +1590,7 @@ mod tests {
             .await
             .expect("failed to assign user defined task counts");
 
-            let result = fragmentation_pass(plan, None, &mut network_boundaries_ctx).unwrap();
+            let result = fragmentation_pass(plan, None, &(), &mut network_boundaries_ctx).unwrap();
             plan = result.plan;
             if result.pending_stages.is_empty() {
                 return debug_annotated(&plan, 0, &network_boundaries_ctx);
