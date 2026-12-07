@@ -283,6 +283,21 @@ pub(crate) trait RemainderReplanner: Send + Sync {
     ) -> Result<Arc<dyn ExecutionPlan>>;
 }
 
+/// Leaves the remainder as it is, for planning without remainder replanning, where there is no
+/// runtime information to replan with.
+pub(crate) struct NoopRemainderReplanner;
+
+impl RemainderReplanner for NoopRemainderReplanner {
+    fn replan(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _: &mut AnnotationHashMap<TaskCountAnnotation>,
+        _: &SessionConfig,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(plan)
+    }
+}
+
 /// Decides which inputs the walk of [fragmentation_loop] leaves for a later walk.
 pub(crate) trait FragmentationControlFlow: Send + Sync {
     /// Whether the input of `parent` at `index` is left as it is in this walk, to be walked again
@@ -300,6 +315,22 @@ pub(crate) trait FragmentationControlFlow: Send + Sync {
         index: usize,
         cfg: &SessionConfig,
     ) -> Result<bool>;
+}
+
+/// Walks every input right away, for planning without remainder replanning, where nothing could
+/// benefit from walking an input later.
+pub(crate) struct NoopFragmentationControlFlow;
+
+impl FragmentationControlFlow for NoopFragmentationControlFlow {
+    fn defers_input(
+        &self,
+        _: &Arc<dyn ExecutionPlan>,
+        _: &[Arc<dyn ExecutionPlan>],
+        _: usize,
+        _: &SessionConfig,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 pub(crate) struct FragmentationContext<'a> {
@@ -1668,18 +1699,6 @@ mod tests {
         Some(Ok(DesiredTaskCountEventResponse::exactly_one()))
     }
 
-    impl FragmentationControlFlow for () {
-        fn defers_input(
-            &self,
-            _: &Arc<dyn ExecutionPlan>,
-            _: &[Arc<dyn ExecutionPlan>],
-            _: usize,
-            _: &SessionConfig,
-        ) -> Result<bool> {
-            Ok(false)
-        }
-    }
-
     async fn annotate_test_plan(test_plan_builder: TestPlanBuilder, query: &str) -> String {
         let test_plan = test_plan_builder.build().await;
         let plan = test_plan.physical_plan(query).await;
@@ -1713,7 +1732,13 @@ mod tests {
             .await
             .expect("failed to assign user defined task counts");
 
-            let result = fragmentation_pass(plan, None, &(), &mut network_boundaries_ctx).unwrap();
+            let result = fragmentation_pass(
+                plan,
+                None,
+                &NoopFragmentationControlFlow,
+                &mut network_boundaries_ctx,
+            )
+            .unwrap();
             plan = result.plan;
             if result.pending_stages.is_empty() {
                 return debug_annotated(&plan, 0, &network_boundaries_ctx);
