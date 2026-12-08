@@ -83,7 +83,7 @@ pub(crate) fn file_scan_config_scale_up_leaf_node(
                         // Sometimes a split point must be re-used.
                         //
                         // For example, imagine we have 13 partitions distributed across
-                        // 4 tasks with 4 partitiosn each. The partitions are A–M,
+                        // 4 tasks with up to 4 partitions each. The partitions are A–M,
                         // with boundaries 10, 20, …, 120.
                         //
                         // Task 0: [ A |10| B |20| C |30| D ]     splits: [10, 20, 30]
