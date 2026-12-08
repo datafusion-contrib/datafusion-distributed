@@ -7,13 +7,14 @@ mod tests {
     use datafusion::arrow::datatypes::Int32Type;
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::common::Result;
-    use datafusion::common::config::ConfigNonZeroUsize;
     use datafusion::physical_plan::collect;
     use datafusion_distributed::test_utils::localhost::start_localhost_context;
     use datafusion_distributed::test_utils::session_context::register_temp_parquet_table;
     use datafusion_distributed::{
         DefaultSessionBuilder, DistributedExt, assert_snapshot, display_plan_ascii,
     };
+
+    const ROWS: i32 = 32 * 1024;
 
     /// A global ORDER BY merges every sorted partition of a task, and those partitions share one
     /// Flight connection. The merge needs a first batch from each partition, so the connection
@@ -27,17 +28,22 @@ mod tests {
             let mut state = state.write();
             let options = state.config_mut().options_mut();
             options.execution.target_partitions = 4;
-            options.execution.batch_size = ConfigNonZeroUsize::try_new(32)?;
             // Split the small file so each task sorts several partitions.
             options.optimizer.repartition_file_min_size = 0;
         }
         // Any single message exceeds this budget, so a connection buffers one message at a time.
         let ctx = ctx.with_distributed_worker_connection_buffer_budget_bytes(128)?;
 
-        let ids = Int32Array::from_iter_values((0..4096).rev());
-        let batch = RecordBatch::try_from_iter([("id", Arc::new(ids) as _)])?;
-        let file =
-            register_temp_parquet_table("unsorted", batch.schema(), vec![batch], &ctx).await?;
+        // Eight row groups of descending ids, so every scan partition holds unsorted rows that
+        // sort into several output batches.
+        let batches = (0..8)
+            .map(|group| {
+                let ids = Int32Array::from_iter_values((group * ROWS..(group + 1) * ROWS).rev());
+                RecordBatch::try_from_iter([("id", Arc::new(ids) as _)])
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let schema = batches[0].schema();
+        let file = register_temp_parquet_table("unsorted", schema, batches, &ctx).await?;
 
         let plan = ctx
             .sql("SELECT id FROM unsorted ORDER BY id")
@@ -57,7 +63,7 @@ mod tests {
               │ SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[true]
               │   DistributedLeafExec:
               │     t0: DataSourceExec: file_groups={4 groups: [[unsorted.parquet:<int>..<int>], [unsorted.parquet:<int>..<int>], [unsorted.parquet:<int>..<int>], [unsorted.parquet:<int>..<int>]]}, projection=[id], file_type=parquet, sort_order_for_reorder=[id@0 ASC NULLS LAST]
-              │     t1: DataSourceExec: file_groups={4 groups: [[unsorted.parquet:<int>..<int>], [unsorted.parquet:<int>..<int>], [unsorted.parquet:<int>..<int>], [unsorted.parquet:<int>..<int>]]}, projection=[id], file_type=parquet, sort_order_for_reorder=[id@0 ASC NULLS LAST]
+              │     t1: DataSourceExec: file_groups={4 groups: [[unsorted.parquet:<int>..<int>, unsorted.parquet:<int>..<int>], [unsorted.parquet:<int>..<int>, unsorted.parquet:<int>..<int>], [unsorted.parquet:<int>..<int>, unsorted.parquet:<int>..<int>], [unsorted.parquet:<int>..<int>]]}, projection=[id], file_type=parquet, sort_order_for_reorder=[id@0 ASC NULLS LAST]
               └──────────────────────────────────────────────────
             ");
         });
@@ -76,7 +82,7 @@ mod tests {
                     .to_vec()
             })
             .collect();
-        assert_eq!(ids, (0..4096).collect::<Vec<_>>());
+        assert_eq!(ids, (0..8 * ROWS).collect::<Vec<_>>());
         Ok(())
     }
 }

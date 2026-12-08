@@ -337,10 +337,7 @@ mod tests {
             "{reserved} bytes buffered, expected a few messages at most"
         );
         let (idle, rest) = tokio::time::timeout(Duration::from_secs(5), async {
-            futures::try_join!(
-                idle.try_collect::<Vec<_>>(),
-                paused.try_collect::<Vec<_>>()
-            )
+            futures::try_join!(idle.try_collect::<Vec<_>>(), paused.try_collect::<Vec<_>>())
         })
         .await
         .expect("consuming both partitions should release backpressure")?;
