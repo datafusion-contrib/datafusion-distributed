@@ -10,14 +10,17 @@ use super::generated::worker as pb;
 use arrow_flight::FlightData;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use datafusion::arrow::buffer::{Buffer, MutableBuffer};
-use futures::StreamExt;
 use futures::stream::{self, BoxStream};
+use futures::{Stream, StreamExt};
 use http::HeaderMap;
 use http::header::{CONTENT_TYPE, HeaderValue, TE};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use prost::Message;
 use std::collections::VecDeque;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use tonic::body::Body;
+use tonic::codegen::Body as HttpBody;
 use tonic::{Code, GrpcMethod, Request, Status};
 use tower::{Service, ServiceExt};
 
@@ -86,46 +89,72 @@ pub(super) async fn execute_task(
         )));
     }
 
-    let state = ResponseState {
+    Ok(FlightResponseStream {
         body: response.into_body(),
         decoder: GrpcFlightDecoder::default(),
         ready: VecDeque::new(),
         trailers: HeaderMap::new(),
-    };
-    Ok(stream::try_unfold(state, |mut state| async move {
-        loop {
-            if let Some(message) = state.ready.pop_front() {
-                return Ok(Some((message, state)));
-            }
-
-            let Some(frame) = state.body.frame().await else {
-                state.decoder.finish()?;
-                return match Status::from_header_map(&state.trailers) {
-                    Some(status) if status.code() == Code::Ok => Ok(None),
-                    Some(status) => Err(status),
-                    None => Err(Status::unknown(
-                        "ExecuteTask response is missing grpc-status",
-                    )),
-                };
-            };
-            let frame = frame?;
-            if frame.is_data() {
-                state
-                    .ready
-                    .extend(state.decoder.push(frame.into_data().unwrap())?);
-            } else if frame.is_trailers() {
-                state.trailers.extend(frame.into_trailers().unwrap());
-            }
-        }
-    })
+        done: false,
+    }
     .boxed())
 }
 
-struct ResponseState {
+struct FlightResponseStream {
     body: Body,
     decoder: GrpcFlightDecoder,
     ready: VecDeque<FlightData>,
     trailers: HeaderMap,
+    done: bool,
+}
+
+impl Stream for FlightResponseStream {
+    type Item = Result<FlightData, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            if let Some(message) = self.ready.pop_front() {
+                return Poll::Ready(Some(Ok(message)));
+            }
+            if self.done {
+                return Poll::Ready(None);
+            }
+
+            let frame = match Pin::new(&mut self.body).poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(frame))) => frame,
+                Poll::Ready(Some(Err(status))) => {
+                    self.done = true;
+                    return Poll::Ready(Some(Err(status)));
+                }
+                Poll::Ready(None) => {
+                    self.done = true;
+                    let result =
+                        self.decoder.finish().and_then(|()| {
+                            match Status::from_header_map(&self.trailers) {
+                                Some(status) if status.code() == Code::Ok => Ok(()),
+                                Some(status) => Err(status),
+                                None => Err(Status::unknown(
+                                    "ExecuteTask response is missing grpc-status",
+                                )),
+                            }
+                        });
+                    return Poll::Ready(result.err().map(Err));
+                }
+            };
+
+            if frame.is_data() {
+                match self.decoder.push(frame.into_data().unwrap()) {
+                    Ok(messages) => self.ready.extend(messages),
+                    Err(status) => {
+                        self.done = true;
+                        return Poll::Ready(Some(Err(status)));
+                    }
+                }
+            } else if frame.is_trailers() {
+                self.trailers.extend(frame.into_trailers().unwrap());
+            }
+        }
+    }
 }
 
 struct GrpcFlightDecoder {
