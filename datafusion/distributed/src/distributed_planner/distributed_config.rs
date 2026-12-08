@@ -82,7 +82,12 @@ extensions_options! {
         /// head-of-line blocking between sibling partitions), so backpressure is enforced
         /// globally per [WorkerConnection] using this budget. A single message larger than this
         /// budget will still be admitted (otherwise we would livelock), so the actual peak per
-        /// connection is `worker_connection_buffer_budget_bytes + max_message_size`.
+        /// connection is `worker_connection_buffer_budget_bytes + max_message_size` while no
+        /// consumer is waiting on an empty partition. A waiting consumer keeps the pull going
+        /// past this budget, since its data may be queued behind data buffered for a sibling
+        /// partition that is not consumed first (e.g. a `SortPreservingMergeExec` needs a batch
+        /// from every partition), so the peak can then exceed it. Buffered bytes are always
+        /// accounted in the memory pool.
         pub worker_connection_buffer_budget_bytes: usize, default = 64 * 1024 * 1024
         /// Calculates the task count of the different stages at execution time, based on runtime
         /// information collected by sampling at the head of the stages.

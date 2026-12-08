@@ -1,0 +1,62 @@
+#[cfg(all(feature = "integration", test))]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use datafusion::arrow::array::{AsArray, Int32Array};
+    use datafusion::arrow::datatypes::Int32Type;
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::Result;
+    use datafusion::common::config::ConfigNonZeroUsize;
+    use datafusion::physical_plan::collect;
+    use datafusion_distributed::test_utils::localhost::start_localhost_context;
+    use datafusion_distributed::test_utils::session_context::register_temp_parquet_table;
+    use datafusion_distributed::{
+        DefaultSessionBuilder, DistributedExt, assert_snapshot, display_plan_ascii,
+    };
+
+    /// A global ORDER BY merges every sorted partition of a task, and those partitions share one
+    /// Flight connection. The merge needs a first batch from each partition, so the connection
+    /// must keep reading past its buffer budget when that batch is queued behind data from a
+    /// sibling partition the merge is not consuming yet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn order_by_merges_sorted_partitions_over_budget_limited_connection() -> Result<()> {
+        let (ctx, _workers, _) = start_localhost_context(2, DefaultSessionBuilder).await;
+        {
+            let state = ctx.state_ref();
+            let mut state = state.write();
+            let options = state.config_mut().options_mut();
+            options.execution.target_partitions = 4;
+            options.execution.batch_size = ConfigNonZeroUsize::try_new(32)?;
+        }
+        // Any single message exceeds this budget, so a connection buffers one message at a time.
+        let ctx = ctx.with_distributed_worker_connection_buffer_budget_bytes(128)?;
+
+        let ids = Int32Array::from_iter_values((0..4096).rev());
+        let batch = RecordBatch::try_from_iter([("id", Arc::new(ids) as _)])?;
+        let file = register_temp_parquet_table("unsorted", batch.schema(), vec![batch], &ctx).await?;
+
+        let plan = ctx
+            .sql("SELECT id FROM unsorted ORDER BY id")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let display = display_plan_ascii(plan.as_ref(), false);
+        insta::with_settings!({
+            filters => [(r"[^ \[\],]*unsorted_[^ /\\:]+\.parquet", "unsorted.parquet")],
+        }, {
+            assert_snapshot!(display, @"");
+        });
+
+        let result =
+            tokio::time::timeout(Duration::from_secs(10), collect(plan, ctx.task_ctx())).await;
+        std::fs::remove_file(file)?;
+        let batches = result.expect("sorted partitions sharing a connection must not deadlock")?;
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| batch.column(0).as_primitive::<Int32Type>().values().to_vec())
+            .collect();
+        assert_eq!(ids, (0..4096).collect::<Vec<_>>());
+        Ok(())
+    }
+}

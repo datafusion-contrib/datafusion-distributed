@@ -36,12 +36,12 @@ use prost::Message;
 use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
-use tokio::sync::mpsc::{UnboundedSender, channel};
-use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, channel};
+use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::metadata::{AsciiMetadataValue, MetadataMap};
 use tonic::{Code, Request, Status};
@@ -193,7 +193,7 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         // are unbounded to avoid head-of-line blocking: a single bounded queue could block
         // the demux task and starve all sibling partitions even though they have capacity,
         // which deadlocks queries with cross-partition dependencies.
-        // Total memory is bounded globally below via `mem_available_notify`.
+        // Total memory is bounded globally below via `gate_notify`.
         let mut per_partition_tx = Vec::with_capacity(target_partition_range.len());
         let mut per_partition_rx = Vec::with_capacity(target_partition_range.len());
         for _partition in target_partition_range.clone() {
@@ -202,8 +202,15 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
             per_partition_rx.push(rx);
         }
 
-        let mem_available_notify = Arc::new(Notify::new());
-        let mem_available_notify_for_task = Arc::clone(&mem_available_notify);
+        // Wakes the backpressure gate when buffered bytes are released or a consumer starts
+        // waiting on an empty queue.
+        let gate_notify = Arc::new(Notify::new());
+        let gate_notify_for_task = Arc::clone(&gate_notify);
+        let waiting: Arc<[AtomicBool]> = target_partition_range
+            .clone()
+            .map(|_| AtomicBool::new(false))
+            .collect();
+        let waiting_for_task = Arc::clone(&waiting);
 
         let first_poll_notify = Arc::new(Notify::new());
         let first_poll_notify_for_task = Arc::clone(&first_poll_notify);
@@ -256,11 +263,19 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 // and wake this gate so they cannot strand active sibling partitions.
                 // We always allow a message through when reservation == 0 to avoid
                 // livelock if a single message is larger than the budget.
-                while memory_reservation.size() >= buffer_budget_bytes {
+                //
+                // The gate stays open while any consumer waits on an empty queue: the
+                // data it needs may be queued in the gRPC stream behind bytes buffered
+                // for a sibling that its consumer will not drain first (e.g. a
+                // SortPreservingMergeExec needs one batch from every partition), and
+                // pausing the pull would then deadlock.
+                while memory_reservation.size() >= buffer_budget_bytes
+                    && !waiting_for_task.iter().any(|w| w.load(Ordering::Acquire))
+                {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return,
-                        _ = mem_available_notify_for_task.notified() => {}
+                        _ = gate_notify_for_task.notified() => {}
                     }
                 }
 
@@ -331,8 +346,13 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 let reservation = FlightReservation {
                     reservation: Arc::clone(&memory_reservation),
                     size,
-                    notify: Arc::clone(&mem_available_notify_for_task),
+                    notify: Arc::clone(&gate_notify_for_task),
                 };
+                // The queued message satisfies the waiting consumer. Clearing before the send
+                // keeps this store from overwriting a later wait registered by the consumer.
+                if let Some(w) = waiting_for_task.get(sender_i) {
+                    w.store(false, Ordering::Release);
+                }
                 if o_tx.send(Ok((flight_data, reservation))).is_err() {
                     // The receiver for this partition was dropped (e.g. a hash join partition
                     // completed early without consuming its probe side). Don't exit: other
@@ -347,14 +367,20 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         let not_consumed_streams = Arc::new(AtomicUsize::new(per_partition_rx.len()));
 
         let mut result = Vec::with_capacity(per_partition_rx.len());
-        for partition_receiver in per_partition_rx {
+        for (i, partition_receiver) in per_partition_rx.into_iter().enumerate() {
             let task = Arc::clone(&task);
             let cancel_token = cancel_token.clone();
 
             let first_poll_notify = Arc::clone(&first_poll_notify);
+            let receiver = PartitionReceiver {
+                rx: partition_receiver,
+                waiting: Arc::clone(&waiting),
+                index: i,
+                gate_notify: Arc::clone(&gate_notify),
+            };
             let stream = async move {
                 first_poll_notify.notify_one();
-                UnboundedReceiverStream::new(partition_receiver)
+                receiver
             }
             .flatten_stream();
 
@@ -412,6 +438,45 @@ impl Drop for FlightReservation {
     fn drop(&mut self) {
         self.reservation.shrink(self.size);
         self.notify.notify_one();
+    }
+}
+
+/// One partition's queue of demultiplexed messages. It records whether its consumer is
+/// waiting on an empty queue, which holds the shared backpressure gate open.
+struct PartitionReceiver {
+    rx: UnboundedReceiver<WorkerMsg>,
+    waiting: Arc<[AtomicBool]>,
+    index: usize,
+    gate_notify: Arc<Notify>,
+}
+
+impl PartitionReceiver {
+    fn set_waiting(&self, value: bool) {
+        if let Some(waiting) = self.waiting.get(self.index) {
+            let was_waiting = waiting.swap(value, Ordering::AcqRel);
+            if value && !was_waiting {
+                self.gate_notify.notify_one();
+            }
+        }
+    }
+}
+
+impl Stream for PartitionReceiver {
+    type Item = WorkerMsg;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let poll = self.rx.poll_recv(cx);
+        // Registered after the waker, so a message sent in between only holds the gate open
+        // until this consumer is polled again.
+        self.set_waiting(poll.is_pending());
+        poll
+    }
+}
+
+impl Drop for PartitionReceiver {
+    fn drop(&mut self) {
+        // A dropped consumer no longer needs data, so it must not hold the gate open.
+        self.set_waiting(false);
     }
 }
 
