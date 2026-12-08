@@ -1,7 +1,7 @@
 use super::TASK_KEY_QUERY_ID_HEADER;
 use super::errors::{datafusion_error_to_tonic_status, map_status_to_datafusion_error};
 use super::generated::worker as pb;
-use super::spawn_select_all::spawn_select_all;
+use super::spawn_select_all::{MemoryFootPrint, spawn_select_all};
 
 use crate::common::{deserialize_uuid, now_ns};
 use crate::metrics::df_metrics_set_to_proto;
@@ -21,10 +21,11 @@ use arrow_select::dictionary::garbage_collect_any_dictionary;
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch, RecordBatchOptions};
 use datafusion::arrow::datatypes::Schema;
-use datafusion::arrow::ipc::CompressionType;
 use datafusion::arrow::ipc::writer::IpcWriteOptions;
+use datafusion::arrow::ipc::{CompressionType, MessageHeader, root_as_message};
 use datafusion::common::DataFusionError;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_proto::protobuf;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -35,6 +36,18 @@ use tonic::{Request, Response, Status, Streaming};
 use url::Url;
 
 const RECORD_BATCH_BUFFER_SIZE: usize = 2;
+const SHARED_FLIGHT_METADATA_PARTITION: u64 = u64::MAX;
+
+struct PartitionedBatch {
+    partition: usize,
+    batch: RecordBatch,
+}
+
+impl MemoryFootPrint for PartitionedBatch {
+    fn get_memory_size(&self) -> usize {
+        self.batch.get_array_memory_size()
+    }
+}
 
 impl Worker {
     /// Converts this [Worker] into a [`WorkerServiceServer`] with high default message size limits.
@@ -144,6 +157,9 @@ impl pb::worker_service_server::WorkerService for Worker {
         request: Request<pb::ExecuteTaskRequest>,
     ) -> Result<Response<Self::ExecuteTaskStream>, Status> {
         let (metadata, _ext, body) = request.into_parts();
+        // `target_partitions` was added with shared shuffle connections. Legacy clients leave it
+        // empty and only set the range fields, so keep the legacy response shape for them.
+        let supports_shared_flight_stream = body.target_partitions.len() > 1;
         let request = decode_execute_task_request(body).await?;
         check_task_key_headers(&metadata, &request.task_key)?;
         let target_partitions = request.target_partitions.clone();
@@ -164,28 +180,93 @@ impl pb::worker_service_server::WorkerService for Worker {
                 "Unknown compression type {v}"
             )))?,
         };
-        let mut flight_streams = Vec::with_capacity(arrow_streams.len());
-        for (partition, arrow_stream) in target_partitions.into_iter().zip(arrow_streams) {
-            let flight_stream =
-                build_flight_data_stream(arrow_stream, compression)?.map(move |msg| {
-                    // For each FlightData produced by this stream, mark it with the appropriate
-                    // partition. This stream will be merged with several others from other partitions,
-                    // so marking it with the original partition allows it to be deconstructed into
-                    // the original per-partition streams in later steps.
+        let memory_pool = Arc::clone(&task_ctx.runtime_env().memory_pool);
+        let stream = if supports_shared_flight_stream {
+            let schema = arrow_streams
+                .first()
+                .map(|stream| stream.schema())
+                .ok_or_else(|| Status::internal("worker returned no streams"))?;
+            let partitioned_streams = target_partitions
+                .into_iter()
+                .zip(arrow_streams)
+                .map(|(partition, stream)| {
+                    stream.map_ok(move |batch| PartitionedBatch { partition, batch })
+                })
+                .collect();
+            let partitioned_stream = spawn_select_all(
+                partitioned_streams,
+                Arc::clone(&memory_pool),
+                RECORD_BATCH_BUFFER_SIZE,
+            );
+            let partitions = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+            let partitions_for_input = Arc::clone(&partitions);
+            let stream = partitioned_stream.map_ok(move |partitioned| {
+                partitions_for_input
+                    .lock()
+                    .expect("partition queue mutex poisoned")
+                    .push_back(partitioned.partition);
+                partitioned.batch
+            });
+            let stream: SendableRecordBatchStream =
+                Box::pin(RecordBatchStreamAdapter::new(schema, stream));
+            let stream = build_flight_data_stream(stream, compression)?.map(move |msg| {
+                msg.and_then(|value| {
+                    let header_type = root_as_message(&value.data_header)
+                        .map_err(|err| FlightError::protocol(err.to_string()))?
+                        .header_type();
+                    let mut partitions = partitions.lock().expect("partition queue mutex poisoned");
+                    let partition = match header_type {
+                        MessageHeader::RecordBatch => {
+                            partitions.pop_front().map(|partition| partition as u64)
+                        }
+                        // Resend mode emits dictionaries immediately before their record batch.
+                        // Route them to that partition only, so an idle sibling cannot retain
+                        // another partition's dictionary and stall shared backpressure.
+                        MessageHeader::DictionaryBatch => {
+                            partitions.front().map(|partition| *partition as u64)
+                        }
+                        _ => Some(SHARED_FLIGHT_METADATA_PARTITION),
+                    };
+                    let partition = partition.ok_or_else(|| {
+                        FlightError::protocol(format!(
+                            "{header_type:?} emitted without a source partition"
+                        ))
+                    })?;
                     let flight_data = pb::FlightAppMetadata {
-                        partition: partition as u64,
+                        partition,
                         created_timestamp_unix_nanos: now_ns::<u64>(),
                     };
-                    msg.map(|v| v.with_app_metadata(flight_data.encode_to_vec()))
-                });
+                    Ok(value.with_app_metadata(flight_data.encode_to_vec()))
+                })
+            });
+            Box::pin(stream) as BoxStream<'static, Result<FlightData, FlightError>>
+        } else {
+            let mut flight_streams = Vec::with_capacity(arrow_streams.len());
+            for (partition, arrow_stream) in target_partitions.into_iter().zip(arrow_streams) {
+                let flight_stream =
+                    build_flight_data_stream(arrow_stream, compression)?.map(move |msg| {
+                        // For each FlightData produced by this stream, mark it with the appropriate
+                        // partition. This stream will be merged with several others from other partitions,
+                        // so marking it with the original partition allows it to be deconstructed into
+                        // the original per-partition streams in later steps.
+                        let flight_data = pb::FlightAppMetadata {
+                            partition: partition as u64,
+                            created_timestamp_unix_nanos: now_ns::<u64>(),
+                        };
+                        msg.map(|v| v.with_app_metadata(flight_data.encode_to_vec()))
+                    });
 
-            flight_streams.push(flight_stream);
-        }
+                flight_streams.push(flight_stream);
+            }
 
-        // Merge all the per-partition streams into one. Each message in the stream is marked with
-        // the original partition, so they can be reconstructed at the other side of the boundary.
-        let memory_pool = Arc::clone(&task_ctx.runtime_env().memory_pool);
-        let stream = spawn_select_all(flight_streams, memory_pool, RECORD_BATCH_BUFFER_SIZE);
+            // Merge all the per-partition streams into one. Each message in the stream is marked with
+            // the original partition, so they can be reconstructed at the other side of the boundary.
+            Box::pin(spawn_select_all(
+                flight_streams,
+                memory_pool,
+                RECORD_BATCH_BUFFER_SIZE,
+            )) as BoxStream<'static, Result<FlightData, FlightError>>
+        };
 
         Ok(Response::new(Box::pin(stream.map_err(|err| match err {
             FlightError::Tonic(status) => *status,

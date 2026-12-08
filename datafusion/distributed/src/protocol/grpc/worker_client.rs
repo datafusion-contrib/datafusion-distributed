@@ -43,6 +43,8 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedSender, channel};
 use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use tokio_util::sync::CancellationToken;
+
+const SHARED_FLIGHT_METADATA_PARTITION: u64 = u64::MAX;
 use tonic::metadata::{AsciiMetadataValue, MetadataMap};
 use tonic::{Code, Request, Status};
 
@@ -315,6 +317,26 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 }
 
                 let partition = flight_metadata.partition as usize;
+                if flight_metadata.partition == SHARED_FLIGHT_METADATA_PARTITION {
+                    let size = flight_data.encoded_len();
+                    memory_reservation.grow(size);
+                    msg_count.add(1);
+                    bytes_transferred.add_bytes(size);
+                    let curr_mem = memory_reservation.size();
+                    if curr_mem > curr_max_mem {
+                        curr_max_mem = curr_mem;
+                        max_mem_used.set(curr_max_mem);
+                    }
+                    let reservation = Arc::new(FlightReservation {
+                        reservation: Arc::clone(&memory_reservation),
+                        size,
+                        notify: Arc::clone(&mem_available_notify_for_task),
+                    });
+                    for sender in &per_partition_tx {
+                        let _ = sender.send(Ok((flight_data.clone(), Arc::clone(&reservation))));
+                    }
+                    continue;
+                }
                 let Some(sender_i) = partition_to_sender.get(&partition).copied() else {
                     let msg = format!(
                         "Received partition {partition} in Flight metadata, but requested partitions are {target_partitions:?}"
@@ -345,11 +367,11 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                     max_mem_used.set(curr_max_mem);
                 }
 
-                let reservation = FlightReservation {
+                let reservation = Arc::new(FlightReservation {
                     reservation: Arc::clone(&memory_reservation),
                     size,
                     notify: Arc::clone(&mem_available_notify_for_task),
-                };
+                });
                 if o_tx.send(Ok((flight_data, reservation))).is_err() {
                     // The receiver for this partition was dropped (e.g. a hash join partition
                     // completed early without consuming its probe side). Don't exit: other
@@ -416,7 +438,7 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
     }
 }
 
-type WorkerMsg = Result<(FlightData, FlightReservation), Status>;
+type WorkerMsg = Result<(FlightData, Arc<FlightReservation>), Status>;
 
 /// Release queued bytes on consumption, receiver cancellation, or a failed send.
 /// Waking the shared reader is necessary even when no consumer polls this partition again.

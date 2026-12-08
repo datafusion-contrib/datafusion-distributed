@@ -293,8 +293,10 @@ mod tests {
     use super::*;
     use crate::grpc::DefaultChannelResolver;
     use crate::worker::test_utils::worker_handles::TcpWorkerHandle;
-    use crate::{DistributedConfig, DistributedExt, RuntimeStatistics};
-    use datafusion::arrow::array::Int32Array;
+    use crate::{ChannelResolver, DistributedConfig, DistributedExt, RuntimeStatistics};
+    use datafusion::arrow::array::{Int32Array, StringDictionaryBuilder};
+    use datafusion::arrow::datatypes::Int32Type;
+    use datafusion::arrow::util::display::array_value_to_string;
     use datafusion::prelude::SessionContext;
     use std::time::Duration;
     use test_case::test_case;
@@ -359,6 +361,120 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn shared_encoder_preserves_partition_order_dictionaries_and_empty_streams() -> Result<()>
+    {
+        fn dictionary_batch(values: &[&str]) -> Result<RecordBatch> {
+            let mut builder = StringDictionaryBuilder::<Int32Type>::new();
+            for value in values {
+                builder.append(*value)?;
+            }
+            Ok(RecordBatch::try_from_iter([(
+                "value",
+                Arc::new(builder.finish()) as _,
+            )])?)
+        }
+
+        let first = dictionary_batch(&["p0-a", "p0-b"])?;
+        let second = dictionary_batch(&["p0-c"])?;
+        let third = dictionary_batch(&["p2"])?;
+        let schema = first.schema();
+        let fixture = Fixture::with_partitions(
+            Arc::clone(&schema),
+            vec![vec![first, second], vec![], vec![third]],
+            usize::MAX,
+        )
+        .await?;
+
+        let streams = (0..3)
+            .map(|partition| fixture.stream_range(partition, 0..3))
+            .collect::<Result<Vec<_>>>()?;
+        let batches = futures::future::try_join_all(
+            streams
+                .into_iter()
+                .map(|stream| stream.try_collect::<Vec<_>>()),
+        )
+        .await?;
+
+        assert_eq!(batches[0].len(), 2);
+        assert_eq!(batches[0][0].num_rows(), 2);
+        assert_eq!(batches[0][1].num_rows(), 1);
+        assert!(batches[1].is_empty());
+        assert_eq!(batches[2].len(), 1);
+        assert_eq!(batches[2][0].num_rows(), 1);
+        assert_eq!(batches[0][0].schema(), schema);
+        let values = batches
+            .iter()
+            .flatten()
+            .flat_map(|batch| {
+                (0..batch.num_rows()).map(|row| array_value_to_string(batch.column(0), row))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(values, vec!["p0-a", "p0-b", "p0-c", "p2"]);
+        assert_eq!(fixture.ctx.memory_pool().reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_encoder_preserves_noncontiguous_request_order() -> Result<()> {
+        let batches = [10, 20, 30]
+            .into_iter()
+            .map(|value| {
+                RecordBatch::try_from_iter([(
+                    "value",
+                    Arc::new(Int32Array::from(vec![value])) as _,
+                )])
+                .map_err(DataFusionError::from)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let fixture = Fixture::with_partitions(
+            batches[0].schema(),
+            batches.into_iter().map(|batch| vec![batch]).collect(),
+            usize::MAX,
+        )
+        .await?;
+        let mut client = DefaultChannelResolver::default()
+            .get_worker_client_for_url(&fixture._worker.url)
+            .await?;
+        let streams = client
+            .execute_task(
+                Default::default(),
+                ExecuteTaskRequest {
+                    task_key: TaskKey {
+                        query_id: fixture.stage.query_id,
+                        stage_id: fixture.stage.num,
+                        task_number: 0,
+                    },
+                    target_partitions: vec![2, 0],
+                    producer_head: ProducerHead::None,
+                },
+                ExecutionPlanMetricsSet::default(),
+                &fixture.ctx,
+            )
+            .await?;
+        let batches = futures::future::try_join_all(
+            streams
+                .into_iter()
+                .map(|stream| stream.try_collect::<Vec<_>>()),
+        )
+        .await?;
+
+        let values = batches
+            .iter()
+            .map(|partition| {
+                partition[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .value(0)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec![30, 10]);
+        assert_eq!(fixture.ctx.memory_pool().reserved(), 0);
+        Ok(())
+    }
+
     fn assert_values(batches: &[RecordBatch]) {
         let values: Vec<_> = batches
             .iter()
@@ -389,19 +505,21 @@ mod tests {
                 "id",
                 Arc::new(Int32Array::from_iter_values(0..1024)) as _,
             )])?;
-            let worker = TcpWorkerHandle::spawn(
-                0,
-                batch.schema(),
-                vec![vec![batch.clone()], vec![batch]],
-                None,
-            )
-            .await?;
+            Self::with_partitions(batch.schema(), vec![vec![batch.clone()], vec![batch]], 128).await
+        }
+
+        async fn with_partitions(
+            schema: datafusion::arrow::datatypes::SchemaRef,
+            partitions: Vec<Vec<RecordBatch>>,
+            buffer_budget_bytes: usize,
+        ) -> Result<Self> {
+            let worker = TcpWorkerHandle::spawn(0, schema, partitions, None).await?;
             let query_id = Uuid::new_v4();
             worker.register_plan(query_id).await?;
             let ctx = SessionContext::new()
                 .with_distributed_option_extension(DistributedConfig::default())
                 .with_distributed_channel_resolver(DefaultChannelResolver::default())
-                .with_distributed_worker_connection_buffer_budget_bytes(128)?
+                .with_distributed_worker_connection_buffer_budget_bytes(buffer_budget_bytes)?
                 .task_ctx();
             let stage = RemoteStage {
                 query_id,
@@ -418,11 +536,19 @@ mod tests {
         }
 
         fn stream(&self, partition: usize) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+            self.stream_range(partition, 0..2)
+        }
+
+        fn stream_range(
+            &self,
+            partition: usize,
+            target_partition_range: Range<usize>,
+        ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
             self.pool.execute(
                 &self.stage,
                 0,
                 PartitionMapping {
-                    target_partition_range: 0..2,
+                    target_partition_range,
                     target_partition: partition,
                     consumer_partition: partition,
                 },
