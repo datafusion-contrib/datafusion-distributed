@@ -168,8 +168,8 @@ type AnnotationHashMap = ConcurrentHashMap<usize, (TaskCountAnnotation, Weak<dyn
 #[derive(Clone)]
 pub(crate) struct InjectNetworkBoundaryContext<'a> {
     pub(crate) d_cfg: &'a DistributedConfig,
+    pub(crate) cfg: &'a SessionConfig,
 
-    pub(super) cfg: &'a SessionConfig,
     worker_resolver: Arc<WorkerResolverExtension>,
     nb_builder: &'a (dyn NetworkBoundaryBuilder + Send + Sync),
     task_counts: &'a AnnotationHashMap,
@@ -178,11 +178,34 @@ pub(crate) struct InjectNetworkBoundaryContext<'a> {
 }
 
 impl<'a> InjectNetworkBoundaryContext<'a> {
-    pub(crate) fn max_tasks(&self) -> Result<usize> {
-        Ok(match self.d_cfg.max_tasks_per_stage {
+    /// Caps the task count by the configured max-per-stage budget, failing if a required task
+    /// count does not fit in it.
+    pub(crate) fn cap_task_count(
+        &self,
+        mut task_count: TaskCountAnnotation,
+    ) -> Result<TaskCountAnnotation> {
+        let max_tasks = match self.d_cfg.max_tasks_per_stage {
             0 => self.worker_resolver.0.get_urls()?.len().max(1),
             v => v,
-        })
+        };
+        if let Some(min) = task_count.get_min()
+            && max_tasks < min.get()
+        {
+            return plan_err!(
+                "Cannot assign a required task count of {min}, the max task slots available are {max_tasks}"
+            );
+        }
+        task_count.soft = task_count.soft.min(max_tasks as f64);
+        if let TaskCountRestriction::Exact(count) | TaskCountRestriction::Min(count) =
+            task_count.restriction
+            && count.get() > max_tasks
+        {
+            return plan_err!(
+                "Cannot assign a required task count of {count}, the max task slots available are {max_tasks}"
+            );
+        }
+        task_count.soft = task_count.soft.min(max_tasks as f64);
+        Ok(task_count)
     }
 
     pub(super) fn set_task_count(
@@ -263,7 +286,7 @@ async fn _inject_network_boundaries(
         session_config: nb_ctx.cfg,
     };
 
-    let mut task_count = if plan.children().is_empty() {
+    let task_count = if plan.children().is_empty() {
         // Task counts for leaf nodes where already set by [assign_leaf_task_counts] as a prior
         // step to network boundary injection.
         nb_ctx
@@ -356,15 +379,7 @@ async fn _inject_network_boundaries(
         ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
     )?;
     // Cap the reconciled task count by the configured max-per-stage budget.
-    let max_tasks = nb_ctx.max_tasks()?;
-    if let Some(min) = task_count.get_min()
-        && max_tasks < min.get()
-    {
-        return plan_err!(
-            "Cannot assign a required task count of {min}, the max task slots available are {max_tasks}"
-        );
-    }
-    task_count.soft = task_count.soft.min(max_tasks as f64);
+    let task_count = nb_ctx.cap_task_count(task_count)?;
 
     // Upon reaching a hash repartition, we need to introduce a network shuffle right above it.
     if let Some(r_exec) = plan.downcast_ref::<RepartitionExec>()
