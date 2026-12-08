@@ -133,6 +133,15 @@ impl RuntimeStatistics {
                 return Ok(zero_stats(n_cols));
             }
 
+            // When every partition reported after reaching the end of its input, the samplers hold
+            // the stage's whole output, so its rows and bytes are counted rather than estimated.
+            let is_exact =
+                partitions_done == total_partitions && partitions_reached_eos == total_partitions;
+            let counted_or_estimated = |value| match is_exact {
+                true => Precision::Exact(value),
+                false => Precision::Inexact(value),
+            };
+
             let per_col_bytes_ready = vec_div(
                 vec_mul(per_col_bytes_ready, total_partitions),
                 partitions_done,
@@ -166,7 +175,11 @@ impl RuntimeStatistics {
                 (estimated_pct_sampled * 100.) as usize,
             ));
 
-            let total_num_rows = (rows_ready as f32 / estimated_pct_sampled) as usize;
+            let total_num_rows = match is_exact {
+                // Avoids the float division, which rounds counts above 2^24.
+                true => rows_ready,
+                false => (rows_ready as f32 / estimated_pct_sampled) as usize,
+            };
 
             if total_num_rows == 0 {
                 return Ok(zero_stats(n_cols));
@@ -190,8 +203,8 @@ impl RuntimeStatistics {
             }
 
             let stats = Statistics {
-                num_rows: Precision::Inexact(total_num_rows),
-                total_byte_size: Precision::Inexact(total_byte_size),
+                num_rows: counted_or_estimated(total_num_rows),
+                total_byte_size: counted_or_estimated(total_byte_size),
                 column_statistics: ndv_pct
                     .into_iter()
                     .zip(null_pct)
@@ -199,7 +212,7 @@ impl RuntimeStatistics {
                     .map(|((ndv, null), col_bytes)| ColumnStatistics {
                         null_count: Precision::Inexact((null * total_num_rows as f32) as usize),
                         distinct_count: Precision::Inexact((ndv * total_num_rows as f32) as usize),
-                        byte_size: Precision::Inexact(col_bytes),
+                        byte_size: counted_or_estimated(col_bytes),
                         max_value: Precision::Absent,
                         min_value: Precision::Absent,
                         sum_value: Precision::Absent,
@@ -244,5 +257,87 @@ fn zero_stats(n_cols: usize) -> Statistics {
                 byte_size: Precision::Exact(0),
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stage_read_to_its_end_by_every_partition_is_counted() -> Result<()> {
+        // 2 tasks with 2 partitions each, every one of them at the end of its input.
+        let reports = vec![
+            load_info(0, 10, true),
+            load_info(1, 0, true),
+            load_info(0, 30, true),
+            load_info(1, 20, true),
+        ];
+        let stats = sample(reports, 1.0).await?;
+        assert_eq!(stats.num_rows, Precision::Exact(60));
+        assert_eq!(stats.total_byte_size, Precision::Exact(480));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stage_with_a_partition_still_reading_is_estimated() -> Result<()> {
+        // The last partition still had input to read when it reported.
+        let reports = vec![
+            load_info(0, 10, true),
+            load_info(1, 0, true),
+            load_info(0, 30, true),
+            load_info(1, 20, false),
+        ];
+        let stats = sample(reports, 1.0).await?;
+        assert!(matches!(stats.num_rows, Precision::Inexact(_)));
+        assert!(matches!(stats.total_byte_size, Precision::Inexact(_)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stage_reported_by_some_of_its_partitions_is_estimated() -> Result<()> {
+        // Every partition is at the end of its input, but estimating only waits for half of them.
+        let reports = vec![
+            load_info(0, 10, true),
+            load_info(1, 10, true),
+            load_info(0, 30, true),
+            load_info(1, 20, true),
+        ];
+        let stats = sample(reports, 0.5).await?;
+        assert!(matches!(stats.num_rows, Precision::Inexact(_)));
+        assert!(matches!(stats.total_byte_size, Precision::Inexact(_)));
+        Ok(())
+    }
+
+    /// Estimates the statistics of a stage of 2 tasks with 2 partitions each, from the reports of
+    /// its partitions, waiting for `sample_percentage` of them.
+    async fn sample(reports: Vec<LoadInfo>, sample_percentage: f64) -> Result<Arc<Statistics>> {
+        let mut stats = RuntimeStatistics::default();
+        stats.start_sampling(
+            futures::stream::iter(reports),
+            SamplingTopology {
+                n_cols: 1,
+                partition_count: 2,
+                task_count: 2,
+            },
+            None,
+            sample_percentage,
+            ExecutionPlanMetricsSet::new(),
+        )?;
+        stats.resolved().await?;
+        Ok(stats.get().unwrap())
+    }
+
+    /// The report of a partition holding `rows` rows of a single 8-byte column.
+    fn load_info(partition: usize, rows: usize, reached_eos: bool) -> LoadInfo {
+        LoadInfo {
+            partition,
+            rows_ready: rows,
+            per_column_bytes_ready: vec![rows * 8],
+            per_column_ndv_percentage: vec![1.0],
+            per_column_null_percentage: vec![0.0],
+            rows_pulled_from_leaf: rows,
+            reached_eos,
+        }
     }
 }
