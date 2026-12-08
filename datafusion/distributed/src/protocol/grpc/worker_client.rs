@@ -1,6 +1,7 @@
 use super::TASK_KEY_QUERY_ID_HEADER;
 use super::channel_resolver::BoxCloneSyncChannel;
 use super::errors::{map_flight_to_datafusion_error, map_status_to_datafusion_error};
+use super::flight_stream;
 use super::generated::worker as pb;
 use crate::common::{RetryOutcome, on_drop_stream, serialize_uuid};
 use crate::grpc::errors::tonic_status_to_datafusion_error;
@@ -152,75 +153,136 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         metrics: ExecutionPlanMetricsSet,
         ctx: &Arc<TaskContext>,
     ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
-        let d_cfg = DistributedConfig::from_session_config(ctx.session_config())?;
-        let buffer_budget_bytes = d_cfg.worker_connection_buffer_budget_bytes;
+        execute_task(self.clone(), headers, request, metrics, ctx).await
+    }
 
-        // We are retaining record batches in memory until they are consumed, so we need to account
-        // for them in the memory pool.
-        let memory_reservation =
-            Arc::new(MemoryConsumer::new("WorkerConnection").register(ctx.memory_pool()));
+    async fn get_worker_info(
+        &mut self,
+        _request: GetWorkerInfoRequest,
+    ) -> Result<GetWorkerInfoResponse> {
+        let response = self
+            .get_worker_info(pb::GetWorkerInfoRequest {})
+            .await
+            .map_err(map_status_to_datafusion_error)?
+            .into_inner();
+        Ok(GetWorkerInfoResponse {
+            version: response.version,
+        })
+    }
+}
 
-        // Track the maximum memory used to buffer received messages.
-        let mut curr_max_mem = 0;
-        let max_mem_used = Gauge::new();
-        MetricBuilder::new(&metrics).build(MetricValue::PeakMemoryUsage {
-            name: "max_mem_used".into(),
-            gauge: max_mem_used.clone(),
-        });
-        // Track the total encoded size of all received messages.
-        let bytes_transferred =
-            BytesMetricExt::bytes_counter(MetricBuilder::new(&metrics), "bytes_transferred");
-        let msg_count = MetricBuilder::new(&metrics).global_counter("msg_count");
-        // Track end-to-end network latency distribution for messages that actually arrive.
-        let mut latency_metrics = NetworkLatencyMetrics::new(&metrics);
-        // Track the total CPU time spent in polling messages over the network + decoding them.
-        let elapsed_compute = Time::new();
-        let elapsed_compute_clone = elapsed_compute.clone();
-        MetricBuilder::new(&metrics).build(MetricValue::ElapsedCompute(elapsed_compute.clone()));
+#[async_trait]
+trait ExecuteTaskClient: Clone + Send + Sync + 'static {
+    async fn execute_task_rpc(
+        &mut self,
+        request: Request<pb::ExecuteTaskRequest>,
+    ) -> std::result::Result<BoxStream<'static, std::result::Result<FlightData, Status>>, Status>;
+}
 
-        let mut metadata = MetadataMap::from_headers(headers);
-        set_task_key_headers(&mut metadata, &request.task_key);
-        let target_partition_range = request.target_partition_start..request.target_partition_end;
-        let request = pb::ExecuteTaskRequest {
-            task_key: Some(encode_task_key(request.task_key)),
-            target_partition_start: request.target_partition_start as u64,
-            target_partition_end: request.target_partition_end as u64,
-            producer_head: Some(encode_producer_head(request.producer_head, ctx)?),
-        };
+#[async_trait]
+impl ExecuteTaskClient for pb::worker_service_client::WorkerServiceClient<BoxCloneSyncChannel> {
+    async fn execute_task_rpc(
+        &mut self,
+        request: Request<pb::ExecuteTaskRequest>,
+    ) -> std::result::Result<BoxStream<'static, std::result::Result<FlightData, Status>>, Status>
+    {
+        Ok(self.execute_task(request).await?.into_inner().boxed())
+    }
+}
 
-        // The senders and receivers are unbounded queues used for multiplexing the record
-        // batches sent through the single gRPC stream into one stream per partition. They
-        // are unbounded to avoid head-of-line blocking: a single bounded queue could block
-        // the demux task and starve all sibling partitions even though they have capacity,
-        // which deadlocks queries with cross-partition dependencies.
-        // Total memory is bounded globally below via `mem_available_notify`.
-        let mut per_partition_tx = Vec::with_capacity(target_partition_range.len());
-        let mut per_partition_rx = Vec::with_capacity(target_partition_range.len());
-        for _partition in target_partition_range.clone() {
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<WorkerMsg>();
-            per_partition_tx.push(tx);
-            per_partition_rx.push(rx);
-        }
+#[derive(Clone)]
+struct AlignedWorkerClient {
+    generated: pb::worker_service_client::WorkerServiceClient<BoxCloneSyncChannel>,
+    channel: BoxCloneSyncChannel,
+}
 
-        let mem_available_notify = Arc::new(Notify::new());
-        let mem_available_notify_for_task = Arc::clone(&mem_available_notify);
+#[async_trait]
+impl ExecuteTaskClient for AlignedWorkerClient {
+    async fn execute_task_rpc(
+        &mut self,
+        request: Request<pb::ExecuteTaskRequest>,
+    ) -> std::result::Result<BoxStream<'static, std::result::Result<FlightData, Status>>, Status>
+    {
+        flight_stream::execute_task(&mut self.channel, request).await
+    }
+}
 
-        let first_poll_notify = Arc::new(Notify::new());
-        let first_poll_notify_for_task = Arc::clone(&first_poll_notify);
+async fn execute_task<C: ExecuteTaskClient>(
+    client: C,
+    headers: HeaderMap,
+    request: ExecuteTaskRequest,
+    metrics: ExecutionPlanMetricsSet,
+    ctx: &Arc<TaskContext>,
+) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
+    let d_cfg = DistributedConfig::from_session_config(ctx.session_config())?;
+    let buffer_budget_bytes = d_cfg.worker_connection_buffer_budget_bytes;
 
-        // Cancellation token allows us to stop the background task promptly when all partition
-        // streams are dropped (e.g., when the query is cancelled).
-        let cancel_token = CancellationToken::new();
-        let cancel = cancel_token.clone();
+    // We are retaining record batches in memory until they are consumed, so we need to account
+    // for them in the memory pool.
+    let memory_reservation =
+        Arc::new(MemoryConsumer::new("WorkerConnection").register(ctx.memory_pool()));
 
-        let mut self_clone = self.clone();
-        let request_for_task = request.clone();
-        let metadata_for_task = metadata.clone();
+    // Track the maximum memory used to buffer received messages.
+    let mut curr_max_mem = 0;
+    let max_mem_used = Gauge::new();
+    MetricBuilder::new(&metrics).build(MetricValue::PeakMemoryUsage {
+        name: "max_mem_used".into(),
+        gauge: max_mem_used.clone(),
+    });
+    // Track the total encoded size of all received messages.
+    let bytes_transferred =
+        BytesMetricExt::bytes_counter(MetricBuilder::new(&metrics), "bytes_transferred");
+    let msg_count = MetricBuilder::new(&metrics).global_counter("msg_count");
+    // Track end-to-end network latency distribution for messages that actually arrive.
+    let mut latency_metrics = NetworkLatencyMetrics::new(&metrics);
+    // Track the total CPU time spent in polling messages over the network + decoding them.
+    let elapsed_compute = Time::new();
+    let elapsed_compute_clone = elapsed_compute.clone();
+    MetricBuilder::new(&metrics).build(MetricValue::ElapsedCompute(elapsed_compute.clone()));
 
-        // This task will pull data from all the partitions in `target_partition_range`, and will
-        // fan them out to the appropriate `per_partition_rx` based on the "partition" declared
-        // in each individual record batch flight metadata.
-        let task = SpawnedTask::spawn(async move {
+    let mut metadata = MetadataMap::from_headers(headers);
+    set_task_key_headers(&mut metadata, &request.task_key);
+    let target_partition_range = request.target_partition_start..request.target_partition_end;
+    let request = pb::ExecuteTaskRequest {
+        task_key: Some(encode_task_key(request.task_key)),
+        target_partition_start: request.target_partition_start as u64,
+        target_partition_end: request.target_partition_end as u64,
+        producer_head: Some(encode_producer_head(request.producer_head, ctx)?),
+    };
+
+    // The senders and receivers are unbounded queues used for multiplexing the record
+    // batches sent through the single gRPC stream into one stream per partition. They
+    // are unbounded to avoid head-of-line blocking: a single bounded queue could block
+    // the demux task and starve all sibling partitions even though they have capacity,
+    // which deadlocks queries with cross-partition dependencies.
+    // Total memory is bounded globally below via `mem_available_notify`.
+    let mut per_partition_tx = Vec::with_capacity(target_partition_range.len());
+    let mut per_partition_rx = Vec::with_capacity(target_partition_range.len());
+    for _partition in target_partition_range.clone() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<WorkerMsg>();
+        per_partition_tx.push(tx);
+        per_partition_rx.push(rx);
+    }
+
+    let mem_available_notify = Arc::new(Notify::new());
+    let mem_available_notify_for_task = Arc::clone(&mem_available_notify);
+
+    let first_poll_notify = Arc::new(Notify::new());
+    let first_poll_notify_for_task = Arc::clone(&first_poll_notify);
+
+    // Cancellation token allows us to stop the background task promptly when all partition
+    // streams are dropped (e.g., when the query is cancelled).
+    let cancel_token = CancellationToken::new();
+    let cancel = cancel_token.clone();
+
+    let mut client = client;
+    let request_for_task = request.clone();
+    let metadata_for_task = metadata.clone();
+
+    // This task will pull data from all the partitions in `target_partition_range`, and will
+    // fan them out to the appropriate `per_partition_rx` based on the "partition" declared
+    // in each individual record batch flight metadata.
+    let task = SpawnedTask::spawn(async move {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
@@ -228,7 +290,7 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                     // anyway trigger the task execution and cancel it immediately so that the
                     // cancellation is propagated also in the remote worker. Otherwise, it might
                     // hang forever waiting for someone to execute it.
-                    let _ = self_clone.execute_task(Request::from_parts(
+                    let _ = client.execute_task_rpc(Request::from_parts(
                         metadata_for_task,
                         Extensions::default(),
                         request_for_task,
@@ -243,8 +305,8 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 Extensions::default(),
                 request_for_task,
             );
-            let mut interleaved_stream = match self_clone.execute_task(request).await {
-                Ok(v) => v.into_inner(),
+            let mut interleaved_stream = match client.execute_task_rpc(request).await {
+                Ok(v) => v,
                 Err(err) => return fanout(&per_partition_tx, err),
             };
 
@@ -343,58 +405,82 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
             }
         }.with_elapsed_compute(elapsed_compute));
 
-        let task = Arc::new(task);
-        let not_consumed_streams = Arc::new(AtomicUsize::new(per_partition_rx.len()));
+    let task = Arc::new(task);
+    let not_consumed_streams = Arc::new(AtomicUsize::new(per_partition_rx.len()));
 
-        let mut result = Vec::with_capacity(per_partition_rx.len());
-        for partition_receiver in per_partition_rx {
-            let task = Arc::clone(&task);
-            let cancel_token = cancel_token.clone();
+    let mut result = Vec::with_capacity(per_partition_rx.len());
+    for partition_receiver in per_partition_rx {
+        let task = Arc::clone(&task);
+        let cancel_token = cancel_token.clone();
 
-            let first_poll_notify = Arc::clone(&first_poll_notify);
-            let stream = async move {
-                first_poll_notify.notify_one();
-                UnboundedReceiverStream::new(partition_receiver)
-            }
-            .flatten_stream();
-
-            let stream = stream.map_err(|err| FlightError::Tonic(Box::new(err)));
-            let stream = stream.map_ok(move |(data, _reservation)| {
-                let _ = &task; // <- keep the task that polls data from the network alive.
-                data
-            });
-            let stream = FlightRecordBatchStream::new_from_flight_data(stream);
-            let stream = stream.map_err(map_flight_to_datafusion_error);
-            let stream = stream.with_elapsed_compute(elapsed_compute_clone.clone());
-
-            // When the stream is dropped, cancel the background task to ensure prompt cleanup.
-            let not_consumed_streams = Arc::clone(&not_consumed_streams);
-            result.push(
-                on_drop_stream(stream, move || {
-                    let remaining_streams = not_consumed_streams.fetch_sub(1, Ordering::SeqCst) - 1;
-                    if remaining_streams == 0 {
-                        cancel_token.cancel();
-                    }
-                })
-                .boxed(),
-            );
+        let first_poll_notify = Arc::clone(&first_poll_notify);
+        let stream = async move {
+            first_poll_notify.notify_one();
+            UnboundedReceiverStream::new(partition_receiver)
         }
+        .flatten_stream();
 
-        Ok(result)
+        let stream = stream.map_err(|err| FlightError::Tonic(Box::new(err)));
+        let stream = stream.map_ok(move |(data, _reservation)| {
+            let _ = &task; // <- keep the task that polls data from the network alive.
+            data
+        });
+        let stream = FlightRecordBatchStream::new_from_flight_data(stream);
+        let stream = stream.map_err(map_flight_to_datafusion_error);
+        let stream = stream.with_elapsed_compute(elapsed_compute_clone.clone());
+
+        // When the stream is dropped, cancel the background task to ensure prompt cleanup.
+        let not_consumed_streams = Arc::clone(&not_consumed_streams);
+        result.push(
+            on_drop_stream(stream, move || {
+                let remaining_streams = not_consumed_streams.fetch_sub(1, Ordering::SeqCst) - 1;
+                if remaining_streams == 0 {
+                    cancel_token.cancel();
+                }
+            })
+            .boxed(),
+        );
+    }
+
+    Ok(result)
+}
+
+#[async_trait]
+impl WorkerChannel for AlignedWorkerClient {
+    async fn coordinator_channel(
+        &mut self,
+        headers: HeaderMap,
+        set_plan_request: SetPlanRequest,
+        c2w_stream: BoxStream<'static, CoordinatorToWorkerMsg>,
+        metrics: ExecutionPlanMetricsSet,
+        ctx: &Arc<TaskContext>,
+    ) -> Result<BoxStream<'static, Result<WorkerToCoordinatorMsg>>> {
+        WorkerChannel::coordinator_channel(
+            &mut self.generated,
+            headers,
+            set_plan_request,
+            c2w_stream,
+            metrics,
+            ctx,
+        )
+        .await
+    }
+
+    async fn execute_task(
+        &mut self,
+        headers: HeaderMap,
+        request: ExecuteTaskRequest,
+        metrics: ExecutionPlanMetricsSet,
+        ctx: &Arc<TaskContext>,
+    ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
+        execute_task(self.clone(), headers, request, metrics, ctx).await
     }
 
     async fn get_worker_info(
         &mut self,
-        _request: GetWorkerInfoRequest,
+        request: GetWorkerInfoRequest,
     ) -> Result<GetWorkerInfoResponse> {
-        let response = self
-            .get_worker_info(pb::GetWorkerInfoRequest {})
-            .await
-            .map_err(map_status_to_datafusion_error)?
-            .into_inner();
-        Ok(GetWorkerInfoResponse {
-            version: response.version,
-        })
+        WorkerChannel::get_worker_info(&mut self.generated, request).await
     }
 }
 
@@ -683,11 +769,12 @@ fn fanout(o_txs: &[UnboundedSender<WorkerMsg>], err: Status) {
     }
 }
 
-/// Creates a [`WorkerServiceClient`] with high default message size limits.
+/// Creates the default gRPC [`WorkerChannel`] with high message size limits.
 ///
-/// This is a convenience function that wraps [`WorkerServiceClient::new`] and configures
-/// it with `max_decoding_message_size(usize::MAX)` and `max_encoding_message_size(usize::MAX)`
-/// to avoid message size limitations for internal communication.
+/// ExecuteTask responses are decoded directly into aligned Arrow storage so Arrow IPC can retain
+/// record-batch bodies without copying them for alignment. The other RPCs use a
+/// [`WorkerServiceClient`] configured with `max_decoding_message_size(usize::MAX)` and
+/// `max_encoding_message_size(usize::MAX)`.
 ///
 /// Users implementing custom [`ChannelResolver`]s should use this function in their
 /// `get_worker_client_for_url` implementations to ensure consistent behavior with built-in
@@ -743,11 +830,12 @@ fn fanout(o_txs: &[UnboundedSender<WorkerMsg>], err: Status) {
 ///
 /// [`WorkerServiceClient`]: super::WorkerServiceClient
 pub fn create_worker_client(channel: BoxCloneSyncChannel) -> Box<dyn WorkerChannel> {
-    Box::new(
-        pb::worker_service_client::WorkerServiceClient::new(channel)
+    Box::new(AlignedWorkerClient {
+        generated: pb::worker_service_client::WorkerServiceClient::new(channel.clone())
             .max_decoding_message_size(usize::MAX)
             .max_encoding_message_size(usize::MAX),
-    )
+        channel,
+    })
 }
 
 trait ElapsedComputeFutureExt: Future + Sized {
