@@ -26,3 +26,25 @@ disallowed-methods = "deny"
 inherits = "release"
 debug = "line-tables-only"
 strip = false
+
+[patch.crates-io]
+datafusion = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-common = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-common-runtime = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-cli = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-doc = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-execution = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-expr = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-expr-common = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-functions = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-functions-aggregate = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-functions-aggregate-common = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-functions-nested = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-functions-window-common = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-macros = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-physical-expr = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-physical-expr-common = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-physical-optimizer = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-physical-plan = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-proto = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
+datafusion-session = { git = "https://github.com/Rich-T-kid/datafusion", rev = "019171141586bce2f413c16fb3d5baaaf3b64043" }
