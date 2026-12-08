@@ -107,10 +107,10 @@ manifest metrics on each file task during discovery. Bounds are inexact. A predi
 or delete can reduce a positive null count, while a known zero stays exact.
 Snapshot NDV estimates are capped at the selected row count when available.
 
-The planner estimates projected bytes from compressed leaf sizes when every size
-is available. It falls back to whole-file bytes otherwise. The scheduler uses
-whole-file bytes for task sizing in either case. Retained file metrics count
-toward the planning memory reservation and travel with the file tasks to workers.
+The planner estimates decoded output bytes from the row count and projected Arrow
+column widths. It assumes 50 bytes per variable-width value. The scheduler uses
+whole-file bytes for task sizing. Retained file metrics count toward the planning
+memory reservation and travel with the file tasks to workers.
 
 ```bash
 cargo test -p datafusion-distributed-iceberg -p datafusion-distributed-iceberg-test-tools
