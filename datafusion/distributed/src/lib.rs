@@ -74,7 +74,7 @@ pub use work_unit_feed::{
     DistributedWorkUnitFeedContext, WorkUnit, WorkUnitFeed, WorkUnitFeedProto, WorkUnitFeedProvider,
 };
 pub use worker::{
-    CoordinatorChannelResult, DefaultSessionBuilder, MappedWorkerSessionBuilder,
+    CoordinatorChannelResult, DefaultSessionBuilder, ExecuteTaskResult, MappedWorkerSessionBuilder,
     MappedWorkerSessionBuilderExt, TaskData, Worker, WorkerQueryContext, WorkerSessionBuilder,
 };
 

@@ -12,6 +12,7 @@ pub(crate) use single_write_multi_read::SingleWriteMultiRead;
 pub(crate) use worker_connection_pool::{PartitionMapping, WorkerConnectionPool};
 
 pub use impl_coordinator_channel::CoordinatorChannelResult;
+pub use impl_execute_task::ExecuteTaskResult;
 pub use session_builder::{
     DefaultSessionBuilder, MappedWorkerSessionBuilder, MappedWorkerSessionBuilderExt,
     WorkerQueryContext, WorkerSessionBuilder,

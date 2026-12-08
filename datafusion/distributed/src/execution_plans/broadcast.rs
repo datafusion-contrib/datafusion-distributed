@@ -11,7 +11,9 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties, internal_err,
 };
-use futures::{Stream, StreamExt};
+use futures::stream::BoxStream;
+use futures::{Stream, StreamExt, future, stream};
+use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt::Formatter;
 use std::pin::Pin;
@@ -84,11 +86,62 @@ pub struct BroadcastExec {
     consumer_task_count: usize,
     properties: Arc<PlanProperties>,
     queues: Vec<OnceLockResult<StreamAndTask>>,
+    mapped_queues: Vec<OnceLockResult<Box<dyn Any + Send + Sync>>>,
 }
 
 type BroadcastMessage =
     std::result::Result<(RecordBatch, Arc<MemoryReservation>), Arc<DataFusionError>>;
 type StreamAndTask = (BroadcastReaders<BroadcastMessage>, Arc<SpawnedTask<()>>);
+
+/// Shared broadcast queue for a single real input partition after applying a caller-provided
+/// stream transformation (via [`BroadcastExec::mapped`]).
+///
+/// [`BroadcastExec`] itself only broadcasts Arrow `RecordBatch`es, which leaves downstream
+/// transport layers (such as gRPC Arrow Flight) repeating expensive per-batch work — array garbage
+/// collection, IPC serialization, and compression — once per consumer task. Storing a type-erased
+/// `MappedBroadcastState<T>` per real partition lets the transport run that transformation once
+/// and fan out cheap `Clone`s of the encoded output `T` (e.g., `Arc`-backed `FlightData` buffers)
+/// to every consumer without coupling [`BroadcastExec`] to any transport-specific types.
+///
+/// Dropping `MappedBroadcastState` releases any unclaimed consumer slots so the background task
+/// and buffered entries are cleaned up when the owning [`BroadcastExec`] drops.
+struct MappedBroadcastState<T: Clone + Send + Sync + 'static> {
+    readers: BroadcastReaders<T>,
+    task: Arc<SpawnedTask<()>>,
+}
+
+impl<T: Clone + Send + Sync + 'static> MappedBroadcastState<T> {
+    fn spawn<S>(mut stream: S, consumer_task_count: usize) -> Self
+    where
+        S: Stream<Item = T> + Send + Unpin + 'static,
+    {
+        let queue = BroadcastQueue::new(consumer_task_count);
+        let readers = queue.readers();
+        let cancel = queue.shared.cancel.clone();
+        let task = SpawnedTask::spawn(async move {
+            loop {
+                let msg = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    msg = stream.next() => msg,
+                };
+                let Some(msg) = msg else { break };
+                if !queue.push(msg) {
+                    break;
+                }
+            }
+        });
+        Self {
+            readers,
+            task: Arc::new(task),
+        }
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> Drop for MappedBroadcastState<T> {
+    fn drop(&mut self) {
+        self.readers.release_pending();
+    }
+}
 
 impl BroadcastExec {
     pub fn new(input: Arc<dyn ExecutionPlan>, consumer_task_count: usize) -> Self {
@@ -101,12 +154,16 @@ impl BroadcastExec {
         let queues = (0..input_partition_count)
             .map(|_| OnceLock::new())
             .collect();
+        let mapped_queues = (0..input_partition_count)
+            .map(|_| OnceLock::new())
+            .collect();
 
         Self {
             input,
             consumer_task_count,
             properties: Arc::new(properties),
             queues,
+            mapped_queues,
         }
     }
 
@@ -120,6 +177,70 @@ impl BroadcastExec {
 
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
         &self.input
+    }
+
+    /// Maps a virtual `partition`'s `arrow_stream` through `f` once per real input partition and
+    /// broadcasts the transformed items `T` to every consumer of that real partition.
+    ///
+    /// The first consumer to call `mapped` for a given real partition invokes `f(arrow_stream)`
+    /// and drives the returned stream in a background task backed by a [`MappedBroadcastState`].
+    /// Subsequent consumers for the same real partition skip `f`, read directly from the shared
+    /// mapped queue, and drain their unused `arrow_stream` at EOS so upstream stream wrappers
+    /// (such as `TaskOutcomeTracker`) still observe normal partition completion.
+    ///
+    /// Returns an error if `T` does not match the type previously registered for the same real
+    /// partition or if the same virtual partition is claimed more than once.
+    pub(crate) fn mapped<T, S, F>(
+        &self,
+        partition: usize,
+        arrow_stream: SendableRecordBatchStream,
+        f: F,
+    ) -> Result<BoxStream<'static, T>>
+    where
+        T: Clone + Send + Sync + 'static,
+        S: Stream<Item = T> + Send + Unpin + 'static,
+        F: FnOnce(SendableRecordBatchStream) -> Result<S>,
+    {
+        let input_partition_count = self.input_partition_count();
+        let real_partition = partition % input_partition_count;
+        let consumer_task = partition / input_partition_count;
+
+        let mut stream_opt = Some(arrow_stream);
+        let mapped = self.mapped_queues[real_partition]
+            .get_or_init(|| {
+                let mapped_stream = f(stream_opt.take().unwrap()).map_err(Arc::new)?;
+                Ok(Box::new(MappedBroadcastState::spawn(
+                    mapped_stream,
+                    self.consumer_task_count,
+                )) as Box<dyn Any + Send + Sync>)
+            })
+            .as_ref()
+            .map_err(|err| DataFusionError::Shared(Arc::clone(err)))?;
+
+        let Some(state) = mapped.downcast_ref::<MappedBroadcastState<T>>() else {
+            return internal_err!(
+                "BroadcastExec::mapped called with mismatched output type for partition {real_partition}"
+            );
+        };
+        let consumer = state.readers.claim(consumer_task)?;
+        let task = Arc::clone(&state.task);
+
+        // Drain the unused driven stream at EOS so upstream wrappers (e.g. `TaskOutcomeTracker`)
+        // observe normal partition completion.
+        let end_drain = stream::once(async move {
+            if let Some(mut stream) = stream_opt {
+                while stream.next().await.is_some() {}
+            }
+            None
+        })
+        .filter_map(future::ready);
+
+        Ok(consumer
+            .inspect(move |_| {
+                let _ = &task;
+            })
+            .chain(end_drain)
+            .boxed())
     }
 }
 
@@ -229,7 +350,6 @@ impl ExecutionPlan for BroadcastExec {
                     let _ = queue.push(Err(Arc::new(err)));
                 }
             });
-
             Ok::<_, Arc<DataFusionError>>((readers, Arc::new(task)))
         });
         let (consumer, task) = match queue_or_err {

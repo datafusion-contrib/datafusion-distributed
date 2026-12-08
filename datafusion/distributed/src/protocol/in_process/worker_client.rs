@@ -48,8 +48,8 @@ impl WorkerChannel for InProcessWorkerClient {
         _metrics: ExecutionPlanMetricsSet,
         _task_ctx: &Arc<TaskContext>,
     ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
-        let (result, _) = self.local_worker.execute_task(request).await?;
-        Ok(result.into_iter().map(|v| v.boxed()).collect())
+        let result = self.local_worker.execute_task(request).await?;
+        Ok(result.streams.into_iter().map(|v| v.boxed()).collect())
     }
 
     async fn get_worker_info(

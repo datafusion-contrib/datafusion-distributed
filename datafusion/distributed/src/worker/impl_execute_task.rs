@@ -5,11 +5,18 @@ use datafusion::common::exec_datafusion_err;
 use datafusion::common::{Result, exec_err};
 use datafusion::error::DataFusionError;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use std::sync::Arc;
 use std::time::Duration;
 
 const WAIT_PLAN_TIMEOUT_SECS: u64 = 10;
+
+pub struct ExecuteTaskResult {
+    pub streams: Vec<SendableRecordBatchStream>,
+    pub task_ctx: Arc<TaskContext>,
+    pub plan: Arc<dyn ExecutionPlan>,
+}
 
 /// Builds several per-partition streams by retrieving the appropriate entry from [TaskDataEntries]
 /// based on the task key extracted from [ExecuteTaskRequest].
@@ -17,10 +24,7 @@ const WAIT_PLAN_TIMEOUT_SECS: u64 = 10;
 /// This method is async mainly for the key retrieval operation from [TaskDataEntries], but it does
 /// not start polling any stream, it just instantiates them.
 impl Worker {
-    pub async fn execute_task(
-        &self,
-        request: ExecuteTaskRequest,
-    ) -> Result<(Vec<SendableRecordBatchStream>, Arc<TaskContext>)> {
+    pub async fn execute_task(&self, request: ExecuteTaskRequest) -> Result<ExecuteTaskResult> {
         let entry = self
             .task_data_entries
             .get_with(request.task_key, async { Default::default() })
@@ -61,6 +65,10 @@ impl Worker {
 
             streams.push(Box::pin(RecordBatchStreamAdapter::new(stream_schema, stream)) as _);
         }
-        Ok((streams, task_ctx))
+        Ok(ExecuteTaskResult {
+            streams,
+            task_ctx,
+            plan,
+        })
     }
 }
