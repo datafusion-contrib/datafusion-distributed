@@ -255,7 +255,7 @@ impl WorkerConnectionPool {
                 producer_head,
                 metrics: self.metrics.clone(),
                 ctx: Arc::clone(ctx),
-            });
+            })?;
         Ok(stream
             .inspect_ok(move |batch| {
                 output_bytes.add(logical_record_batch_size(batch));

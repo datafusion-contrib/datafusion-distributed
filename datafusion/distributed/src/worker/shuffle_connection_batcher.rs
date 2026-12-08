@@ -26,6 +26,20 @@ struct BatchKey {
     target_url: Url,
     task_key: TaskKey,
     consumer_task_count: usize,
+    producer_head: ProducerHeadKey,
+    passthrough_headers: Vec<(String, Vec<u8>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ProducerHeadKey {
+    None,
+    Broadcast {
+        output_partitions: usize,
+    },
+    Repartition {
+        partitioning: Vec<u8>,
+        preserve_order: bool,
+    },
 }
 
 struct PendingRequest {
@@ -33,6 +47,7 @@ struct PendingRequest {
     producer_head: ProducerHead,
     metrics: ExecutionPlanMetricsSet,
     ctx: Arc<TaskContext>,
+    headers: HeaderMap,
     result_tx: oneshot::Sender<StreamResult>,
 }
 
@@ -49,14 +64,13 @@ pub(crate) struct ShuffleConnectionRequest {
 #[derive(Default)]
 pub(crate) struct ShuffleConnectionBatcher {
     pending: DashMap<BatchKey, Arc<Mutex<Vec<PendingRequest>>>>,
-    partition_list_support: DashMap<Url, bool>,
 }
 
 impl ShuffleConnectionBatcher {
     pub(crate) fn execute(
         self: &Arc<Self>,
         request: ShuffleConnectionRequest,
-    ) -> BoxStream<'static, Result<RecordBatch>> {
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let ShuffleConnectionRequest {
             target_url,
             task_key,
@@ -66,10 +80,31 @@ impl ShuffleConnectionBatcher {
             metrics,
             ctx,
         } = request;
+        let headers = get_passthrough_headers(ctx.session_config());
+        let mut passthrough_headers = headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()))
+            .collect::<Vec<_>>();
+        passthrough_headers.sort_unstable();
+        let producer_head_key = match &producer_head {
+            ProducerHead::None => ProducerHeadKey::None,
+            ProducerHead::BroadcastExec { output_partitions } => ProducerHeadKey::Broadcast {
+                output_partitions: *output_partitions,
+            },
+            ProducerHead::RepartitionExec {
+                partitioning,
+                preserve_order,
+            } => ProducerHeadKey::Repartition {
+                partitioning: partitioning.clone().encode(&ctx)?,
+                preserve_order: *preserve_order,
+            },
+        };
         let key = BatchKey {
             target_url,
             task_key,
             consumer_task_count,
+            producer_head: producer_head_key,
+            passthrough_headers,
         };
         let (result_tx, result_rx) = oneshot::channel();
         let request = PendingRequest {
@@ -77,6 +112,7 @@ impl ShuffleConnectionBatcher {
             producer_head,
             metrics,
             ctx,
+            headers,
             result_tx,
         };
 
@@ -100,7 +136,7 @@ impl ShuffleConnectionBatcher {
             });
         }
 
-        async move {
+        Ok(async move {
             result_rx.await.map_err(|_| {
                 Arc::new(internal_datafusion_err!(
                     "two-phase shuffle connection batch was canceled"
@@ -109,7 +145,7 @@ impl ShuffleConnectionBatcher {
         }
         .map_err(DataFusionError::Shared)
         .try_flatten_stream()
-        .boxed()
+        .boxed())
     }
 
     async fn flush(&self, key: BatchKey) {
@@ -140,7 +176,7 @@ impl ShuffleConnectionBatcher {
         let ctx = Arc::clone(&first.ctx);
         let metrics = first.metrics.clone();
         let producer_head = first.producer_head.clone();
-        let headers: HeaderMap = get_passthrough_headers(ctx.session_config());
+        let headers = first.headers.clone();
         let target_partitions = requests.iter().map(|request| request.partition).collect();
 
         let is_local = LocalWorkerContext::from_ctx(&ctx)
@@ -161,19 +197,14 @@ impl ShuffleConnectionBatcher {
         };
         let supports_partition_list = if is_local {
             true
-        } else if let Some(supports) = self.partition_list_support.get(&key.target_url) {
-            *supports
         } else {
-            let supports = match client.get_worker_info(GetWorkerInfoRequest {}).await {
+            match client.get_worker_info(GetWorkerInfoRequest {}).await {
                 Ok(info) => info.supports_partition_list,
                 Err(error) => {
                     Self::send_error(requests, error);
                     return;
                 }
-            };
-            self.partition_list_support
-                .insert(key.target_url.clone(), supports);
-            supports
+            }
         };
 
         let rpc_count = if supports_partition_list {
@@ -263,6 +294,7 @@ impl ShuffleConnectionBatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::passthrough_headers::set_passthrough_headers;
     use crate::{
         ChannelResolver, CoordinatorToWorkerMsg, DistributedExt, GetWorkerInfoRequest,
         GetWorkerInfoResponse, SetPlanRequest, WorkerChannel, WorkerToCoordinatorMsg,
@@ -283,8 +315,11 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let ctx = task_context(Arc::clone(&requests));
         let batcher = Arc::new(ShuffleConnectionBatcher::default());
-        let streams =
-            [7, 2, 9].map(|partition| batcher.execute(request(partition, Arc::clone(&ctx))));
+        let streams = [7, 2, 9].map(|partition| {
+            batcher
+                .execute(request(partition, Arc::clone(&ctx)))
+                .unwrap()
+        });
 
         let batches = futures::future::try_join_all(
             streams
@@ -305,8 +340,8 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let ctx = task_context(Arc::clone(&requests));
         let batcher = Arc::new(ShuffleConnectionBatcher::default());
-        let dropped = batcher.execute(request(2, Arc::clone(&ctx)));
-        let retained = batcher.execute(request(9, ctx));
+        let dropped = batcher.execute(request(2, Arc::clone(&ctx)))?;
+        let retained = batcher.execute(request(9, ctx))?;
         drop(dropped);
 
         let batches = retained.try_collect::<Vec<_>>().await?;
@@ -320,8 +355,11 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let ctx = task_context_with_support(Arc::clone(&requests), false);
         let batcher = Arc::new(ShuffleConnectionBatcher::default());
-        let streams =
-            [7, 2, 9].map(|partition| batcher.execute(request(partition, Arc::clone(&ctx))));
+        let streams = [7, 2, 9].map(|partition| {
+            batcher
+                .execute(request(partition, Arc::clone(&ctx)))
+                .unwrap()
+        });
 
         futures::future::try_join_all(
             streams
@@ -331,6 +369,55 @@ mod tests {
         .await?;
 
         assert_eq!(*requests.lock().unwrap(), vec![vec![2], vec![7], vec![9]]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn does_not_batch_requests_with_different_producer_heads() -> Result<()> {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let ctx = task_context(Arc::clone(&requests));
+        let batcher = Arc::new(ShuffleConnectionBatcher::default());
+        let mut first = request(2, Arc::clone(&ctx));
+        first.producer_head = ProducerHead::BroadcastExec {
+            output_partitions: 3,
+        };
+        let mut second = request(9, ctx);
+        second.producer_head = ProducerHead::BroadcastExec {
+            output_partitions: 4,
+        };
+
+        futures::future::try_join(
+            batcher.execute(first)?.try_collect::<Vec<_>>(),
+            batcher.execute(second)?.try_collect::<Vec<_>>(),
+        )
+        .await?;
+
+        let mut requests = requests.lock().unwrap().clone();
+        requests.sort_unstable();
+        assert_eq!(requests, vec![vec![2], vec![9]]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn does_not_batch_requests_with_different_passthrough_headers() -> Result<()> {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let first_ctx = task_context_with_header(Arc::clone(&requests), "first");
+        let second_ctx = task_context_with_header(Arc::clone(&requests), "second");
+        let batcher = Arc::new(ShuffleConnectionBatcher::default());
+
+        futures::future::try_join(
+            batcher
+                .execute(request(2, first_ctx))?
+                .try_collect::<Vec<_>>(),
+            batcher
+                .execute(request(9, second_ctx))?
+                .try_collect::<Vec<_>>(),
+        )
+        .await?;
+
+        let mut requests = requests.lock().unwrap().clone();
+        requests.sort_unstable();
+        assert_eq!(requests, vec![vec![2], vec![9]]);
         Ok(())
     }
 
@@ -346,6 +433,21 @@ mod tests {
             requests,
             supports_partition_list,
         });
+        SessionContext::new_with_config(config).task_ctx()
+    }
+
+    fn task_context_with_header(
+        requests: Arc<Mutex<Vec<Vec<usize>>>>,
+        value: &'static str,
+    ) -> Arc<TaskContext> {
+        let mut config =
+            SessionConfig::new().with_distributed_channel_resolver(RecordingResolver {
+                requests,
+                supports_partition_list: true,
+            });
+        let mut headers = HeaderMap::new();
+        headers.insert("x-shuffle-test", value.parse().unwrap());
+        set_passthrough_headers(&mut config, headers).unwrap();
         SessionContext::new_with_config(config).task_ctx()
     }
 
