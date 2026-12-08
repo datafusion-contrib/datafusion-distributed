@@ -416,6 +416,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_encoder_reuses_dictionary_across_partitions() -> Result<()> {
+        let mut builder = StringDictionaryBuilder::<Int32Type>::new();
+        builder.append("shared-a")?;
+        builder.append("shared-b")?;
+        let batch = RecordBatch::try_from_iter([("value", Arc::new(builder.finish()) as _)])?;
+        let fixture = Fixture::with_partitions(
+            batch.schema(),
+            vec![vec![batch.clone()], vec![batch]],
+            usize::MAX,
+        )
+        .await?;
+
+        let streams = (0..2)
+            .map(|partition| fixture.stream(partition))
+            .collect::<Result<Vec<_>>>()?;
+        let batches = futures::future::try_join_all(
+            streams
+                .into_iter()
+                .map(|stream| stream.try_collect::<Vec<_>>()),
+        )
+        .await?;
+
+        for partition in batches {
+            assert_eq!(partition.len(), 1);
+            assert_eq!(
+                array_value_to_string(partition[0].column(0), 0)?,
+                "shared-a"
+            );
+            assert_eq!(
+                array_value_to_string(partition[0].column(0), 1)?,
+                "shared-b"
+            );
+        }
+        assert_eq!(fixture.ctx.memory_pool().reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn shared_encoder_preserves_noncontiguous_request_order() -> Result<()> {
         let batches = [10, 20, 30]
             .into_iter()

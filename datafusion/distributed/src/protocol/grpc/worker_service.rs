@@ -219,12 +219,10 @@ impl pb::worker_service_server::WorkerService for Worker {
                         MessageHeader::RecordBatch => {
                             partitions.pop_front().map(|partition| partition as u64)
                         }
-                        // Resend mode emits dictionaries immediately before their record batch.
-                        // Route them to that partition only, so an idle sibling cannot retain
-                        // another partition's dictionary and stall shared backpressure.
-                        MessageHeader::DictionaryBatch => {
-                            partitions.front().map(|partition| *partition as u64)
-                        }
+                        // The encoder can reuse a dictionary previously emitted for another
+                        // partition. Keep every decoder's dictionary state in sync with the
+                        // shared encoder even when a later record batch emits no dictionary.
+                        MessageHeader::DictionaryBatch => Some(SHARED_FLIGHT_METADATA_PARTITION),
                         _ => Some(SHARED_FLIGHT_METADATA_PARTITION),
                     };
                     let partition = partition.ok_or_else(|| {
