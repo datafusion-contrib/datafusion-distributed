@@ -6,7 +6,7 @@ mod tests {
         parquet_layout::{Dictionary, ParquetLayout},
         register_tables, tpcds,
     };
-    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_context;
+    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
     use datafusion_distributed::{
         DefaultSessionBuilder, DistributedExec, DistributedExt, assert_snapshot, display_plan_ascii,
     };
@@ -12756,7 +12756,7 @@ mod tests {
 
         let query_sql = tpcds::get_query(query_id)?;
         // Make distributed localhost context to run queries
-        let d_ctx = start_in_memory_context(NUM_WORKERS, DefaultSessionBuilder).await;
+        let d_ctx = start_in_memory_cluster(NUM_WORKERS, DefaultSessionBuilder).await;
         d_ctx
             .state_ref()
             .write()

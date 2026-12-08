@@ -4,7 +4,7 @@ mod tests {
     use datafusion::common::Result;
     use datafusion::physical_plan::collect;
     use datafusion::prelude::{CsvReadOptions, SessionContext, col};
-    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_context;
+    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
     use datafusion_distributed::{
         DefaultSessionBuilder, DistributedExec, DistributedExt, assert_snapshot, display_plan_ascii,
     };
@@ -489,7 +489,7 @@ mod tests {
 
         async fn context(&self) -> Result<(SessionContext, PathBuf)> {
             let mut ctx =
-                start_in_memory_context(2, DefaultSessionBuilder)
+                start_in_memory_cluster(2, DefaultSessionBuilder)
                     .await
                     .with_distributed_file_scan_config_bytes_per_partition(1)?
                     .with_distributed_dynamic_bytes_per_partition(1)?

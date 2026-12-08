@@ -3,7 +3,7 @@ mod tests {
     use datafusion::common::Result;
     use datafusion::physical_plan::execute_stream;
     use datafusion::physical_plan::metrics::{Count, Metric, MetricValue, MetricsSet};
-    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_configured_in_memory_context;
+    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
     use datafusion_distributed::test_utils::parquet::register_parquet_tables;
     use datafusion_distributed::{
         DefaultSessionBuilder, DistributedExt, DistributedMetricsFormat,
@@ -29,7 +29,11 @@ mod tests {
                     .build())
             }
         });
-        let ctx = start_configured_in_memory_context(3, session_builder, |worker| worker).await;
+        let ctx = start_in_memory_cluster(3, session_builder)
+            .await
+            .with_distributed_file_scan_config_bytes_per_partition(1)?;
+        ctx.sql("SET datafusion.execution.target_partitions = 3")
+            .await?;
         register_parquet_tables(&ctx).await?;
 
         ctx.sql(r#"SELECT count(*), "RainToday" FROM weather GROUP BY "RainToday""#)
@@ -62,7 +66,11 @@ mod tests {
                     .build())
             }
         });
-        let ctx = start_configured_in_memory_context(3, session_builder, |worker| worker).await;
+        let ctx = start_in_memory_cluster(3, session_builder)
+            .await
+            .with_distributed_file_scan_config_bytes_per_partition(1)?;
+        ctx.sql("SET datafusion.execution.target_partitions = 3")
+            .await?;
         register_parquet_tables(&ctx).await?;
 
         let result = ctx
@@ -97,7 +105,11 @@ mod tests {
                     .build())
             }
         });
-        let ctx = start_configured_in_memory_context(3, session_builder, |worker| worker).await;
+        let ctx = start_in_memory_cluster(3, session_builder)
+            .await
+            .with_distributed_file_scan_config_bytes_per_partition(1)?;
+        ctx.sql("SET datafusion.execution.target_partitions = 3")
+            .await?;
         register_parquet_tables(&ctx).await?;
 
         let plan = ctx
@@ -138,7 +150,11 @@ mod tests {
                 })
                 .build())
         });
-        let ctx = start_configured_in_memory_context(3, session_builder, |worker| worker).await;
+        let ctx = start_in_memory_cluster(3, session_builder)
+            .await
+            .with_distributed_file_scan_config_bytes_per_partition(1)?;
+        ctx.sql("SET datafusion.execution.target_partitions = 3")
+            .await?;
         register_parquet_tables(&ctx).await?;
 
         let plan = ctx

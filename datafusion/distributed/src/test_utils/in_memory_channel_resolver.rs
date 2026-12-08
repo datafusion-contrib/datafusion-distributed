@@ -1,17 +1,20 @@
 use crate::{
     ChannelResolver, DefaultSessionBuilder, DistributedExt, MappedWorkerSessionBuilderExt,
-    SessionStateBuilderExt, Worker, WorkerChannel, WorkerResolver, WorkerSessionBuilder, grpc,
+    SessionStateBuilderExt, Worker, WorkerChannel, WorkerQueryContext, WorkerResolver,
+    WorkerSessionBuilder, grpc,
 };
 use async_trait::async_trait;
-use datafusion::common::DataFusionError;
-use datafusion::execution::SessionStateBuilder;
-use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion::common::{DataFusionError, exec_datafusion_err};
+use datafusion::execution::{SessionState, SessionStateBuilder};
+use datafusion::prelude::SessionContext;
 use hyper_util::rt::TokioIo;
+use std::sync::Arc;
 use tonic::transport::{Endpoint, Server};
 use url::Url;
 
 const DUMMY_URL: &str = "http://localhost:50051";
 const DUMMY_URL_PREFIX: &str = "http://url-";
+const MAX_HEADER_LIST_BYTES: u32 = 1024 * 1024;
 
 /// [ChannelResolver] implementation that returns gRPC clients backed by an in-memory
 /// tokio duplex rather than a TCP connection.
@@ -61,6 +64,7 @@ impl InMemoryChannelResolver {
         #[allow(clippy::disallowed_methods)]
         tokio::spawn(async move {
             Server::builder()
+                .http2_max_header_list_size(MAX_HEADER_LIST_BYTES)
                 .add_service(endpoint.into_worker_server())
                 .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server)))
                 .await
@@ -105,41 +109,101 @@ impl WorkerResolver for InMemoryWorkerResolver {
     }
 }
 
-/// Creates a distributed session context backed by a single in-memory worker service.
-/// The set of produced worker URLs is deterministic, taking the form http://worker-<i>.
-pub async fn start_in_memory_context(
-    num_workers: usize,
-    session_builder: impl WorkerSessionBuilder + Send + Sync + 'static,
-) -> SessionContext {
-    let channel_resolver = InMemoryChannelResolver::from_session_builder(session_builder);
-    let state = SessionStateBuilder::new()
-        .with_default_features()
-        .with_distributed_planner()
-        .with_distributed_worker_resolver(InMemoryWorkerResolver::new(num_workers))
-        .with_distributed_channel_resolver(channel_resolver)
-        .build();
-    SessionContext::from(state)
+struct SharedSessionBuilder<B>(Arc<B>);
+
+impl<B> Clone for SharedSessionBuilder<B> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
 }
 
-/// Creates a distributed session context backed by a configurable in-memory worker service.
-///
-/// Like [crate::test_utils::localhost::start_localhost_context], this uses tiny file-scan
-/// partitions so small test datasets still cross worker boundaries.
-pub async fn start_configured_in_memory_context(
+#[async_trait]
+impl<B: WorkerSessionBuilder + Send + Sync> WorkerSessionBuilder for SharedSessionBuilder<B> {
+    async fn build_session_state(
+        &self,
+        ctx: WorkerQueryContext,
+    ) -> Result<SessionState, DataFusionError> {
+        self.0.build_session_state(ctx).await
+    }
+}
+
+/// [ChannelResolver] backed by one in-memory `tokio::io::duplex` gRPC worker per URL index
+/// (`http://url-<i>`), avoiding both localhost TCP loopback contention and single-connection HTTP/2
+/// multiplexing contention across workers.
+#[derive(Clone)]
+struct InMemoryClusterChannelResolver {
+    channels: Arc<Vec<grpc::BoxCloneSyncChannel>>,
+}
+
+#[async_trait]
+impl ChannelResolver for InMemoryClusterChannelResolver {
+    async fn get_worker_client_for_url(
+        &self,
+        url: &Url,
+    ) -> Result<Box<dyn WorkerChannel>, DataFusionError> {
+        let idx = url
+            .host_str()
+            .and_then(|h| h.strip_prefix("url-"))
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or_else(|| exec_datafusion_err!("Invalid in-memory worker URL: {url}"))?;
+        let channel = self
+            .channels
+            .get(idx)
+            .ok_or_else(|| exec_datafusion_err!("In-memory worker index {idx} out of range"))?;
+        Ok(grpc::create_worker_client(channel.clone()))
+    }
+}
+
+/// Creates a distributed session context backed by `num_workers` independent in-memory worker
+/// services, each with its own `tokio::io::duplex` HTTP/2 connection. The set of produced worker
+/// URLs is deterministic, taking the form `http://url-<i>`.
+pub async fn start_in_memory_cluster(
     num_workers: usize,
     session_builder: impl WorkerSessionBuilder + Send + Sync + 'static,
-    configure_worker: impl Fn(Worker) -> Worker + Send + Sync + 'static,
 ) -> SessionContext {
-    let channel_resolver =
-        InMemoryChannelResolver::from_configured_worker(session_builder, configure_worker);
+    let mut channels = Vec::with_capacity(num_workers);
+    let mut servers = Vec::with_capacity(num_workers);
+
+    for i in 0..num_workers {
+        let (client, server) = tokio::io::duplex(1024 * 1024);
+        let mut client = Some(client);
+        let channel = Endpoint::try_from(format!("{DUMMY_URL_PREFIX}{i}"))
+            .expect("Invalid dummy URL for building an endpoint")
+            .connect_with_connector_lazy(tower::service_fn(move |_| {
+                let client = client.take().expect("Client taken twice");
+                async move { Ok::<_, std::io::Error>(TokioIo::new(client)) }
+            }));
+        channels.push(grpc::BoxCloneSyncChannel::new(channel));
+        servers.push(server);
+    }
+
+    let resolver = InMemoryClusterChannelResolver {
+        channels: Arc::new(channels),
+    };
+    let shared_builder = SharedSessionBuilder(Arc::new(session_builder));
+
+    for server in servers {
+        let resolver_clone = resolver.clone();
+        let builder = shared_builder.clone();
+        let endpoint = Worker::from_session_builder(builder.map(move |builder| {
+            let resolver = resolver_clone.clone();
+            Ok(builder.with_distributed_channel_resolver(resolver).build())
+        }));
+        #[allow(clippy::disallowed_methods)]
+        tokio::spawn(async move {
+            Server::builder()
+                .http2_max_header_list_size(MAX_HEADER_LIST_BYTES)
+                .add_service(endpoint.into_worker_server())
+                .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server)))
+                .await
+        });
+    }
+
     let state = SessionStateBuilder::new()
         .with_default_features()
-        .with_config(SessionConfig::new().with_target_partitions(num_workers))
         .with_distributed_planner()
         .with_distributed_worker_resolver(InMemoryWorkerResolver::new(num_workers))
-        .with_distributed_channel_resolver(channel_resolver)
-        .with_distributed_file_scan_config_bytes_per_partition(1)
-        .unwrap()
+        .with_distributed_channel_resolver(resolver)
         .build();
     SessionContext::from(state)
 }
