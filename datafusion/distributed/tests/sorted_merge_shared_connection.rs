@@ -28,13 +28,16 @@ mod tests {
             let options = state.config_mut().options_mut();
             options.execution.target_partitions = 4;
             options.execution.batch_size = ConfigNonZeroUsize::try_new(32)?;
+            // Split the small file so each task sorts several partitions.
+            options.optimizer.repartition_file_min_size = 0;
         }
         // Any single message exceeds this budget, so a connection buffers one message at a time.
         let ctx = ctx.with_distributed_worker_connection_buffer_budget_bytes(128)?;
 
         let ids = Int32Array::from_iter_values((0..4096).rev());
         let batch = RecordBatch::try_from_iter([("id", Arc::new(ids) as _)])?;
-        let file = register_temp_parquet_table("unsorted", batch.schema(), vec![batch], &ctx).await?;
+        let file =
+            register_temp_parquet_table("unsorted", batch.schema(), vec![batch], &ctx).await?;
 
         let plan = ctx
             .sql("SELECT id FROM unsorted ORDER BY id")
@@ -45,7 +48,18 @@ mod tests {
         insta::with_settings!({
             filters => [(r"[^ \[\],]*unsorted_[^ /\\:]+\.parquet", "unsorted.parquet")],
         }, {
-            assert_snapshot!(display, @"");
+            assert_snapshot!(display, @"
+            ┌───── DistributedExec
+            │ SortPreservingMergeExec: [id@0 ASC NULLS LAST]
+            │   [Stage 1] => NetworkCoalesceExec: output_partitions=8, input_tasks=2
+            └──────────────────────────────────────────────────
+              ┌───── Stage 1 ── tasks=2, partitions=8
+              │ SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[true]
+              │   DistributedLeafExec:
+              │     t0: DataSourceExec: file_groups={4 groups: [[unsorted.parquet:<int>..<int>], [unsorted.parquet:<int>..<int>], [unsorted.parquet:<int>..<int>], [unsorted.parquet:<int>..<int>]]}, projection=[id], file_type=parquet, sort_order_for_reorder=[id@0 ASC NULLS LAST]
+              │     t1: DataSourceExec: file_groups={4 groups: [[unsorted.parquet:<int>..<int>], [unsorted.parquet:<int>..<int>], [unsorted.parquet:<int>..<int>], [unsorted.parquet:<int>..<int>]]}, projection=[id], file_type=parquet, sort_order_for_reorder=[id@0 ASC NULLS LAST]
+              └──────────────────────────────────────────────────
+            ");
         });
 
         let result =
@@ -54,7 +68,13 @@ mod tests {
         let batches = result.expect("sorted partitions sharing a connection must not deadlock")?;
         let ids: Vec<i32> = batches
             .iter()
-            .flat_map(|batch| batch.column(0).as_primitive::<Int32Type>().values().to_vec())
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .to_vec()
+            })
             .collect();
         assert_eq!(ids, (0..4096).collect::<Vec<_>>());
         Ok(())
