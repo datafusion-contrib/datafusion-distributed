@@ -1,7 +1,7 @@
 use crate::distributed_planner::ProducerHead;
 use crate::passthrough_headers::get_passthrough_headers;
 use crate::{
-    ExecuteTaskRequest, GetWorkerInfoRequest, LocalWorkerContext, TaskKey,
+    ChannelResolver, ExecuteTaskRequest, GetWorkerInfoRequest, LocalWorkerContext, TaskKey,
     get_distributed_channel_resolver,
 };
 use dashmap::DashMap;
@@ -28,6 +28,8 @@ struct BatchKey {
     consumer_task_count: usize,
     producer_head: ProducerHeadKey,
     passthrough_headers: Vec<(String, Vec<u8>)>,
+    channel_resolver_id: usize,
+    memory_pool_id: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -48,6 +50,7 @@ struct PendingRequest {
     metrics: ExecutionPlanMetricsSet,
     ctx: Arc<TaskContext>,
     headers: HeaderMap,
+    channel_resolver: Option<Arc<dyn ChannelResolver + Send + Sync>>,
     result_tx: oneshot::Sender<StreamResult>,
 }
 
@@ -99,12 +102,22 @@ impl ShuffleConnectionBatcher {
                 preserve_order: *preserve_order,
             },
         };
+        let is_local =
+            LocalWorkerContext::from_ctx(&ctx).is_some_and(|local| local.self_url == target_url);
+        let channel_resolver = (!is_local).then(|| get_distributed_channel_resolver(&ctx));
+        let channel_resolver_id = channel_resolver
+            .as_ref()
+            .map_or(0, |resolver| Arc::as_ptr(resolver) as *const () as usize);
+        let memory_pool = ctx.memory_pool();
+        let memory_pool_id = Arc::as_ptr(memory_pool) as *const () as usize;
         let key = BatchKey {
             target_url,
             task_key,
             consumer_task_count,
             producer_head: producer_head_key,
             passthrough_headers,
+            channel_resolver_id,
+            memory_pool_id,
         };
         let (result_tx, result_rx) = oneshot::channel();
         let request = PendingRequest {
@@ -113,6 +126,7 @@ impl ShuffleConnectionBatcher {
             metrics,
             ctx,
             headers,
+            channel_resolver,
             result_tx,
         };
 
@@ -179,14 +193,12 @@ impl ShuffleConnectionBatcher {
         let headers = first.headers.clone();
         let target_partitions = requests.iter().map(|request| request.partition).collect();
 
-        let is_local = LocalWorkerContext::from_ctx(&ctx)
-            .is_some_and(|local| local.self_url == key.target_url);
-        let client = match LocalWorkerContext::from_ctx(&ctx) {
-            Some(local) if is_local => Ok(local.to_worker_channel()),
-            _ => {
-                let resolver = get_distributed_channel_resolver(ctx.as_ref());
-                resolver.get_worker_client_for_url(&key.target_url).await
-            }
+        let is_local = first.channel_resolver.is_none();
+        let client = match &first.channel_resolver {
+            None => Ok(LocalWorkerContext::from_ctx(&ctx)
+                .expect("local requests have a local worker context")
+                .to_worker_channel()),
+            Some(resolver) => resolver.get_worker_client_for_url(&key.target_url).await,
         };
         let mut client = match client {
             Ok(client) => client,
@@ -403,6 +415,29 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let first_ctx = task_context_with_header(Arc::clone(&requests), "first");
         let second_ctx = task_context_with_header(Arc::clone(&requests), "second");
+        let batcher = Arc::new(ShuffleConnectionBatcher::default());
+
+        futures::future::try_join(
+            batcher
+                .execute(request(2, first_ctx))?
+                .try_collect::<Vec<_>>(),
+            batcher
+                .execute(request(9, second_ctx))?
+                .try_collect::<Vec<_>>(),
+        )
+        .await?;
+
+        let mut requests = requests.lock().unwrap().clone();
+        requests.sort_unstable();
+        assert_eq!(requests, vec![vec![2], vec![9]]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn does_not_batch_requests_from_different_task_contexts() -> Result<()> {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let first_ctx = task_context(Arc::clone(&requests));
+        let second_ctx = task_context(Arc::clone(&requests));
         let batcher = Arc::new(ShuffleConnectionBatcher::default());
 
         futures::future::try_join(
