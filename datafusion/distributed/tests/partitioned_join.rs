@@ -16,11 +16,11 @@ mod tests {
         physical_plan::collect,
         prelude::{SessionContext, col},
     };
+    use datafusion_distributed::test_utils::testdata_path;
     use datafusion_distributed::{
         DefaultSessionBuilder, DistributedExt, assert_snapshot, display_plan_ascii,
         test_utils::{localhost::start_localhost_context, routing::UrlEmitterRouteTaskHandler},
     };
-    use datafusion_distributed::test_utils::testdata_path;
     use std::sync::Arc;
     use test_case::test_case;
 
