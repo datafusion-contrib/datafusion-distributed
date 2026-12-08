@@ -358,7 +358,7 @@ impl ExecutionPlan for NetworkShuffleExec {
                 streams
             } else {
                 // TwoPhase: each consumer task reads from exactly one producer task.
-                let stream = self.worker_connections.execute(
+                let stream = self.worker_connections.execute_two_phase(
                     remote_stage,
                     partition, // in two-step mode, partition==input_task_index.
                     PartitionMapping {
@@ -366,6 +366,7 @@ impl ExecutionPlan for NetworkShuffleExec {
                         target_partition: task_index,
                         consumer_partition: partition,
                     },
+                    task_context.task_count,
                     self.producer_head(task_context.task_count)?,
                     &context,
                 )?;

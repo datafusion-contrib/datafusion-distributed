@@ -234,6 +234,10 @@ pub struct ExecuteTaskRequest {
     /// The end of the partition range of the specified task that is going to be executed.
     #[prost(uint64, tag = "3")]
     pub target_partition_end: u64,
+    /// Non-contiguous partitions to execute. When empty, target_partition_start and
+    /// target_partition_end are used for compatibility with older clients.
+    #[prost(uint64, repeated, tag = "4")]
+    pub target_partitions: ::prost::alloc::vec::Vec<u64>,
     /// The head node the requested task should have. Depending on the network boundary executing
     /// the task, the head node should be prepared differently, for example:
     ///

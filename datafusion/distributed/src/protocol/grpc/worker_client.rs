@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::instant::Instant;
 use datafusion::common::runtime::SpawnedTask;
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, HashMap, Result, exec_err};
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::physical_expr_common::metrics::{Count, Label, MetricBuilder, MetricValue, Time};
@@ -180,11 +180,23 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
 
         let mut metadata = MetadataMap::from_headers(headers);
         set_task_key_headers(&mut metadata, &request.task_key);
-        let target_partition_range = request.target_partition_start..request.target_partition_end;
+        let target_partitions = request.target_partitions;
+        let legacy_partition_range = target_partitions
+            .iter()
+            .min()
+            .zip(target_partitions.iter().max())
+            .map(|(start, end)| (*start as u64, end.saturating_add(1) as u64))
+            .unwrap_or_default();
         let request = pb::ExecuteTaskRequest {
             task_key: Some(encode_task_key(request.task_key)),
-            target_partition_start: request.target_partition_start as u64,
-            target_partition_end: request.target_partition_end as u64,
+            // Older workers ignore `target_partitions`. Keep a bounding legacy range so a
+            // mixed-version deployment cannot silently return empty shuffle input.
+            target_partition_start: legacy_partition_range.0,
+            target_partition_end: legacy_partition_range.1,
+            target_partitions: target_partitions
+                .iter()
+                .map(|partition| *partition as u64)
+                .collect(),
             producer_head: Some(encode_producer_head(request.producer_head, ctx)?),
         };
 
@@ -194,9 +206,17 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         // the demux task and starve all sibling partitions even though they have capacity,
         // which deadlocks queries with cross-partition dependencies.
         // Total memory is bounded globally below via `mem_available_notify`.
-        let mut per_partition_tx = Vec::with_capacity(target_partition_range.len());
-        let mut per_partition_rx = Vec::with_capacity(target_partition_range.len());
-        for _partition in target_partition_range.clone() {
+        let partition_to_sender = target_partitions
+            .iter()
+            .enumerate()
+            .map(|(index, partition)| (*partition, index))
+            .collect::<HashMap<_, _>>();
+        if partition_to_sender.len() != target_partitions.len() {
+            return exec_err!("ExecuteTaskRequest contains duplicate target partitions");
+        }
+        let mut per_partition_tx = Vec::with_capacity(target_partitions.len());
+        let mut per_partition_rx = Vec::with_capacity(target_partitions.len());
+        for _partition in &target_partitions {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<WorkerMsg>();
             per_partition_tx.push(tx);
             per_partition_rx.push(rx);
@@ -217,7 +237,7 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         let request_for_task = request.clone();
         let metadata_for_task = metadata.clone();
 
-        // This task will pull data from all the partitions in `target_partition_range`, and will
+        // This task will pull data from all the requested partitions, and will
         // fan them out to the appropriate `per_partition_rx` based on the "partition" declared
         // in each individual record batch flight metadata.
         let task = SpawnedTask::spawn(async move {
@@ -295,19 +315,16 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 }
 
                 let partition = flight_metadata.partition as usize;
-                // the `per_partition_tx` variable is using a normal `Vec` for storing the
-                // channel transmitters, so we need to subtract the `target_partition_range.start`
-                // to the `partition` in order to offset it to the appropriate index.
-                let Some(sender_i) = partition.checked_sub(target_partition_range.start) else {
+                let Some(sender_i) = partition_to_sender.get(&partition).copied() else {
                     let msg = format!(
-                        "Received partition {partition} in Flight metadata, but available partitions are {target_partition_range:?}"
+                        "Received partition {partition} in Flight metadata, but requested partitions are {target_partitions:?}"
                     );
                     return fanout(&per_partition_tx, Status::internal(msg));
                 };
 
                 let Some(o_tx) = per_partition_tx.get(sender_i) else {
                     let msg = format!(
-                        "Received partition {partition} in Flight metadata, but available partitions are {target_partition_range:?}"
+                        "Received partition {partition} in Flight metadata, but requested partitions are {target_partitions:?}"
                     );
                     return fanout(&per_partition_tx, Status::internal(msg));
                 };

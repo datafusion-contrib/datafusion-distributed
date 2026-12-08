@@ -146,7 +146,7 @@ impl pb::worker_service_server::WorkerService for Worker {
         let (metadata, _ext, body) = request.into_parts();
         let request = decode_execute_task_request(body).await?;
         check_task_key_headers(&metadata, &request.task_key)?;
-        let partition_range = request.target_partition_start..request.target_partition_end;
+        let target_partitions = request.target_partitions.clone();
 
         let (arrow_streams, task_ctx) = self
             .execute_task(request)
@@ -165,7 +165,7 @@ impl pb::worker_service_server::WorkerService for Worker {
             )))?,
         };
         let mut flight_streams = Vec::with_capacity(arrow_streams.len());
-        for (partition, arrow_stream) in partition_range.zip(arrow_streams) {
+        for (partition, arrow_stream) in target_partitions.into_iter().zip(arrow_streams) {
             let flight_stream =
                 build_flight_data_stream(arrow_stream, compression)?.map(move |msg| {
                     // For each FlightData produced by this stream, mark it with the appropriate
@@ -261,10 +261,20 @@ fn decode_set_plan_request(request: pb::SetPlanRequest) -> Result<SetPlanRequest
 async fn decode_execute_task_request(
     request: pb::ExecuteTaskRequest,
 ) -> Result<ExecuteTaskRequest, Status> {
+    let target_partitions = if request.target_partitions.is_empty() {
+        (request.target_partition_start..request.target_partition_end)
+            .map(|partition| partition as usize)
+            .collect()
+    } else {
+        request
+            .target_partitions
+            .into_iter()
+            .map(|partition| partition as usize)
+            .collect()
+    };
     Ok(ExecuteTaskRequest {
         task_key: decode_task_key(request.task_key.ok_or_else(missing("task_key"))?)?,
-        target_partition_start: request.target_partition_start as usize,
-        target_partition_end: request.target_partition_end as usize,
+        target_partitions,
         producer_head: decode_producer_head(
             request.producer_head.ok_or_else(missing("producer_head"))?,
         ),

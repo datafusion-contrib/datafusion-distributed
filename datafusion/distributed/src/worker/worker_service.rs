@@ -1,5 +1,5 @@
 use crate::protocol::LocalWorkerContext;
-use crate::worker::{SingleWriteMultiRead, WorkerSessionBuilder};
+use crate::worker::{ShuffleConnectionBatcher, SingleWriteMultiRead, WorkerSessionBuilder};
 use crate::{DefaultSessionBuilder, TaskData, TaskKey};
 use datafusion::common::DataFusionError;
 use datafusion::execution::runtime_env::RuntimeEnv;
@@ -23,6 +23,7 @@ pub struct Worker {
     /// the stored task resources; time-to-idle eviction provides fallback cleanup for entries
     /// left by abandoned setup requests.
     pub(crate) task_data_entries: Arc<TaskDataEntries>,
+    pub(crate) shuffle_connection_batcher: Arc<ShuffleConnectionBatcher>,
     pub(super) session_builder: Arc<dyn WorkerSessionBuilder + Send + Sync>,
     pub(crate) max_message_size: Option<usize>,
     pub(super) version: Cow<'static, str>,
@@ -36,6 +37,7 @@ impl Default for Worker {
         Self {
             runtime: Arc::new(RuntimeEnv::default()),
             task_data_entries: Arc::new(cache),
+            shuffle_connection_batcher: Arc::new(ShuffleConnectionBatcher::default()),
             session_builder: Arc::new(DefaultSessionBuilder),
             max_message_size: Some(usize::MAX),
             version: Cow::Borrowed(""),

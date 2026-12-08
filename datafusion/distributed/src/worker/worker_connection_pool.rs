@@ -2,6 +2,7 @@ use crate::common::on_drop_stream;
 use crate::distributed_planner::ProducerHead;
 use crate::passthrough_headers::get_passthrough_headers;
 use crate::stage::RemoteStage;
+use crate::worker::ShuffleConnectionRequest;
 use crate::{ExecuteTaskRequest, LocalWorkerContext, TaskKey, get_distributed_channel_resolver};
 use dashmap::DashMap;
 use datafusion::arrow::array::RecordBatch;
@@ -110,6 +111,7 @@ impl WorkerConnectionPool {
         };
 
         let entry = worker_connection.entry(target_partition_range.clone());
+        let requested_partitions = target_partition_range.clone().collect();
 
         let group = entry.or_insert_with(|| {
             let slots: Vec<_> = target_partition_range
@@ -129,8 +131,7 @@ impl WorkerConnectionPool {
             let streams_task = SpawnedTask::spawn(async move {
                 let request = ExecuteTaskRequest {
                     task_key,
-                    target_partition_start: target_partition_range.start,
-                    target_partition_end: target_partition_range.end,
+                    target_partitions: requested_partitions,
                     producer_head,
                 };
                 let mut client = match LocalWorkerContext::from_ctx(&ctx) {
@@ -218,6 +219,49 @@ impl WorkerConnectionPool {
             drop(stream);
         })
         .boxed())
+    }
+
+    pub(crate) fn execute_two_phase(
+        &self,
+        input_stage: &RemoteStage,
+        target_task: usize,
+        mapping: PartitionMapping,
+        consumer_task_count: usize,
+        producer_head: ProducerHead,
+        ctx: &Arc<TaskContext>,
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+        let Some(local_worker) = LocalWorkerContext::from_ctx(ctx) else {
+            return self.execute(input_stage, target_task, mapping, producer_head, ctx);
+        };
+        let Some(target_url) = input_stage.workers.get(target_task).cloned() else {
+            internal_err!("input_stage.workers[{target_task}] out of range.")?
+        };
+        let task_key = TaskKey {
+            query_id: input_stage.query_id,
+            stage_id: input_stage.num,
+            task_number: target_task,
+        };
+        let bdr = || MetricBuilder::new(&self.metrics);
+        let output_bytes = bdr().output_bytes(mapping.consumer_partition);
+        let output_rows = bdr().output_rows(mapping.consumer_partition);
+        let stream = local_worker
+            .local_worker
+            .shuffle_connection_batcher
+            .execute(ShuffleConnectionRequest {
+                target_url,
+                task_key,
+                consumer_task_count,
+                partition: mapping.target_partition,
+                producer_head,
+                metrics: self.metrics.clone(),
+                ctx: Arc::clone(ctx),
+            });
+        Ok(stream
+            .inspect_ok(move |batch| {
+                output_bytes.add(logical_record_batch_size(batch));
+                output_rows.add(batch.num_rows());
+            })
+            .boxed())
     }
 }
 

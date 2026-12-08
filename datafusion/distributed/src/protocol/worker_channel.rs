@@ -214,10 +214,10 @@ pub struct LoadInfo {
 pub struct ExecuteTaskRequest {
     /// The unique identifier of the task that is going to get executed.
     pub task_key: TaskKey,
-    /// The start of the partition range of the specified task that is going to be executed.
-    pub target_partition_start: usize,
-    /// The end of the partition range of the specified task that is going to be executed.
-    pub target_partition_end: usize,
+    /// The output partitions of the specified task that are going to be executed.
+    ///
+    /// The order is preserved in the streams returned by [WorkerChannel::execute_task].
+    pub target_partitions: Vec<usize>,
     /// The head node the requested task should have. Depending on the network boundary executing
     /// the task, the head node should be prepared differently, for example:
     /// - A RepartitionExecHead implies a RepartitionExec at the head of the task.

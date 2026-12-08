@@ -1,0 +1,357 @@
+use crate::distributed_planner::ProducerHead;
+use crate::passthrough_headers::get_passthrough_headers;
+use crate::{ExecuteTaskRequest, LocalWorkerContext, TaskKey, get_distributed_channel_resolver};
+use dashmap::DashMap;
+use datafusion::arrow::array::RecordBatch;
+use datafusion::common::{DataFusionError, Result, internal_datafusion_err};
+use datafusion::execution::TaskContext;
+use datafusion::physical_expr_common::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
+use futures::stream::BoxStream;
+use futures::{StreamExt, TryFutureExt};
+use http::HeaderMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::oneshot;
+use url::Url;
+
+const BATCH_WINDOW: Duration = Duration::from_millis(1);
+
+type StreamResult = Result<BoxStream<'static, Result<RecordBatch>>, Arc<DataFusionError>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BatchKey {
+    target_url: Url,
+    task_key: TaskKey,
+    consumer_task_count: usize,
+}
+
+struct PendingRequest {
+    partition: usize,
+    producer_head: ProducerHead,
+    metrics: ExecutionPlanMetricsSet,
+    ctx: Arc<TaskContext>,
+    result_tx: oneshot::Sender<StreamResult>,
+}
+
+pub(crate) struct ShuffleConnectionRequest {
+    pub(crate) target_url: Url,
+    pub(crate) task_key: TaskKey,
+    pub(crate) consumer_task_count: usize,
+    pub(crate) partition: usize,
+    pub(crate) producer_head: ProducerHead,
+    pub(crate) metrics: ExecutionPlanMetricsSet,
+    pub(crate) ctx: Arc<TaskContext>,
+}
+
+#[derive(Default)]
+pub(crate) struct ShuffleConnectionBatcher {
+    pending: DashMap<BatchKey, Arc<Mutex<Vec<PendingRequest>>>>,
+}
+
+impl ShuffleConnectionBatcher {
+    pub(crate) fn execute(
+        self: &Arc<Self>,
+        request: ShuffleConnectionRequest,
+    ) -> BoxStream<'static, Result<RecordBatch>> {
+        let ShuffleConnectionRequest {
+            target_url,
+            task_key,
+            consumer_task_count,
+            partition,
+            producer_head,
+            metrics,
+            ctx,
+        } = request;
+        let key = BatchKey {
+            target_url,
+            task_key,
+            consumer_task_count,
+        };
+        let (result_tx, result_rx) = oneshot::channel();
+        let request = PendingRequest {
+            partition,
+            producer_head,
+            metrics,
+            ctx,
+            result_tx,
+        };
+
+        let pending = self.pending.entry(key.clone()).or_default();
+        let should_flush = {
+            let mut pending = pending.lock().unwrap();
+            let should_flush = pending.is_empty();
+            pending.push(request);
+            should_flush
+        };
+        drop(pending);
+
+        if should_flush {
+            let batcher = Arc::clone(self);
+            // The batcher owns the flush via `batcher`, so dropping the caller must not
+            // cancel delivery for the other requests in the same batch.
+            #[expect(clippy::disallowed_methods)]
+            tokio::spawn(async move {
+                tokio::time::sleep(BATCH_WINDOW).await;
+                batcher.flush(key).await;
+            });
+        }
+
+        async move {
+            result_rx.await.map_err(|_| {
+                Arc::new(internal_datafusion_err!(
+                    "two-phase shuffle connection batch was canceled"
+                ))
+            })?
+        }
+        .map_err(DataFusionError::Shared)
+        .try_flatten_stream()
+        .boxed()
+    }
+
+    async fn flush(&self, key: BatchKey) {
+        let Some((_, pending)) = self.pending.remove(&key) else {
+            return;
+        };
+        let mut requests = std::mem::take(&mut *pending.lock().unwrap());
+        requests.retain(|request| !request.result_tx.is_closed());
+        if requests.is_empty() {
+            return;
+        }
+        requests.sort_unstable_by_key(|request| request.partition);
+
+        if requests
+            .windows(2)
+            .any(|pair| pair[0].partition == pair[1].partition)
+        {
+            Self::send_error(
+                requests,
+                internal_datafusion_err!(
+                    "two-phase shuffle partition was requested more than once on one worker"
+                ),
+            );
+            return;
+        }
+
+        let first = &requests[0];
+        let ctx = Arc::clone(&first.ctx);
+        let metrics = first.metrics.clone();
+        let producer_head = first.producer_head.clone();
+        MetricBuilder::new(&metrics)
+            .global_counter("two_phase_shuffle_rpc_count")
+            .add(1);
+        MetricBuilder::new(&metrics)
+            .global_counter("two_phase_shuffle_partitions_requested")
+            .add(requests.len());
+        let headers: HeaderMap = get_passthrough_headers(ctx.session_config());
+        let target_partitions = requests.iter().map(|request| request.partition).collect();
+
+        let client = match LocalWorkerContext::from_ctx(&ctx) {
+            Some(local) if local.self_url == key.target_url => Ok(local.to_worker_channel()),
+            _ => {
+                let resolver = get_distributed_channel_resolver(ctx.as_ref());
+                resolver.get_worker_client_for_url(&key.target_url).await
+            }
+        };
+        let mut client = match client {
+            Ok(client) => client,
+            Err(error) => {
+                Self::send_error(requests, error);
+                return;
+            }
+        };
+        let streams = client
+            .execute_task(
+                headers,
+                ExecuteTaskRequest {
+                    task_key: key.task_key,
+                    target_partitions,
+                    producer_head,
+                },
+                metrics,
+                &ctx,
+            )
+            .await;
+
+        let streams = match streams {
+            Ok(streams) => streams,
+            Err(error) => {
+                Self::send_error(requests, error);
+                return;
+            }
+        };
+        if streams.len() != requests.len() {
+            Self::send_error(
+                requests,
+                internal_datafusion_err!(
+                    "Worker returned {} streams for a two-phase shuffle batch",
+                    streams.len()
+                ),
+            );
+            return;
+        }
+        for (request, stream) in requests.into_iter().zip(streams) {
+            let _ = request.result_tx.send(Ok(stream));
+        }
+    }
+
+    fn send_error(requests: Vec<PendingRequest>, error: DataFusionError) {
+        let error = Arc::new(error);
+        for request in requests {
+            let _ = request.result_tx.send(Err(Arc::clone(&error)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ChannelResolver, CoordinatorToWorkerMsg, DistributedExt, GetWorkerInfoRequest,
+        GetWorkerInfoResponse, SetPlanRequest, WorkerChannel, WorkerToCoordinatorMsg,
+    };
+    use async_trait::async_trait;
+    use datafusion::arrow::array::{Array, Int32Array};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::exec_err;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use futures::stream::{self, BoxStream};
+    use futures::{StreamExt, TryStreamExt};
+    use http::HeaderMap;
+    use std::sync::Mutex;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn batches_non_contiguous_partitions_into_one_request() -> Result<()> {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let ctx = task_context(Arc::clone(&requests));
+        let batcher = Arc::new(ShuffleConnectionBatcher::default());
+        let streams =
+            [7, 2, 9].map(|partition| batcher.execute(request(partition, Arc::clone(&ctx))));
+
+        let batches = futures::future::try_join_all(
+            streams
+                .into_iter()
+                .map(|stream| stream.try_collect::<Vec<_>>()),
+        )
+        .await?;
+
+        assert_eq!(*requests.lock().unwrap(), vec![vec![2, 7, 9]]);
+        for (partition, batches) in [7, 2, 9].into_iter().zip(batches) {
+            assert_eq!(batch_value(&batches[0]), partition);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skips_partition_dropped_before_batch_dispatch() -> Result<()> {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let ctx = task_context(Arc::clone(&requests));
+        let batcher = Arc::new(ShuffleConnectionBatcher::default());
+        let dropped = batcher.execute(request(2, Arc::clone(&ctx)));
+        let retained = batcher.execute(request(9, ctx));
+        drop(dropped);
+
+        let batches = retained.try_collect::<Vec<_>>().await?;
+        assert_eq!(*requests.lock().unwrap(), vec![vec![9]]);
+        assert_eq!(batch_value(&batches[0]), 9);
+        Ok(())
+    }
+
+    fn task_context(requests: Arc<Mutex<Vec<Vec<usize>>>>) -> Arc<TaskContext> {
+        let config =
+            SessionConfig::new().with_distributed_channel_resolver(RecordingResolver { requests });
+        SessionContext::new_with_config(config).task_ctx()
+    }
+
+    fn task_key() -> TaskKey {
+        TaskKey {
+            query_id: Uuid::nil(),
+            stage_id: 1,
+            task_number: 3,
+        }
+    }
+
+    fn request(partition: i32, ctx: Arc<TaskContext>) -> ShuffleConnectionRequest {
+        ShuffleConnectionRequest {
+            target_url: Url::parse("http://worker.example").unwrap(),
+            task_key: task_key(),
+            consumer_task_count: 400,
+            partition: partition as usize,
+            producer_head: ProducerHead::None,
+            metrics: ExecutionPlanMetricsSet::default(),
+            ctx,
+        }
+    }
+
+    fn batch_value(batch: &RecordBatch) -> i32 {
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .value(0)
+    }
+
+    #[derive(Clone)]
+    struct RecordingResolver {
+        requests: Arc<Mutex<Vec<Vec<usize>>>>,
+    }
+
+    #[async_trait]
+    impl ChannelResolver for RecordingResolver {
+        async fn get_worker_client_for_url(&self, _url: &Url) -> Result<Box<dyn WorkerChannel>> {
+            Ok(Box::new(RecordingChannel {
+                requests: Arc::clone(&self.requests),
+            }))
+        }
+    }
+
+    struct RecordingChannel {
+        requests: Arc<Mutex<Vec<Vec<usize>>>>,
+    }
+
+    #[async_trait]
+    impl WorkerChannel for RecordingChannel {
+        async fn coordinator_channel(
+            &mut self,
+            _headers: HeaderMap,
+            _request: SetPlanRequest,
+            _messages: BoxStream<'static, CoordinatorToWorkerMsg>,
+            _metrics: ExecutionPlanMetricsSet,
+            _ctx: &Arc<TaskContext>,
+        ) -> Result<BoxStream<'static, Result<WorkerToCoordinatorMsg>>> {
+            exec_err!("not used by this test")
+        }
+
+        async fn execute_task(
+            &mut self,
+            _headers: HeaderMap,
+            request: ExecuteTaskRequest,
+            _metrics: ExecutionPlanMetricsSet,
+            _ctx: &Arc<TaskContext>,
+        ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(request.target_partitions.clone());
+            request
+                .target_partitions
+                .into_iter()
+                .map(|partition| {
+                    let batch = RecordBatch::try_from_iter([(
+                        "partition",
+                        Arc::new(Int32Array::from(vec![partition as i32])) as Arc<dyn Array>,
+                    )])?;
+                    Ok(stream::once(async move { Ok(batch) }).boxed())
+                })
+                .collect()
+        }
+
+        async fn get_worker_info(
+            &mut self,
+            _request: GetWorkerInfoRequest,
+        ) -> Result<GetWorkerInfoResponse> {
+            exec_err!("not used by this test")
+        }
+    }
+}

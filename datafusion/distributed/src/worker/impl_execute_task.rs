@@ -42,9 +42,8 @@ impl Worker {
 
         // Execute all the requested partitions at once, and collect all the streams so that they
         // can be merged into a single one at the end of this function.
-        let n_streams = request.target_partition_end - request.target_partition_start;
-        let mut streams = Vec::with_capacity(n_streams);
-        for partition in request.target_partition_start..request.target_partition_end {
+        let mut streams = Vec::with_capacity(request.target_partitions.len());
+        for partition in request.target_partitions {
             if partition >= partition_count {
                 return exec_err!(
                     "partition {partition} not available. The head plan {plan_name} of the stage just has {partition_count} partitions"

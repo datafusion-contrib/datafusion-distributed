@@ -191,6 +191,9 @@ message ExecuteTaskRequest {
   uint64 target_partition_start = 2;
   // The end of the partition range of the specified task that is going to be executed.
   uint64 target_partition_end = 3;
+  // Non-contiguous partitions to execute. When empty, target_partition_start and
+  // target_partition_end are used for compatibility with older clients.
+  repeated uint64 target_partitions = 4;
 
   // The head node the requested task should have. Depending on the network boundary executing
   // the task, the head node should be prepared differently, for example:
