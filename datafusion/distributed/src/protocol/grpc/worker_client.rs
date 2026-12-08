@@ -411,6 +411,7 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
             .into_inner();
         Ok(GetWorkerInfoResponse {
             version: response.version,
+            supports_partition_list: response.supports_partition_list,
         })
     }
 }

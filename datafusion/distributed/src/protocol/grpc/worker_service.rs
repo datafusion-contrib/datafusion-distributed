@@ -199,6 +199,7 @@ impl pb::worker_service_server::WorkerService for Worker {
     ) -> Result<Response<pb::GetWorkerInfoResponse>, Status> {
         Ok(Response::new(pb::GetWorkerInfoResponse {
             version: self.version().to_string(),
+            supports_partition_list: true,
         }))
     }
 }
@@ -535,6 +536,7 @@ fn check_task_key_headers(metadata: &MetadataMap, task_key: &TaskKey) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::serialize_uuid;
     use datafusion::physical_expr::expressions::lit;
     use datafusion::prelude::SessionContext;
 
@@ -584,5 +586,26 @@ mod tests {
         assert!(check(&[key.query_id]).is_ok());
         assert!(check(&[uuid::Uuid::new_v4()]).is_err());
         assert!(check(&[key.query_id, key.query_id]).is_err());
+    }
+
+    #[tokio::test]
+    async fn execute_task_decodes_legacy_partition_range() {
+        let decoded = decode_execute_task_request(pb::ExecuteTaskRequest {
+            task_key: Some(pb::TaskKey {
+                query_id: serialize_uuid(&uuid::Uuid::nil()),
+                stage_id: 1,
+                task_number: 2,
+            }),
+            target_partition_start: 7,
+            target_partition_end: 10,
+            target_partitions: vec![],
+            producer_head: Some(pb::execute_task_request::ProducerHead::None(
+                pb::NoneHead {},
+            )),
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(decoded.target_partitions, vec![7, 8, 9]);
     }
 }

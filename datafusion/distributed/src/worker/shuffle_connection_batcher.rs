@@ -1,6 +1,9 @@
 use crate::distributed_planner::ProducerHead;
 use crate::passthrough_headers::get_passthrough_headers;
-use crate::{ExecuteTaskRequest, LocalWorkerContext, TaskKey, get_distributed_channel_resolver};
+use crate::{
+    ExecuteTaskRequest, GetWorkerInfoRequest, LocalWorkerContext, TaskKey,
+    get_distributed_channel_resolver,
+};
 use dashmap::DashMap;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, Result, internal_datafusion_err};
@@ -46,6 +49,7 @@ pub(crate) struct ShuffleConnectionRequest {
 #[derive(Default)]
 pub(crate) struct ShuffleConnectionBatcher {
     pending: DashMap<BatchKey, Arc<Mutex<Vec<PendingRequest>>>>,
+    partition_list_support: DashMap<Url, bool>,
 }
 
 impl ShuffleConnectionBatcher {
@@ -136,17 +140,13 @@ impl ShuffleConnectionBatcher {
         let ctx = Arc::clone(&first.ctx);
         let metrics = first.metrics.clone();
         let producer_head = first.producer_head.clone();
-        MetricBuilder::new(&metrics)
-            .global_counter("two_phase_shuffle_rpc_count")
-            .add(1);
-        MetricBuilder::new(&metrics)
-            .global_counter("two_phase_shuffle_partitions_requested")
-            .add(requests.len());
         let headers: HeaderMap = get_passthrough_headers(ctx.session_config());
         let target_partitions = requests.iter().map(|request| request.partition).collect();
 
+        let is_local = LocalWorkerContext::from_ctx(&ctx)
+            .is_some_and(|local| local.self_url == key.target_url);
         let client = match LocalWorkerContext::from_ctx(&ctx) {
-            Some(local) if local.self_url == key.target_url => Ok(local.to_worker_channel()),
+            Some(local) if is_local => Ok(local.to_worker_channel()),
             _ => {
                 let resolver = get_distributed_channel_resolver(ctx.as_ref());
                 resolver.get_worker_client_for_url(&key.target_url).await
@@ -159,18 +159,76 @@ impl ShuffleConnectionBatcher {
                 return;
             }
         };
-        let streams = client
-            .execute_task(
-                headers,
-                ExecuteTaskRequest {
-                    task_key: key.task_key,
-                    target_partitions,
-                    producer_head,
-                },
-                metrics,
-                &ctx,
-            )
-            .await;
+        let supports_partition_list = if is_local {
+            true
+        } else if let Some(supports) = self.partition_list_support.get(&key.target_url) {
+            *supports
+        } else {
+            let supports = match client.get_worker_info(GetWorkerInfoRequest {}).await {
+                Ok(info) => info.supports_partition_list,
+                Err(error) => {
+                    Self::send_error(requests, error);
+                    return;
+                }
+            };
+            self.partition_list_support
+                .insert(key.target_url.clone(), supports);
+            supports
+        };
+
+        let rpc_count = if supports_partition_list {
+            1
+        } else {
+            requests.len()
+        };
+        MetricBuilder::new(&metrics)
+            .global_counter("two_phase_shuffle_rpc_count")
+            .add(rpc_count);
+        MetricBuilder::new(&metrics)
+            .global_counter("two_phase_shuffle_partitions_requested")
+            .add(requests.len());
+
+        let streams = if supports_partition_list {
+            client
+                .execute_task(
+                    headers,
+                    ExecuteTaskRequest {
+                        task_key: key.task_key,
+                        target_partitions,
+                        producer_head,
+                    },
+                    metrics,
+                    &ctx,
+                )
+                .await
+        } else {
+            async {
+                let mut streams = Vec::with_capacity(requests.len());
+                for request in &requests {
+                    let result = client
+                        .execute_task(
+                            headers.clone(),
+                            ExecuteTaskRequest {
+                                task_key: key.task_key,
+                                target_partitions: vec![request.partition],
+                                producer_head: request.producer_head.clone(),
+                            },
+                            request.metrics.clone(),
+                            &request.ctx,
+                        )
+                        .await?;
+                    if result.len() != 1 {
+                        return Err(internal_datafusion_err!(
+                            "Worker returned {} streams for one two-phase shuffle partition",
+                            result.len()
+                        ));
+                    }
+                    streams.extend(result);
+                }
+                Ok(streams)
+            }
+            .await
+        };
 
         let streams = match streams {
             Ok(streams) => streams,
@@ -257,9 +315,37 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn falls_back_to_single_partition_requests_for_legacy_workers() -> Result<()> {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let ctx = task_context_with_support(Arc::clone(&requests), false);
+        let batcher = Arc::new(ShuffleConnectionBatcher::default());
+        let streams =
+            [7, 2, 9].map(|partition| batcher.execute(request(partition, Arc::clone(&ctx))));
+
+        futures::future::try_join_all(
+            streams
+                .into_iter()
+                .map(|stream| stream.try_collect::<Vec<_>>()),
+        )
+        .await?;
+
+        assert_eq!(*requests.lock().unwrap(), vec![vec![2], vec![7], vec![9]]);
+        Ok(())
+    }
+
     fn task_context(requests: Arc<Mutex<Vec<Vec<usize>>>>) -> Arc<TaskContext> {
-        let config =
-            SessionConfig::new().with_distributed_channel_resolver(RecordingResolver { requests });
+        task_context_with_support(requests, true)
+    }
+
+    fn task_context_with_support(
+        requests: Arc<Mutex<Vec<Vec<usize>>>>,
+        supports_partition_list: bool,
+    ) -> Arc<TaskContext> {
+        let config = SessionConfig::new().with_distributed_channel_resolver(RecordingResolver {
+            requests,
+            supports_partition_list,
+        });
         SessionContext::new_with_config(config).task_ctx()
     }
 
@@ -295,6 +381,7 @@ mod tests {
     #[derive(Clone)]
     struct RecordingResolver {
         requests: Arc<Mutex<Vec<Vec<usize>>>>,
+        supports_partition_list: bool,
     }
 
     #[async_trait]
@@ -302,12 +389,14 @@ mod tests {
         async fn get_worker_client_for_url(&self, _url: &Url) -> Result<Box<dyn WorkerChannel>> {
             Ok(Box::new(RecordingChannel {
                 requests: Arc::clone(&self.requests),
+                supports_partition_list: self.supports_partition_list,
             }))
         }
     }
 
     struct RecordingChannel {
         requests: Arc<Mutex<Vec<Vec<usize>>>>,
+        supports_partition_list: bool,
     }
 
     #[async_trait]
@@ -351,7 +440,10 @@ mod tests {
             &mut self,
             _request: GetWorkerInfoRequest,
         ) -> Result<GetWorkerInfoResponse> {
-            exec_err!("not used by this test")
+            Ok(GetWorkerInfoResponse {
+                version: String::new(),
+                supports_partition_list: self.supports_partition_list,
+            })
         }
     }
 }

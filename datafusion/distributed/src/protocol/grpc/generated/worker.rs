@@ -149,6 +149,8 @@ pub struct GetWorkerInfoRequest {}
 pub struct GetWorkerInfoResponse {
     #[prost(string, tag = "1")]
     pub version: ::prost::alloc::string::String,
+    #[prost(bool, tag = "2")]
+    pub supports_partition_list: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetPlanRequest {

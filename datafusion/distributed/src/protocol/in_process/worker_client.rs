@@ -58,6 +58,7 @@ impl WorkerChannel for InProcessWorkerClient {
     ) -> Result<GetWorkerInfoResponse> {
         Ok(GetWorkerInfoResponse {
             version: self.local_worker.version().to_string(),
+            supports_partition_list: true,
         })
     }
 }

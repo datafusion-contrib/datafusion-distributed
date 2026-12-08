@@ -130,6 +130,7 @@ message GetWorkerInfoRequest {}
 
 message GetWorkerInfoResponse {
   string version = 1;
+  bool supports_partition_list = 2;
 }
 
 message SetPlanRequest {

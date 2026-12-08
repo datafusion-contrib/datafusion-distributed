@@ -230,4 +230,5 @@ pub struct GetWorkerInfoRequest {}
 
 pub struct GetWorkerInfoResponse {
     pub version: String,
+    pub supports_partition_list: bool,
 }
