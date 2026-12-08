@@ -1,4 +1,4 @@
-use crate::common::require_one_child;
+use crate::common::{TaskPartitionAssignment, require_one_child};
 use crate::distributed_planner::ProducerHead;
 use crate::execution_plans::common::{salted_partitioning, scale_partitioning};
 use crate::stage::{LocalStage, Stage};
@@ -28,7 +28,8 @@ pub const PRODUCER_SALT_DEFAULT: u64 = 0x517cc1b727220a95;
 /// Routing strategy between producer and consumer stages.
 #[derive(Debug, Clone)]
 pub enum ShuffleMode {
-    /// Hash(key, consumer_task_count × consumer_partition_count): consumer reads global partitions
+    /// Consumers read disjoint global partitions. Hash shuffles multiply the partition count
+    /// by the consumer task count; range shuffles divide the original ranges between tasks.
     Direct,
     /// Two-phase: producer hashes (key+salt) into consumer_task_count buckets; each consumer then
     /// re-partitions locally into consumer_partition_count partitions via a RepartitionExec.
@@ -110,6 +111,8 @@ pub enum ShuffleMode {
 /// - Each task in Stage N+1 gathers data from all tasks in Stage N
 /// - The total number of partitions across all tasks in Stage N+1 is equal to the
 ///   number of partitions in a single task in Stage N. (e.g. (1,2,3,4)+(5,6,7,8) = (1,2,3,4,5,6,7,8) )
+///   Range shuffles may additionally advertise empty padding partitions to give every
+///   consumer the same local partition count.
 /// - When input streams carry an output ordering, each partition sort-merges incoming
 ///   streams from upstream tasks to preserve that ordering across tasks.
 ///
@@ -121,8 +124,10 @@ pub enum ShuffleMode {
 pub struct NetworkShuffleExec {
     /// the properties we advertise for this execution plan
     pub(crate) properties: Arc<PlanProperties>,
-    /// producer's output partitioning; in TwoPhase mode `properties` advertises UnknownPartitioning
-    /// since the salt breaks hash guarantees, so we stash the original here.
+    /// Original partitioning used to construct the producer head. For range shuffles this keeps
+    /// all global split points, including boundaries between tasks omitted by `properties`.
+    /// In TwoPhase mode `properties` advertises UnknownPartitioning since salt breaks hash
+    /// guarantees, so the original hash expressions are retained here too.
     pub(crate) producer_partitioning: Partitioning,
     pub(crate) input_stage: Stage,
     pub(crate) worker_connections: WorkerConnectionPool,
@@ -196,14 +201,42 @@ impl NetworkShuffleExec {
         }
     }
 
+    /// Advertises this task's slice of a range shuffle while retaining the complete producer
+    /// partitioning for routing. Use the same ownership and padding as prepartitioned scans so
+    /// a shuffled input stays aligned with a colocated join input.
+    pub(crate) fn to_task_specialized(&self, context: DistributedTaskContext) -> Result<Self> {
+        let mut specialized = self.clone();
+        if let Partitioning::Range(range) = &self.producer_partitioning {
+            let assignment = TaskPartitionAssignment::try_new(
+                range.partition_count(),
+                context.task_count,
+                context.task_index,
+            )?;
+            specialized.properties = Arc::new(
+                self.properties
+                    .as_ref()
+                    .clone()
+                    .with_partitioning(Partitioning::Range(assignment.local_partitioning(range)?)),
+            );
+        }
+        Ok(specialized)
+    }
+
     /// Creates a new [NetworkShuffleExec] fed by the provided [RepartitionExec]. The input plan
-    /// will be executed in a remote worker in `producer_tasks` number of tasks.
+    /// must use hash or range partitioning and will execute in `producer_tasks` remote tasks.
+    /// Range split points describe the complete global layout, which is divided contiguously
+    /// between consumer tasks without changing the producer's ranges.
     pub fn try_new(input: Arc<dyn ExecutionPlan>, producer_tasks: usize) -> Result<Self> {
         let Some(r_exec) = input.downcast_ref::<RepartitionExec>() else {
             return plan_err!("The input of a NetworkShuffleExec can only be a RepartitionExec");
         };
-        if !matches!(r_exec.partitioning(), Partitioning::Hash(_, _)) {
-            return plan_err!("The input of a NetworkShuffleExec must be hash partitioned");
+        if !matches!(
+            r_exec.partitioning(),
+            Partitioning::Hash(_, _) | Partitioning::Range(_)
+        ) {
+            return plan_err!(
+                "The input of a NetworkShuffleExec must be hash or range partitioned"
+            );
         }
 
         let input_properties = Arc::clone(input.properties());
@@ -239,6 +272,9 @@ impl NetworkBoundary for NetworkShuffleExec {
 
     fn producer_head(&self, consumer_task_count: usize) -> Result<ProducerHead> {
         let partitioning = match &self.mode {
+            ShuffleMode::Direct if matches!(self.producer_partitioning, Partitioning::Range(_)) => {
+                self.producer_partitioning.clone()
+            }
             ShuffleMode::Direct => {
                 scale_partitioning(&self.producer_partitioning, |n| n * consumer_task_count)?
             }
@@ -331,19 +367,32 @@ impl ExecutionPlan for NetworkShuffleExec {
         let schema = self.schema();
         let mut streams: Vec<SendableRecordBatchStream> =
             if matches!(self.mode, ShuffleMode::Direct) {
-                // Read global partition task_index*partition_count+p from all producer tasks.
-                // All partitions for this consumer task share the same range key so the connection
-                // pool returns the same cached stream group for every partition call.
-                let partition_count = self.properties.partitioning.partition_count();
-                let off = task_index * partition_count;
-                let global_partition = off + partition;
+                let (global_partition, partition_range) =
+                    if let Partitioning::Range(range) = &self.producer_partitioning {
+                        let assignment = TaskPartitionAssignment::try_new(
+                            range.partition_count(),
+                            task_context.task_count,
+                            task_index,
+                        )?;
+                        let Some(global_partition) = assignment.global_partition(partition) else {
+                            // Padding must not fetch a neighboring task's partition.
+                            return Ok(Box::pin(EmptyRecordBatchStream::new(schema)));
+                        };
+                        (global_partition, assignment.global_partition_range)
+                    } else {
+                        let partition_count = self.properties.partitioning.partition_count();
+                        let off = task_index * partition_count;
+                        (off + partition, off..off + partition_count)
+                    };
+                // All owned partitions share one range key so the connection pool returns the
+                // same cached stream group for every partition call.
                 let mut streams = Vec::with_capacity(producer_task_count);
                 for input_task_index in 0..producer_task_count {
                     let stream = self.worker_connections.execute(
                         remote_stage,
                         input_task_index,
                         PartitionMapping {
-                            target_partition_range: off..(off + partition_count),
+                            target_partition_range: partition_range.clone(),
                             target_partition: global_partition,
                             consumer_partition: partition,
                         },
