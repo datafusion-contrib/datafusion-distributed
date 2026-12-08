@@ -1,3 +1,5 @@
+use super::errors::datafusion_error_to_tonic_status;
+use crate::common::catch_panic;
 use arrow_flight::FlightData;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::runtime::SpawnedTask;
@@ -5,9 +7,13 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use futures::{Stream, StreamExt};
 use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::Status;
 
 /// Consumes all the provided streams in parallel sending their produced messages to a single
 /// queue in random order. The resulting queue is returned as a stream.
+///
+/// A panic while consuming one of the streams is reported as an error message in the resulting
+/// stream, so that it is not mistaken for that stream having finished.
 ///
 /// Uses a bounded channel with send timeout to detect when the client has stopped consuming
 /// (e.g., due to disconnect), allowing for prompt cleanup of resources.
@@ -19,7 +25,7 @@ pub(crate) fn spawn_select_all<T, El, Err>(
 where
     T: Stream<Item = Result<El, Err>> + Send + Unpin + 'static,
     El: MemoryFootPrint + Send + 'static,
-    Err: Send + 'static,
+    Err: From<Status> + Send + 'static,
 {
     let reservation = Arc::new(MemoryConsumer::new("NetworkBoundary").register(&pool));
 
@@ -31,23 +37,32 @@ where
         let reservation = Arc::clone(&reservation);
 
         tasks.push(SpawnedTask::spawn(async move {
-            loop {
-                // Capture the closed() event as soon as possible. We don't want to do
-                // extra work if we know nobody is going to listen to it.
-                let msg = tokio::select! {
-                    biased;
-                    _ = in_tx.closed() => return,
-                    msg = t.next() => msg
-                };
-                let Some(msg) = msg else { return };
+            let forwarded = catch_panic(async {
+                loop {
+                    // Capture the closed() event as soon as possible. We don't want to do
+                    // extra work if we know nobody is going to listen to it.
+                    let msg = tokio::select! {
+                        biased;
+                        _ = in_tx.closed() => return,
+                        msg = t.next() => msg
+                    };
+                    let Some(msg) = msg else { return };
 
-                if let Ok(msg) = &msg {
-                    reservation.grow(msg.get_memory_size());
+                    if let Ok(msg) = &msg {
+                        reservation.grow(msg.get_memory_size());
+                    }
+
+                    if in_tx.send(msg).await.is_err() {
+                        return;
+                    };
                 }
-
-                if in_tx.send(msg).await.is_err() {
-                    return;
-                };
+            })
+            .await;
+            // Without this, the panic would drop `in_tx` and the partition would look complete.
+            if let Err(err) = forwarded {
+                let _ = in_tx
+                    .send(Err(datafusion_error_to_tonic_status(err).into()))
+                    .await;
             }
         }))
     }
@@ -85,6 +100,7 @@ mod tests {
     use std::error::Error;
     use std::sync::Arc;
     use tokio_stream::StreamExt;
+    use tonic::Status;
 
     #[tokio::test]
     async fn memory_reservation() -> Result<(), Box<dyn Error>> {
@@ -92,7 +108,7 @@ mod tests {
 
         let mut stream = spawn_select_all(
             vec![
-                futures::stream::iter(vec![Ok::<_, String>(1), Ok(2), Ok(3)]),
+                futures::stream::iter(vec![Ok::<_, Status>(1), Ok(2), Ok(3)]),
                 futures::stream::iter(vec![Ok(4), Ok(5)]),
             ],
             Arc::clone(&pool),
@@ -124,7 +140,7 @@ mod tests {
 
         let mut stream = spawn_select_all(
             vec![futures::stream::iter(vec![
-                Ok::<_, String>(1),
+                Ok::<_, Status>(1),
                 Ok(2),
                 Ok(3),
             ])],

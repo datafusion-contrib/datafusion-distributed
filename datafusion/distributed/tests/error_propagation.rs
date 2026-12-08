@@ -7,7 +7,12 @@ mod tests {
     use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
     use datafusion::common::{assert_contains, exec_err};
     use datafusion::error::DataFusionError;
-    use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
+    use datafusion::execution::{
+        SendableRecordBatchStream, SessionState, SessionStateBuilder, TaskContext,
+    };
+    use datafusion::logical_expr::{
+        ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    };
     use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
     use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -22,7 +27,8 @@ mod tests {
     use datafusion_distributed::test_utils::routing::UrlEmitterRouteTaskHandler;
     use datafusion_distributed::{
         DefaultSessionBuilder, DistributedConfig, DistributedExec, DistributedExt, RouteTaskEvent,
-        RouteTaskEventResponse, RouteTaskHandler, WorkerQueryContext, ok_or_some_err,
+        RouteTaskEventResponse, RouteTaskHandler, WorkerQueryContext, assert_snapshot,
+        display_plan_ascii, ok_or_some_err,
     };
     use datafusion_proto::physical_plan::{
         PhysicalExtensionCodec, PhysicalProtoConverterExtension,
@@ -134,6 +140,109 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn worker_task_panic_fails_query() -> Result<(), Box<dyn Error>> {
+        async fn build_state(ctx: WorkerQueryContext) -> Result<SessionState, DataFusionError> {
+            Ok(ctx
+                .builder
+                .with_scalar_functions(vec![panicking_udf()])
+                .build())
+        }
+
+        let (ctx, _guard, _) = start_localhost_context(3, build_state).await;
+        let ctx: SessionContext = SessionStateBuilder::from(ctx.state())
+            .with_scalar_functions(vec![panicking_udf()])
+            .build()
+            .into();
+        register_parquet_tables(&ctx).await?;
+
+        let plan = ctx
+            .sql(r#"SELECT panicking_udf("MinTemp") FROM weather"#)
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_snapshot!(display_plan_ascii(plan.as_ref(), false), @"
+        ┌───── DistributedExec
+        │ CoalescePartitionsExec
+        │   [Stage 1] => NetworkCoalesceExec: output_partitions=9, input_tasks=3
+        └──────────────────────────────────────────────────
+          ┌───── Stage 1 ── tasks=3, partitions=9
+          │ DistributedLeafExec:
+          │   t0: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000000.parquet:<int>..<int>, /testdata/weather/result-000001.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[panicking_udf(MinTemp@0) as panicking_udf(weather.MinTemp)], file_type=parquet
+          │   t1: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000001.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[panicking_udf(MinTemp@0) as panicking_udf(weather.MinTemp)], file_type=parquet
+          │   t2: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000001.parquet:<int>..<int>, /testdata/weather/result-000002.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[panicking_udf(MinTemp@0) as panicking_udf(weather.MinTemp)], file_type=parquet
+          └──────────────────────────────────────────────────
+        ");
+
+        let error = execute_stream(plan, ctx.task_ctx())?
+            .try_collect::<Vec<_>>()
+            .await
+            .expect_err("a panic in a worker task must fail the query");
+        assert_contains!(error.to_string(), "Task panicked: panicking_udf invoked");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn broadcast_build_side_panic_fails_query() -> Result<(), Box<dyn Error>> {
+        async fn build_state(ctx: WorkerQueryContext) -> Result<SessionState, DataFusionError> {
+            Ok(ctx
+                .builder
+                .with_scalar_functions(vec![panicking_udf()])
+                .build())
+        }
+
+        let (ctx, _guard, _) = start_localhost_context(3, build_state).await;
+        let ctx: SessionContext = SessionStateBuilder::from(ctx.state())
+            .with_scalar_functions(vec![panicking_udf()])
+            .build()
+            .into();
+        let ctx = ctx.with_distributed_broadcast_joins(true)?;
+        register_parquet_tables(&ctx).await?;
+
+        let plan = ctx
+            .sql(
+                r#"SELECT count(*) FROM weather a
+                   JOIN (SELECT "RainToday" FROM weather WHERE panicking_udf("RainToday") = 'Yes') b
+                   ON a."RainToday" = b."RainToday""#,
+            )
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_snapshot!(display_plan_ascii(plan.as_ref(), false), @"
+        ┌───── DistributedExec
+        │ ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+        │   AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+        │     CoalescePartitionsExec
+        │       [Stage 2] => NetworkCoalesceExec: output_partitions=9, input_tasks=3
+        └──────────────────────────────────────────────────
+          ┌───── Stage 2 ── tasks=3, partitions=9
+          │ AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+          │   HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@0, RainToday@0)], projection=[]
+          │     CoalescePartitionsExec
+          │       [Stage 1] => NetworkBroadcastExec: partitions_per_consumer=3, stage_partitions=9, input_tasks=3
+          │     DistributedLeafExec:
+          │       t0: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000000.parquet:<int>..<int>, /testdata/weather/result-000001.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[RainToday], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+          │       t1: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000001.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[RainToday], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+          │       t2: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000001.parquet:<int>..<int>, /testdata/weather/result-000002.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[RainToday], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+          └──────────────────────────────────────────────────
+            ┌───── Stage 1 ── tasks=3, partitions=27
+            │ BroadcastExec: input_partitions=3, consumer_tasks=3, output_partitions=9
+            │   FilterExec: panicking_udf(RainToday@0) = Yes
+            │     DistributedLeafExec:
+            │       t0: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000000.parquet:<int>..<int>, /testdata/weather/result-000001.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[RainToday], file_type=parquet, predicate=panicking_udf(RainToday@19) = Yes
+            │       t1: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000001.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[RainToday], file_type=parquet, predicate=panicking_udf(RainToday@19) = Yes
+            │       t2: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000001.parquet:<int>..<int>, /testdata/weather/result-000002.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[RainToday], file_type=parquet, predicate=panicking_udf(RainToday@19) = Yes
+            └──────────────────────────────────────────────────
+        ");
+
+        let error = execute_stream(plan, ctx.task_ctx())?
+            .try_collect::<Vec<_>>()
+            .await
+            .expect_err("a panic below BroadcastExec must fail the query");
+        assert_contains!(error.to_string(), "Task panicked: panicking_udf invoked");
+        Ok(())
+    }
+
     struct FailingWorkerChannel;
 
     #[async_trait]
@@ -148,6 +257,38 @@ mod tests {
                     .chain(response.worker_to_coordinator_stream)
                     .boxed();
             Some(Ok(response))
+        }
+    }
+
+    fn panicking_udf() -> Arc<ScalarUDF> {
+        Arc::new(ScalarUDF::new_from_impl(PanickingUdf(Signature::any(
+            1,
+            Volatility::Immutable,
+        ))))
+    }
+
+    /// A scalar UDF that panics whenever it is evaluated.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct PanickingUdf(Signature);
+
+    impl ScalarUDFImpl for PanickingUdf {
+        fn name(&self) -> &str {
+            "panicking_udf"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.0
+        }
+
+        fn return_type(&self, arg_types: &[DataType]) -> datafusion::common::Result<DataType> {
+            Ok(arg_types[0].clone())
+        }
+
+        fn invoke_with_args(
+            &self,
+            _args: ScalarFunctionArgs,
+        ) -> datafusion::common::Result<ColumnarValue> {
+            panic!("panicking_udf invoked")
         }
     }
 
