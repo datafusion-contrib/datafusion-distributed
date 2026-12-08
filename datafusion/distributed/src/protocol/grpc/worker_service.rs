@@ -190,8 +190,8 @@ impl Worker {
         // `output_partitions / input_partitions` consumers.
         let input_partitions = partition_range.len();
         assert_or_internal_err!(!partition_range.is_empty());
-
-        let consumer_count = output_partitions / input_partitions;
+        assert_or_internal_err!(partition_range.start.is_multiple_of(input_partitions));
+        assert_or_internal_err!(output_partitions.is_multiple_of(input_partitions));
 
         let (arrow_streams, task_ctx) = self.execute_task(request).await?;
         let compression = parse_compression(&task_ctx)?;
@@ -208,7 +208,6 @@ impl Worker {
                 compression,
                 partition,
                 partition % input_partitions,
-                consumer_count,
             )?;
             flight_streams.push(flight_stream);
         }

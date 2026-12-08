@@ -13,9 +13,11 @@ use datafusion::execution::SendableRecordBatchStream;
 use futures::stream::BoxStream;
 use futures::{StreamExt, stream};
 use moka::future::Cache;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tonic::Status;
+
+const CACHE_TTL: Duration = Duration::from_mins(1);
 
 /// Cache key identifying a single `RecordBatch` produced by a [`crate::BroadcastExec`] task.
 ///
@@ -28,14 +30,9 @@ struct BroadcastBatchKey {
     batch_idx: usize,
 }
 
-struct BroadcastBatchValue {
-    frames: Vec<FlightData>,
-    remaining_consumers: AtomicUsize,
-}
-
 /// Per-task cache of GC'd and IPC-encoded [`FlightData`] frames keyed by [`BroadcastBatchKey`]
-/// for broadcast tasks. Each entry is evicted automatically once all expected consumers have read
-/// it, and any remaining entries are dropped when the task's `TaskData` is released.
+/// for broadcast tasks. Entries expire after [`CACHE_TTL`] (and the entire cache is dropped when
+/// the task's `TaskData` is released); a late consumer simply falls back to encoding on miss.
 ///
 /// Note: this module mirrors upstream `arrow_flight::encode::FlightDataEncoder` (with
 /// `DictionaryHandling::Resend` and unlimited message size) plus a per-batch caching layer.
@@ -43,52 +40,40 @@ struct BroadcastBatchValue {
 /// fixes or improvements here.
 #[derive(Default)]
 pub(crate) struct BroadcastFlightDataCache {
-    cache: OnceLock<Cache<BroadcastBatchKey, Arc<BroadcastBatchValue>>>,
+    cache: OnceLock<Cache<BroadcastBatchKey, Arc<Vec<FlightData>>>>,
 }
 
 impl BroadcastFlightDataCache {
-    fn cache(&self) -> &Cache<BroadcastBatchKey, Arc<BroadcastBatchValue>> {
-        self.cache.get_or_init(|| Cache::builder().build())
+    fn cache(&self) -> &Cache<BroadcastBatchKey, Arc<Vec<FlightData>>> {
+        self.cache
+            .get_or_init(|| Cache::builder().time_to_live(CACHE_TTL).build())
     }
 
     async fn get_or_encode(
         &self,
         key: BroadcastBatchKey,
-        consumer_count: usize,
         batch: RecordBatch,
         options: &IpcWriteOptions,
         write_ctx: &mut IpcWriteContext,
-    ) -> Result<Arc<BroadcastBatchValue>, Status> {
-        let cache = self.cache();
-        let entry = cache
+    ) -> Result<Arc<Vec<FlightData>>, Status> {
+        self.cache()
             .try_get_with(key, async {
-                let frames = encode_batch(batch, options, write_ctx)?;
-                Ok::<_, Status>(Arc::new(BroadcastBatchValue {
-                    frames,
-                    remaining_consumers: AtomicUsize::new(consumer_count),
-                }))
+                encode_batch(batch, options, write_ctx).map(Arc::new)
             })
             .await
-            .map_err(|err| err.as_ref().clone())?;
-
-        if entry.remaining_consumers.fetch_sub(1, Ordering::AcqRel) == 1 {
-            cache.invalidate(&key).await;
-        }
-        Ok(entry)
+            .map_err(|err| err.as_ref().clone())
     }
 }
 
 /// Encodes `stream` into [`FlightData`] frames while caching GC'd + IPC-encoded batches keyed by
-/// [`BroadcastBatchKey`] across all `consumer_count` concurrent broadcast consumers of the same
-/// task.
+/// [`BroadcastBatchKey`] across concurrent broadcast consumers of the same task.
 pub(super) fn build_cached_flight_data_stream(
     cache: Arc<BroadcastFlightDataCache>,
     stream: SendableRecordBatchStream,
     compression_type: Option<CompressionType>,
     partition: usize,
     real_partition: usize,
-    consumer_count: usize,
-) -> Result<BoxStream<'static, std::result::Result<FlightData, FlightError>>> {
+) -> Result<BoxStream<'static, Result<FlightData, FlightError>>> {
     let write_options = IpcWriteOptions::default().try_with_compression(compression_type)?;
     let schema = stream.schema();
     let schema_data =
@@ -114,11 +99,10 @@ pub(super) fn build_cached_flight_data_stream(
                         batch_idx,
                     };
                     match cache
-                        .get_or_encode(key, consumer_count, batch, &write_options, &mut write_ctx)
+                        .get_or_encode(key, batch, &write_options, &mut write_ctx)
                         .await
                     {
-                        Ok(entry) => entry
-                            .frames
+                        Ok(frames) => frames
                             .iter()
                             .cloned()
                             .map(|frame| with_partition_metadata(partition, Ok(frame)))
@@ -191,7 +175,7 @@ mod tests {
         let cache = Arc::new(BroadcastFlightDataCache::default());
         let batch = sample_batch()?;
 
-        let decoded = roundtrip(&cache, batch, None, 0, 1).await?;
+        let decoded = roundtrip(&cache, batch, None, 0).await?;
 
         assert_snapshot!(pretty_format_batches(&decoded)?, @r"
         +----+-------+-----------+
@@ -210,7 +194,7 @@ mod tests {
         let cache = Arc::new(BroadcastFlightDataCache::default());
         let batch = sample_batch()?;
 
-        let decoded = roundtrip(&cache, batch, Some(CompressionType::LZ4_FRAME), 0, 1).await?;
+        let decoded = roundtrip(&cache, batch, Some(CompressionType::LZ4_FRAME), 0).await?;
 
         assert_snapshot!(pretty_format_batches(&decoded)?, @r"
         +----+-------+-----------+
@@ -225,18 +209,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn evicts_entry_after_all_consumers_read() -> Result<()> {
+    async fn serves_second_consumer_from_cache() -> Result<()> {
         let cache = Arc::new(BroadcastFlightDataCache::default());
         let batch = sample_batch()?;
 
-        let consumer0 = roundtrip(&cache, batch.clone(), None, 0, 2).await?;
+        let consumer0 = roundtrip(&cache, batch.clone(), None, 0).await?;
+        let consumer1 = roundtrip(&cache, batch, None, 1).await?;
+
         cache.cache().run_pending_tasks().await;
         assert_eq!(cache.cache().entry_count(), 1);
-
-        let consumer1 = roundtrip(&cache, batch, None, 1, 2).await?;
-        cache.cache().run_pending_tasks().await;
-        assert_eq!(cache.cache().entry_count(), 0);
-
         assert_eq!(consumer0, consumer1);
         Ok(())
     }
@@ -270,20 +251,13 @@ mod tests {
         batch: RecordBatch,
         compression: Option<CompressionType>,
         partition: usize,
-        consumer_count: usize,
     ) -> Result<Vec<RecordBatch>> {
         let input = Box::pin(RecordBatchStreamAdapter::new(
             batch.schema(),
             stream::iter(vec![Ok(batch)]),
         ));
-        let flight_stream = build_cached_flight_data_stream(
-            Arc::clone(cache),
-            input,
-            compression,
-            partition,
-            0,
-            consumer_count,
-        )?;
+        let flight_stream =
+            build_cached_flight_data_stream(Arc::clone(cache), input, compression, partition, 0)?;
         Ok(FlightRecordBatchStream::new_from_flight_data(flight_stream)
             .try_collect()
             .await
