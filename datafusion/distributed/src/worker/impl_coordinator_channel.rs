@@ -81,6 +81,13 @@ impl Worker {
                 }))
                 .with_distributed_option_extension_from_headers::<DistributedConfig>(&headers)?;
 
+            #[cfg(feature = "grpc")]
+            {
+                // we are fine with a full path import here.
+                let cache = crate::protocol::grpc::BroadcastFlightDataCache::default();
+                cfg = cfg.with_extension(Arc::new(cache));
+            }
+
             let d_cfg = DistributedConfig::from_config_options(cfg.options())?;
             let shuffle_batch_size = d_cfg.shuffle_batch_size;
             let collect_metrics = d_cfg.collect_metrics;

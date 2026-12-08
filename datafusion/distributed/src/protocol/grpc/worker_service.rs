@@ -1,4 +1,7 @@
 use super::TASK_KEY_QUERY_ID_HEADER;
+use super::broadcast_flight_data_cache::{
+    BroadcastFlightDataCache, build_cached_flight_data_stream,
+};
 use super::errors::{datafusion_error_to_tonic_status, map_status_to_datafusion_error};
 use super::generated::worker as pb;
 use super::spawn_select_all::spawn_select_all;
@@ -23,7 +26,9 @@ use datafusion::arrow::array::{Array, AsArray, RecordBatch, RecordBatchOptions};
 use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::ipc::CompressionType;
 use datafusion::arrow::ipc::writer::IpcWriteOptions;
-use datafusion::common::DataFusionError;
+use datafusion::common::{
+    DataFusionError, Result, assert_or_internal_err, config_err, internal_datafusion_err,
+};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_proto::protobuf;
 use futures::stream::BoxStream;
@@ -146,51 +151,19 @@ impl pb::worker_service_server::WorkerService for Worker {
         let (metadata, _ext, body) = request.into_parts();
         let request = decode_execute_task_request(body).await?;
         check_task_key_headers(&metadata, &request.task_key)?;
-        let partition_range = request.target_partition_start..request.target_partition_end;
 
-        let (arrow_streams, task_ctx) = self
-            .execute_task(request)
-            .await
-            .map_err(datafusion_error_to_tonic_status)?;
-
-        let d_cfg = DistributedConfig::from_config_options(task_ctx.session_config().options())
-            .map_err(datafusion_error_to_tonic_status)?;
-
-        let compression = match d_cfg.compression.as_str() {
-            "lz4" => Some(CompressionType::LZ4_FRAME),
-            "zstd" => Some(CompressionType::ZSTD),
-            "none" => None,
-            v => Err(Status::invalid_argument(format!(
-                "Unknown compression type {v}"
-            )))?,
-        };
-        let mut flight_streams = Vec::with_capacity(arrow_streams.len());
-        for (partition, arrow_stream) in partition_range.zip(arrow_streams) {
-            let flight_stream =
-                build_flight_data_stream(arrow_stream, compression)?.map(move |msg| {
-                    // For each FlightData produced by this stream, mark it with the appropriate
-                    // partition. This stream will be merged with several others from other partitions,
-                    // so marking it with the original partition allows it to be deconstructed into
-                    // the original per-partition streams in later steps.
-                    let flight_data = pb::FlightAppMetadata {
-                        partition: partition as u64,
-                        created_timestamp_unix_nanos: now_ns::<u64>(),
-                    };
-                    msg.map(|v| v.with_app_metadata(flight_data.encode_to_vec()))
-                });
-
-            flight_streams.push(flight_stream);
+        let stream = match &request.producer_head {
+            ProducerHead::BroadcastExec { output_partitions } => {
+                let output_partitions = *output_partitions;
+                self.execute_grpc_broadcast_task(request, output_partitions)
+                    .await
+            }
+            ProducerHead::RepartitionExec { .. } => self.execute_grpc_shuffle_task(request).await,
+            // Coalesce producer heads can be executed as normal shuffle tasks.
+            ProducerHead::None => self.execute_grpc_shuffle_task(request).await,
         }
-
-        // Merge all the per-partition streams into one. Each message in the stream is marked with
-        // the original partition, so they can be reconstructed at the other side of the boundary.
-        let memory_pool = Arc::clone(&task_ctx.runtime_env().memory_pool);
-        let stream = spawn_select_all(flight_streams, memory_pool, RECORD_BATCH_BUFFER_SIZE);
-
-        Ok(Response::new(Box::pin(stream.map_err(|err| match err {
-            FlightError::Tonic(status) => *status,
-            _ => Status::internal(format!("Error during flight stream: {err}")),
-        }))))
+        .map_err(datafusion_error_to_tonic_status)?;
+        Ok(Response::new(stream))
     }
 
     async fn get_worker_info(
@@ -200,6 +173,88 @@ impl pb::worker_service_server::WorkerService for Worker {
         Ok(Response::new(pb::GetWorkerInfoResponse {
             version: self.version().to_string(),
         }))
+    }
+}
+
+impl Worker {
+    async fn execute_grpc_broadcast_task(
+        &self,
+        request: ExecuteTaskRequest,
+        output_partitions: usize,
+    ) -> Result<BoxStream<'static, Result<FlightData, Status>>> {
+        let partition_range = request.target_partition_start..request.target_partition_end;
+        // Every consumer task of a [`crate::NetworkBroadcastExec`] requests all `input_partitions`
+        // of the producer stage in a single contiguous `target_partition_range`
+        // (`off..(off + input_partitions)`), and [`crate::BroadcastExec`] maps each virtual
+        // partition `p` to real partition `p % input_partitions` across
+        // `output_partitions / input_partitions` consumers.
+        let input_partitions = partition_range.len();
+        assert_or_internal_err!(!partition_range.is_empty());
+
+        let consumer_count = output_partitions / input_partitions;
+
+        let (arrow_streams, task_ctx) = self.execute_task(request).await?;
+        let compression = parse_compression(&task_ctx)?;
+        let cache = task_ctx
+            .session_config()
+            .get_extension::<BroadcastFlightDataCache>()
+            .ok_or_else(|| internal_datafusion_err!("Missing BroadcastFlightDataCache"))?;
+
+        let mut flight_streams = Vec::with_capacity(arrow_streams.len());
+        for (partition, arrow_stream) in partition_range.zip(arrow_streams) {
+            let flight_stream = build_cached_flight_data_stream(
+                Arc::clone(&cache),
+                arrow_stream,
+                compression,
+                partition,
+                partition % input_partitions,
+                consumer_count,
+            )?;
+            flight_streams.push(flight_stream);
+        }
+
+        let stream = futures::stream::select_all(flight_streams);
+        Ok(Box::pin(stream.map_err(map_flight_err_to_status)))
+    }
+
+    async fn execute_grpc_shuffle_task(
+        &self,
+        request: ExecuteTaskRequest,
+    ) -> Result<BoxStream<'static, Result<FlightData, Status>>> {
+        let partition_range = request.target_partition_start..request.target_partition_end;
+        let (arrow_streams, task_ctx) = self.execute_task(request).await?;
+        let compression = parse_compression(&task_ctx)?;
+        let mut flight_streams = Vec::with_capacity(arrow_streams.len());
+        for (partition, arrow_stream) in partition_range.zip(arrow_streams) {
+            let flight_stream = build_flight_data_stream(arrow_stream, compression)?
+                .map(move |msg| with_partition_metadata(partition, msg));
+
+            flight_streams.push(flight_stream);
+        }
+
+        // Merge all the per-partition streams into one. Each message in the stream is marked with
+        // the original partition, so they can be reconstructed at the other side of the boundary.
+        let memory_pool = Arc::clone(&task_ctx.runtime_env().memory_pool);
+        let stream = spawn_select_all(flight_streams, memory_pool, RECORD_BATCH_BUFFER_SIZE);
+
+        Ok(Box::pin(stream.map_err(map_flight_err_to_status)))
+    }
+}
+
+fn parse_compression(task_ctx: &TaskContext) -> Result<Option<CompressionType>> {
+    let d_cfg = DistributedConfig::from_session_config(task_ctx.session_config())?;
+    match d_cfg.compression.as_str() {
+        "lz4" => Ok(Some(CompressionType::LZ4_FRAME)),
+        "zstd" => Ok(Some(CompressionType::ZSTD)),
+        "none" => Ok(None),
+        v => config_err!("Unknown compression type {v}"),
+    }
+}
+
+fn map_flight_err_to_status(err: FlightError) -> Status {
+    match err {
+        FlightError::Tonic(status) => *status,
+        _ => Status::internal(format!("Error during flight stream: {err}")),
     }
 }
 
@@ -436,13 +491,9 @@ fn missing(field: &'static str) -> impl FnOnce() -> Status {
 fn build_flight_data_stream(
     stream: SendableRecordBatchStream,
     compression_type: Option<CompressionType>,
-) -> datafusion::common::Result<FlightDataEncoder, Status> {
+) -> Result<FlightDataEncoder> {
     let stream = FlightDataEncoderBuilder::new()
-        .with_options(
-            IpcWriteOptions::default()
-                .try_with_compression(compression_type)
-                .map_err(|err| Status::internal(err.to_string()))?,
-        )
+        .with_options(IpcWriteOptions::default().try_with_compression(compression_type)?)
         .with_schema(stream.schema())
         // This tells the encoder to send dictionaries across the wire as-is.
         // The alternative (`DictionaryHandling::Hydrate`) would expand the dictionaries
@@ -478,9 +529,18 @@ fn build_flight_data_stream(
 ///
 /// Unused values can arise from operations such as filtering, where
 /// some keys may no longer be referenced in the filtered result.
-fn garbage_collect_arrays(
-    batch: RecordBatch,
-) -> datafusion::common::Result<RecordBatch, DataFusionError> {
+pub(super) fn with_partition_metadata<E>(
+    partition: usize,
+    msg: Result<FlightData, E>,
+) -> Result<FlightData, E> {
+    let flight_data = pb::FlightAppMetadata {
+        partition: partition as u64,
+        created_timestamp_unix_nanos: now_ns::<u64>(),
+    };
+    msg.map(|v| v.with_app_metadata(flight_data.encode_to_vec()))
+}
+
+pub(super) fn garbage_collect_arrays(batch: RecordBatch) -> Result<RecordBatch, DataFusionError> {
     let (schema, arrays, row_count) = batch.into_parts();
 
     let arrays = arrays
@@ -496,7 +556,7 @@ fn garbage_collect_arrays(
                 Ok(array)
             }
         })
-        .collect::<datafusion::common::Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
 
     Ok(RecordBatch::try_new_with_options(
         schema,
