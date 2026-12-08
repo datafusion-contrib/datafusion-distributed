@@ -794,7 +794,7 @@ fn display_plan(
 ///       NetworkShuffleExec [label=<
 ///     <TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0">
 ///         <TR>
-///             <TD CELLBORDER="0">
+///             <TD>
 ///                 <TABLE BORDER="0" CELLBORDER="1" CELLSPACING="0">
 ///                     <TR>
 ///                         <TD PORT="t1"></TD>
@@ -813,7 +813,7 @@ fn display_plan(
 ///             </TD>
 ///         </TR>
 ///         <TR>
-///             <TD CELLBORDER="0">
+///             <TD>
 ///                 <TABLE BORDER="0" CELLBORDER="1" CELLSPACING="0">
 ///                     <TR>
 ///                         <TD PORT="b1"></TD>
@@ -847,7 +847,7 @@ pub fn display_single_plan(
     {} [label=<
     <TABLE BORDER='0' CELLBORDER='0' CELLSPACING='0' CELLPADDING='0'>
         <TR>
-            <TD CELLBORDER='0'>
+            <TD>
                 <TABLE BORDER='0' CELLBORDER='1' CELLSPACING='0'>
                     <TR>",
         node_id(plan, stage_num, task_i, node_index)
@@ -873,7 +873,7 @@ pub fn display_single_plan(
             </TD>
         </TR>
         <TR>
-            <TD CELLBORDER='0'>
+            <TD>
                 <TABLE BORDER='0' CELLBORDER='1' CELLSPACING='0'>
                     <TR>",
         plan.name()
