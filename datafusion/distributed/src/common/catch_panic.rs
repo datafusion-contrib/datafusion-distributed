@@ -1,6 +1,6 @@
 use datafusion::common::exec_datafusion_err;
 use datafusion::error::DataFusionError;
-use futures::FutureExt;
+use futures::{FutureExt, Stream, StreamExt};
 use std::any::Any;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -17,6 +17,24 @@ pub(crate) async fn catch_panic<F: Future>(fut: F) -> Result<F::Output, DataFusi
         .catch_unwind()
         .await
         .map_err(|payload| exec_datafusion_err!("Task panicked: {}", panic_message(&*payload)))
+}
+
+/// Yields the items of `stream`, turning a panic raised while polling it into a final error item.
+///
+/// For streams that are polled directly by the caller rather than through a forwarding task, so
+/// that a panic fails the query with the same error as one caught by [catch_panic].
+pub(crate) fn catch_panic_stream<S, T>(stream: S) -> impl Stream<Item = Result<T, DataFusionError>>
+where
+    S: Stream<Item = Result<T, DataFusionError>> + Unpin,
+{
+    futures::stream::unfold(Some(stream), |stream| async move {
+        let mut stream = stream?;
+        match catch_panic(stream.next()).await {
+            Ok(item) => item.map(|item| (item, Some(stream))),
+            // A panicked stream must not be polled again, so it is dropped here.
+            Err(err) => Some((Err(err), None)),
+        }
+    })
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> &str {

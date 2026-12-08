@@ -15,8 +15,8 @@ use tonic::Status;
 /// A panic while consuming one of the streams is reported as an error message in the resulting
 /// stream, so that it is not mistaken for that stream having finished.
 ///
-/// Uses a bounded channel with send timeout to detect when the client has stopped consuming
-/// (e.g., due to disconnect), allowing for prompt cleanup of resources.
+/// Uses bounded channels, and each stream's task stops as soon as the resulting stream is dropped
+/// (e.g., due to client disconnect), allowing for prompt cleanup of resources.
 pub(crate) fn spawn_select_all<T, El, Err>(
     inner: Vec<T>,
     pool: Arc<dyn MemoryPool>,

@@ -24,7 +24,9 @@ mod tests {
     use datafusion_distributed::test_utils::localhost::start_localhost_context;
     use datafusion_distributed::test_utils::mock_exec::MockExec;
     use datafusion_distributed::test_utils::parquet::register_parquet_tables;
-    use datafusion_distributed::test_utils::routing::UrlEmitterRouteTaskHandler;
+    use datafusion_distributed::test_utils::routing::{
+        ColocateAllTasksHandler, UrlEmitterRouteTaskHandler,
+    };
     use datafusion_distributed::{
         DefaultSessionBuilder, DistributedConfig, DistributedExec, DistributedExt, RouteTaskEvent,
         RouteTaskEventResponse, RouteTaskHandler, WorkerQueryContext, assert_snapshot,
@@ -43,6 +45,7 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::Notify;
     use tokio::time::timeout;
+    use url::Url;
 
     #[tokio::test]
     async fn test_error_propagation() -> Result<(), Box<dyn Error>> {
@@ -141,7 +144,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worker_task_panic_fails_query() -> Result<(), Box<dyn Error>> {
+    async fn remote_worker_task_panic_fails_query() -> Result<(), Box<dyn Error>> {
         async fn build_state(ctx: WorkerQueryContext) -> Result<SessionState, DataFusionError> {
             Ok(ctx
                 .builder
@@ -149,9 +152,14 @@ mod tests {
                 .build())
         }
 
-        let (ctx, _guard, _) = start_localhost_context(3, build_state).await;
+        let (ctx, _guard, workers) = start_localhost_context(3, build_state).await;
         let ctx: SessionContext = SessionStateBuilder::from(ctx.state())
             .with_scalar_functions(vec![panicking_udf()])
+            // No worker listens on this URL, so the coordinator reaches every task over the
+            // network instead of running one in-process.
+            .with_distributed_local_worker_context(
+                workers[0].to_local_worker_context(Url::parse("http://127.0.0.1:1")?),
+            )
             .build()
             .into();
         register_parquet_tables(&ctx).await?;
@@ -177,7 +185,52 @@ mod tests {
         let error = execute_stream(plan, ctx.task_ctx())?
             .try_collect::<Vec<_>>()
             .await
-            .expect_err("a panic in a worker task must fail the query");
+            .expect_err("a panic in a remote worker task must fail the query");
+        assert_contains!(error.to_string(), "Task panicked: panicking_udf invoked");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn in_process_worker_task_panic_fails_query() -> Result<(), Box<dyn Error>> {
+        async fn build_state(ctx: WorkerQueryContext) -> Result<SessionState, DataFusionError> {
+            Ok(ctx
+                .builder
+                .with_scalar_functions(vec![panicking_udf()])
+                .build())
+        }
+
+        let (ctx, _guard, _) = start_localhost_context(3, build_state).await;
+        let ctx: SessionContext = SessionStateBuilder::from(ctx.state())
+            .with_scalar_functions(vec![panicking_udf()])
+            // Routes every task to the first worker, which is the coordinator's local worker, so
+            // the coordinator runs every task in-process.
+            .with_distributed_route_task_handler(ColocateAllTasksHandler::default())
+            .build()
+            .into();
+        register_parquet_tables(&ctx).await?;
+
+        let plan = ctx
+            .sql(r#"SELECT panicking_udf("MinTemp") FROM weather"#)
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_snapshot!(display_plan_ascii(plan.as_ref(), false), @"
+        ┌───── DistributedExec
+        │ CoalescePartitionsExec
+        │   [Stage 1] => NetworkCoalesceExec: output_partitions=9, input_tasks=3
+        └──────────────────────────────────────────────────
+          ┌───── Stage 1 ── tasks=3, partitions=9
+          │ DistributedLeafExec:
+          │   t0: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000000.parquet:<int>..<int>, /testdata/weather/result-000001.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[panicking_udf(MinTemp@0) as panicking_udf(weather.MinTemp)], file_type=parquet
+          │   t1: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000001.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[panicking_udf(MinTemp@0) as panicking_udf(weather.MinTemp)], file_type=parquet
+          │   t2: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000001.parquet:<int>..<int>, /testdata/weather/result-000002.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[panicking_udf(MinTemp@0) as panicking_udf(weather.MinTemp)], file_type=parquet
+          └──────────────────────────────────────────────────
+        ");
+
+        let error = execute_stream(plan, ctx.task_ctx())?
+            .try_collect::<Vec<_>>()
+            .await
+            .expect_err("a panic in an in-process worker task must fail the query");
         assert_contains!(error.to_string(), "Task panicked: panicking_udf invoked");
         Ok(())
     }
