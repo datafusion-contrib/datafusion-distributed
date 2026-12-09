@@ -53,6 +53,9 @@ impl MemoryWorkerHandle {
         let mut client = Some(client);
         let channel = Endpoint::try_from(format!("http://localhost:{task_index}"))
             .expect("Invalid dummy URL for building an endpoint. This should never happen")
+            .initial_connection_window_size(i32::MAX as u32)
+            .initial_stream_window_size(1024 * 1024)
+            .http2_adaptive_window(false)
             .connect_with_connector_lazy(tower::service_fn(move |_| {
                 let client = client
                     .take()
@@ -64,6 +67,7 @@ impl MemoryWorkerHandle {
         #[allow(clippy::disallowed_methods)]
         tokio::spawn(async move {
             Server::builder()
+                .max_concurrent_streams(Some(2048))
                 .add_service(server_worker.into_worker_server())
                 .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server)))
                 .await
@@ -141,6 +145,7 @@ impl TcpWorkerHandle {
         let task = tokio::spawn(async move {
             let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
             let _ = Server::builder()
+                .max_concurrent_streams(Some(2048))
                 .add_service(server_worker.into_worker_server())
                 .serve_with_incoming(incoming)
                 .await;

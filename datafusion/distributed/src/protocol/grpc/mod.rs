@@ -2,7 +2,6 @@ mod channel_resolver;
 mod errors;
 mod generated;
 mod observability;
-mod spawn_select_all;
 mod worker_client;
 mod worker_service;
 

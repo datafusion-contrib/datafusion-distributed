@@ -259,63 +259,53 @@ mod tests {
     enum DropWhen {
         BeforeSetup,
         AfterSetup,
-        AfterBuffering,
     }
 
     #[test_case(DropWhen::BeforeSetup; "before_setup")]
     #[test_case(DropWhen::AfterSetup; "after_setup")]
-    #[test_case(DropWhen::AfterBuffering; "after_buffering")]
     #[tokio::test]
     async fn abandoned_probe_does_not_block_sibling(when: DropWhen) -> Result<()> {
-        let fixture = Fixture::new().await?;
+        let fixture = Fixture::new(1).await?;
         let idle = fixture.stream(0)?;
-        let mut active = Box::pin(fixture.stream(1)?.try_collect::<Vec<_>>());
+        let active = fixture.stream(1)?.try_collect::<Vec<_>>();
         match when {
             DropWhen::BeforeSetup => {}
             DropWhen::AfterSetup => fixture.wait_for_setup().await?,
-            DropWhen::AfterBuffering => {
-                assert!(
-                    tokio::time::timeout(Duration::from_secs(1), &mut active)
-                        .await
-                        .is_err()
-                );
-                assert!(fixture.ctx.memory_pool().reserved() >= 128);
-            }
         }
         // Models an inner join dropping an untouched probe after finding an empty build.
         drop(idle);
         let batches = tokio::time::timeout(Duration::from_secs(5), active)
             .await
             .expect("abandoned probe must not block its sibling")?;
-        assert_values(&batches);
+        assert_values(&batches, 1);
         // Keep the connection pool alive: cancellation must not depend on dropping the pool.
         assert_eq!(fixture.ctx.memory_pool().reserved(), 0);
         Ok(())
     }
 
+    /// Models a SortPreservingMergeExec: it holds the first batch of partition 0 and waits for
+    /// the first batch of partition 1, while partition 0 is not polled further.
     #[tokio::test]
-    async fn live_unpolled_partition_preserves_backpressure_and_data() -> Result<()> {
-        let fixture = Fixture::new().await?;
-        let idle = fixture.stream(0)?;
-        let mut active = Box::pin(fixture.stream(1)?.try_collect::<Vec<_>>());
-        assert!(
-            tokio::time::timeout(Duration::from_secs(1), &mut active)
-                .await
-                .is_err()
-        );
-        assert!(fixture.ctx.memory_pool().reserved() >= 128);
-        let (idle, active) = tokio::time::timeout(Duration::from_secs(5), async {
-            futures::try_join!(idle.try_collect::<Vec<_>>(), active)
-        })
+    async fn waiting_partition_reads_past_unpolled_sibling() -> Result<()> {
+        let fixture = Fixture::new(16).await?;
+        let mut held = fixture.stream(0)?;
+        let first_held = held.next().await.expect("partition 0 has batches")?;
+        let waiting = tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.stream(1)?.try_collect::<Vec<_>>(),
+        )
         .await
-        .expect("consuming both partitions should release backpressure")?;
-        assert_values(&idle);
-        assert_values(&active);
+        .expect("a waiting partition must not deadlock behind its sibling's buffered data")?;
+        assert_values(&waiting, 16);
+        let mut held_batches = vec![first_held];
+        held_batches.extend(held.try_collect::<Vec<_>>().await?);
+        assert_values(&held_batches, 16);
         assert_eq!(fixture.ctx.memory_pool().reserved(), 0);
         Ok(())
     }
 
-    fn assert_values(batches: &[RecordBatch]) {
+    /// Each partition yields `batches_per_partition` copies of the values `0..1024`.
+    fn assert_values(batches: &[RecordBatch], batches_per_partition: usize) {
         let values: Vec<_> = batches
             .iter()
             .flat_map(|batch| {
@@ -329,7 +319,8 @@ mod tests {
                     .copied()
             })
             .collect();
-        assert_eq!(values, (0..1024).collect::<Vec<_>>());
+        let expected: Vec<_> = (0..batches_per_partition).flat_map(|_| 0..1024).collect();
+        assert_eq!(values, expected);
     }
 
     struct Fixture {
@@ -340,7 +331,7 @@ mod tests {
     }
 
     impl Fixture {
-        async fn new() -> Result<Self> {
+        async fn new(batches_per_partition: usize) -> Result<Self> {
             let batch = RecordBatch::try_from_iter([(
                 "id",
                 Arc::new(Int32Array::from_iter_values(0..1024)) as _,
@@ -348,7 +339,7 @@ mod tests {
             let worker = TcpWorkerHandle::spawn(
                 0,
                 batch.schema(),
-                vec![vec![batch.clone()], vec![batch]],
+                vec![vec![batch; batches_per_partition]; 2],
                 None,
             )
             .await?;

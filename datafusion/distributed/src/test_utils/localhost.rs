@@ -58,6 +58,7 @@ where
 
         join_set.spawn(async move {
             Server::builder()
+                .max_concurrent_streams(Some(2048))
                 .http2_max_header_list_size(MAX_HEADER_LIST_BYTES)
                 .add_service(worker.into_worker_server())
                 .serve_with_incoming(incoming)
@@ -121,6 +122,7 @@ pub async fn spawn_worker_service(
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(incoming);
 
     Ok(Server::builder()
+        .max_concurrent_streams(Some(2048))
         .add_service(endpoint.into_worker_server())
         .serve_with_incoming(incoming)
         .await?)

@@ -66,11 +66,15 @@ impl DefaultChannelResolver {
         let channel = self.cache.get_with_by_ref(url, move || {
             let url = url.to_string();
             async move {
-                let endpoint = Channel::from_shared(url.clone()).map_err(|err| {
-                    config_datafusion_err!(
-                        "Invalid URL '{url}' returned by WorkerResolver implementation: {err}"
-                    )
-                })?;
+                let endpoint = Channel::from_shared(url.clone())
+                    .map_err(|err| {
+                        config_datafusion_err!(
+                            "Invalid URL '{url}' returned by WorkerResolver implementation: {err}"
+                        )
+                    })?
+                    .initial_connection_window_size(i32::MAX as u32)
+                    .initial_stream_window_size(2 * 1024 * 1024)
+                    .http2_adaptive_window(false);
                 let mut channel = endpoint.connect().await.map_err(|err| {
                     DataFusionError::Context(
                         format!("{err:?}"),

@@ -54,7 +54,9 @@ impl LocalWorkers {
             });
             workers.push(worker.clone());
 
-            let server = Server::builder().add_service(worker.into_worker_server());
+            let server = Server::builder()
+                .max_concurrent_streams(Some(2048))
+                .add_service(worker.into_worker_server());
             tasks.push(SpawnedTask::spawn(async move {
                 let result = server
                     .serve_with_incoming_shutdown(TcpListenerStream::new(listener), signal)

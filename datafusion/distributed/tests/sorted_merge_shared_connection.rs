@@ -21,7 +21,6 @@ mod tests {
     /// the merge drains one partition at a time while the unread siblings keep sending, with more
     /// data in flight than hyper's default HTTP/2 windows (2 MiB per stream, 5 MiB per
     /// connection), and the data they send must not stop the partition being drained.
-    #[ignore = "deadlocks until #984 is fixed"]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn order_by_merges_sorted_partitions_read_from_one_worker() -> Result<()> {
         /// 4 MiB of `Int64` per row group, above hyper's 2 MiB default HTTP/2 stream window.
