@@ -106,6 +106,8 @@ Read the relevant contributor guide before starting work in these areas:
 - Inspecting executed plans and comparing them (`dfd plan`): `.agents/skills/plan-dump/SKILL.md`
 - Linking upstream DataFusion/arrow-rs source to debug or fix them:
   `.agents/skills/upstream-source/SKILL.md`
+- Drawing plans in code blocks (docs, doc comments, PR descriptions, issues):
+  `.agents/skills/plan-drawings/SKILL.md`
 
 ## Test design and review
 
