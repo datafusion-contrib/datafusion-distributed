@@ -1,4 +1,5 @@
 use crate::ExecuteTaskRequest;
+use crate::common::catch_panic_stream;
 use crate::worker::worker_service::Worker;
 use datafusion::common::exec_datafusion_err;
 use datafusion::common::{Result, exec_err};
@@ -51,7 +52,11 @@ impl Worker {
                 );
             }
 
-            let stream = outcome_tracker.track(plan.execute(partition, Arc::clone(&task_ctx))?);
+            // Catch panics inside the tracker so that they are recorded as the task's failure,
+            // and so that a panic fails the query with an error whichever caller polls the stream.
+            let stream = outcome_tracker.track(catch_panic_stream(
+                plan.execute(partition, Arc::clone(&task_ctx))?,
+            ));
             let stream_schema = plan.schema();
 
             streams.push(Box::pin(RecordBatchStreamAdapter::new(stream_schema, stream)) as _);

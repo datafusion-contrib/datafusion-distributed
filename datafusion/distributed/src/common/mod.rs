@@ -1,3 +1,4 @@
+mod catch_panic;
 mod children_helpers;
 mod macros;
 mod maybe_encoded;
@@ -10,6 +11,7 @@ mod time;
 mod uuid;
 mod vec;
 
+pub(crate) use catch_panic::{catch_panic, catch_panic_stream};
 pub(crate) use children_helpers::require_one_child;
 pub use maybe_encoded::MaybeEncoded;
 pub(crate) use on_drop_stream::on_drop_stream;
