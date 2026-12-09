@@ -1,9 +1,10 @@
 use crate::distributed_planner::fragmenter::InjectNetworkBoundaryContext;
 use crate::events::{ScaleUpLeafNodeEvent, ScaleUpLeafNodeHandlers, TaskCountAnnotation};
 use crate::execution_plans::{ChildrenIsolatorUnionExec, ShuffleMode};
-use crate::{NetworkBoundaryExt, NetworkShuffleExec};
+use crate::{DistributedTaskContext, NetworkBoundaryExt, NetworkShuffleExec};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, internal_err};
+use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions};
 use std::num::NonZeroUsize;
@@ -74,6 +75,15 @@ impl InjectNetworkBoundaryContext<'_> {
             if let Some(shuffle) = plan.downcast_ref::<NetworkShuffleExec>()
                 && matches!(shuffle.mode, ShuffleMode::Direct)
             {
+                if matches!(shuffle.producer_partitioning, Partitioning::Range(_)) {
+                    // Like DistributedLeafExec, advertise task 0's local view during planning.
+                    // Each consumer gets its own range slice when the stage is sent to workers.
+                    let shuffle = shuffle.to_task_specialized(DistributedTaskContext {
+                        task_count: task_count.as_usize(),
+                        task_index: 0,
+                    })?;
+                    return Ok(self.plan_with_task_count(Arc::new(shuffle), task_count));
+                }
                 let consumer_partitions = shuffle.producer_partitioning.partition_count();
                 // now that task_count is the final reconciled consumer count,
                 // decide whether TwoPhase mode is warranted.
