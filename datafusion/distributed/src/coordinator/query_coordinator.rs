@@ -7,7 +7,7 @@ use crate::coordinator::latency_metric::LatencyMetric;
 use crate::coordinator::spawner::Spawner;
 use crate::dynamic_filtering::{
     is_local_dynamic_filtering_enabled, is_remote_dynamic_filtering_enabled,
-    maybe_roundtrip_plan_to_sever_in_memory_dynamic_filter_relationships,
+    maybe_roundtrip_plan_to_sever_in_memory_dynamic_filter_relationships, sibling_topk_enabled,
 };
 use crate::events::{RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandlers};
 use crate::execution_plans::{ChildrenIsolatorUnionExec, DistributedLeafExec};
@@ -168,8 +168,11 @@ impl<'a> StageCoordinator<'a> {
 
         let dynamic_filter_remote_producer_ids =
             if is_remote_dynamic_filtering_enabled(session_config)? {
-                self.dynamic_filter_registry
-                    .register_task(&plan, task_key)?
+                self.dynamic_filter_registry.register_task(
+                    &plan,
+                    task_key,
+                    sibling_topk_enabled(session_config)?,
+                )?
             } else {
                 vec![]
             };
