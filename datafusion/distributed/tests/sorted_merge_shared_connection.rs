@@ -6,7 +6,7 @@ mod tests {
     use datafusion::arrow::array::{AsArray, Int64Array};
     use datafusion::arrow::datatypes::Int64Type;
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::common::Result;
+    use datafusion::common::{Result, exec_datafusion_err};
     use datafusion::physical_plan::collect;
     use datafusion_distributed::test_utils::localhost::start_localhost_context;
     use datafusion_distributed::test_utils::session_context::register_temp_parquet_table;
@@ -14,23 +14,23 @@ mod tests {
         DefaultSessionBuilder, DistributedExt, assert_snapshot, display_plan_ascii,
     };
 
-    /// 4 MiB of `Int64` per row group, above hyper's 2 MiB default HTTP/2 stream window.
-    const ROWS: i64 = 512 * 1024;
-
-    /// A global ORDER BY merges every sorted partition of a task, and those partitions are read
-    /// from the same worker connection. The merge reads one batch from each partition and then
-    /// drains whichever holds the smallest ids, leaving its siblings unread. The data the unread
-    /// siblings keep sending must not stop the partition being drained.
+    /// A global ORDER BY merges every sorted partition of a task, and those partitions share one
+    /// worker connection. The merge needs a first batch from each partition before it emits
+    /// anything, then drains one partition at a time while the unread siblings keep sending, with
+    /// more data in flight than hyper's default HTTP/2 windows (2 MiB per stream, 5 MiB per
+    /// connection). The data they send must not stop the partition being drained.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn order_by_merges_sorted_partitions_read_from_one_worker() -> Result<()> {
+        /// 4 MiB of `Int64` per row group, above hyper's 2 MiB default HTTP/2 stream window.
+        const ROWS: i64 = 512 * 1024;
         let (ctx, _workers, _) = start_localhost_context(2, DefaultSessionBuilder).await;
         {
             let state = ctx.state_ref();
             let mut state = state.write();
             let options = state.config_mut().options_mut();
             options.execution.target_partitions = 8;
-            // Split the file so each task sorts eight partitions. Seven unread partitions can buffer
-            // up to 14 MiB, well above hyper's 5 MiB default HTTP/2 connection window.
+            // Split the file so each task sorts eight partitions. Seven unread partitions can
+            // buffer up to 14 MiB, well above hyper's 5 MiB default HTTP/2 connection window.
             options.optimizer.repartition_file_min_size = 0;
         }
         // Uncompressed, so the bytes on the wire match the row group size.
@@ -73,7 +73,9 @@ mod tests {
         let result =
             tokio::time::timeout(Duration::from_secs(30), collect(plan, ctx.task_ctx())).await;
         std::fs::remove_file(file)?;
-        let batches = result.expect("sorted partitions read from one worker must not deadlock")?;
+        let batches = result.map_err(|_| {
+            exec_datafusion_err!("sorted partitions read from one worker deadlocked")
+        })??;
         let ids: Vec<i64> = batches
             .iter()
             .flat_map(|batch| {

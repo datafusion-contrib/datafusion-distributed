@@ -760,16 +760,10 @@ fn display_plan(
 
                 writeln!(
                     f,
-                    "  {}_{}_{}_{}:t{}:n -> {}_{}_{}_{}:b{}:s {}[color={}]",
-                    plan.name(),
-                    stage_num,
-                    task_i,
-                    node_index,
+                    "  {}:t{}:n -> {}:b{}:s {}[color={}]",
+                    node_id(plan.as_ref(), stage_num, task_i, node_index),
                     i,
-                    parent.name(),
-                    stage_num,
-                    task_i,
-                    parent_idx,
+                    node_id(parent.as_ref(), stage_num, task_i, parent_idx),
                     i,
                     style,
                     i % NUM_COLORS + 1
@@ -800,7 +794,7 @@ fn display_plan(
 ///       NetworkShuffleExec [label=<
 ///     <TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0">
 ///         <TR>
-///             <TD CELLBORDER="0">
+///             <TD>
 ///                 <TABLE BORDER="0" CELLBORDER="1" CELLSPACING="0">
 ///                     <TR>
 ///                         <TD PORT="t1"></TD>
@@ -819,7 +813,7 @@ fn display_plan(
 ///             </TD>
 ///         </TR>
 ///         <TR>
-///             <TD CELLBORDER="0">
+///             <TD>
 ///                 <TABLE BORDER="0" CELLBORDER="1" CELLSPACING="0">
 ///                     <TR>
 ///                         <TD PORT="b1"></TD>
@@ -850,16 +844,13 @@ pub fn display_single_plan(
     writeln!(
         f,
         "
-    {}_{}_{}_{} [label=<
+    {} [label=<
     <TABLE BORDER='0' CELLBORDER='0' CELLSPACING='0' CELLPADDING='0'>
         <TR>
-            <TD CELLBORDER='0'>
+            <TD>
                 <TABLE BORDER='0' CELLBORDER='1' CELLSPACING='0'>
                     <TR>",
-        plan.name(),
-        stage_num,
-        task_i,
-        node_index
+        node_id(plan, stage_num, task_i, node_index)
     )?;
 
     for i in 0..output_partitions {
@@ -882,7 +873,7 @@ pub fn display_single_plan(
             </TD>
         </TR>
         <TR>
-            <TD CELLBORDER='0'>
+            <TD>
                 <TABLE BORDER='0' CELLBORDER='1' CELLSPACING='0'>
                     <TR>",
         plan.name()
@@ -903,6 +894,18 @@ pub fn display_single_plan(
 "
     )?;
     Ok(f)
+}
+
+/// A node's graphviz ID. An unquoted ID may only hold letters, digits and
+/// underscores.
+fn node_id(plan: &dyn ExecutionPlan, stage_num: usize, task_i: usize, node_index: usize) -> String {
+    let name: String = plan
+        .name()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let name = name.trim_end_matches('_');
+    format!("{name}_{stage_num}_{task_i}_{node_index}")
 }
 
 fn display_inter_task_edges(
@@ -932,16 +935,11 @@ fn display_inter_task_edges(
             for p in 0..output_partitions {
                 writeln!(
                     f,
-                    "  {}_{}_{}_{}:t{}:n -> {}_{}_{}_{}:b{}:s [color={}]",
-                    input_plan.name(),
-                    input_stage.num(),
-                    input_task_i,
-                    1, // the repartition exec is always the first node in the plan
+                    "  {}:t{}:n -> {}:b{}:s [color={}]",
+                    // the repartition exec is always the first node in the plan
+                    node_id(input_plan.as_ref(), input_stage.num(), input_task_i, 1),
                     p + (task_i * output_partitions),
-                    plan.name(),
-                    stage.num(),
-                    task_i,
-                    index,
+                    node_id(plan.as_ref(), stage.num(), task_i, index),
                     p,
                     p % NUM_COLORS + 1
                 )?;
@@ -957,16 +955,11 @@ fn display_inter_task_edges(
             for p in 0..input_partitions_per_task {
                 writeln!(
                     f,
-                    "  {}_{}_{}_{}:t{}:n -> {}_{}_{}_{}:b{}:s [color={}]",
-                    input_plan.name(),
-                    input_stage.num(),
-                    input_task_i,
-                    1, // the repartition exec is always the first node in the plan
+                    "  {}:t{}:n -> {}:b{}:s [color={}]",
+                    // the repartition exec is always the first node in the plan
+                    node_id(input_plan.as_ref(), input_stage.num(), input_task_i, 1),
                     p,
-                    plan.name(),
-                    stage.num(),
-                    task_i,
-                    index,
+                    node_id(plan.as_ref(), stage.num(), task_i, index),
                     p + (input_task_i * input_partitions_per_task),
                     p % NUM_COLORS + 1
                 )?;
@@ -1023,9 +1016,11 @@ mod tests {
     use crate::test_utils::mock_exec::MockExec;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
     use datafusion::physical_expr::{Partitioning, PhysicalExpr};
     use datafusion::physical_plan::metrics::{Count, MetricValue};
     use datafusion::physical_plan::repartition::RepartitionExec;
+    use datafusion::physical_plan::sorts::sort::SortExec;
 
     /// Builds an `output_rows` metric holding `rows`, optionally tagged with a task id.
     fn output_rows(rows: usize, task_id: Option<u64>) -> Arc<Metric> {
@@ -1104,5 +1099,18 @@ mod tests {
         let hashed: Arc<dyn ExecutionPlan> =
             Arc::new(RepartitionExec::try_new(mock, Partitioning::Hash(vec![expr], 8)).unwrap());
         assert_eq!(format_tasks_for_stage(3, &hashed), "tasks=3, partitions=8");
+    }
+
+    #[test]
+    fn node_id_sanitizes_non_alphanumeric_characters() {
+        let mock: Arc<dyn ExecutionPlan> = Arc::new(MockExec::new(vec![], single_column_schema()));
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::new(
+            Column::new("id", 0),
+        ))])
+        .unwrap();
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ordering, mock).with_fetch(Some(5)));
+        assert_eq!(plan.name(), "SortExec(TopK)");
+        assert_eq!(node_id(plan.as_ref(), 0, 1, 2), "SortExec_TopK_0_1_2")
     }
 }
