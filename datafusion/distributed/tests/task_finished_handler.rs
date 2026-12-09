@@ -1,6 +1,11 @@
 #[cfg(all(feature = "integration", test))]
 mod tests {
-    use datafusion::common::Result;
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::common::{Result, exec_err};
+    use datafusion::logical_expr::{
+        ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    };
     use datafusion::physical_plan::execute_stream;
     use datafusion::physical_plan::metrics::{Count, Metric, MetricValue, MetricsSet};
     use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
@@ -88,6 +93,49 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert_snapshot!(failed, @"stage 1 task 0: Failed: Arrow error: Divide by zero error");
+        Ok(())
+    }
+
+    /// Same scenario as `the_task_whose_operator_errors_reports_failed`, but the operator panics
+    /// instead of returning an error: only the row with the highest "MinTemp" (20.9) panics.
+    #[tokio::test]
+    async fn the_task_whose_operator_panics_reports_failed() -> Result<(), Box<dyn Error>> {
+        let outcomes = RecordedOutcomes::default();
+        let session_builder = DefaultSessionBuilder.map({
+            let outcomes = outcomes.clone();
+            move |builder| {
+                Ok(builder
+                    .with_scalar_functions(vec![panic_if_true_udf()])
+                    .with_distributed_task_finished_handler(outcomes.recorder())
+                    .build())
+            }
+        });
+        let ctx = start_in_memory_cluster(3, session_builder)
+            .await
+            .with_distributed_file_scan_config_bytes_per_partition(1)?;
+        ctx.sql("SET datafusion.execution.target_partitions = 3")
+            .await?;
+        ctx.register_udf(panic_if_true_udf().as_ref().clone());
+        register_parquet_tables(&ctx).await?;
+
+        let result = ctx
+            .sql(r#"SELECT panic_if_true("MinTemp" >= 20.9) FROM weather"#)
+            .await?
+            .collect()
+            .await;
+        assert!(result.is_err());
+
+        let failed = outcomes
+            .wait_for(3)
+            .await
+            .lines()
+            .filter(|line| line.contains("Failed"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_snapshot!(
+            failed,
+            @"stage 1 task 0: Failed: Execution error: Task panicked: panic_if_true saw a true value"
+        );
         Ok(())
     }
 
@@ -179,6 +227,42 @@ mod tests {
         ┌───── Stage 1 ── tasks=3, partitions=9 finished_tasks={0:1, 1:1, 2:1}
         ");
         Ok(())
+    }
+
+    fn panic_if_true_udf() -> Arc<ScalarUDF> {
+        Arc::new(ScalarUDF::new_from_impl(PanicIfTrue(Signature::exact(
+            vec![DataType::Boolean],
+            Volatility::Immutable,
+        ))))
+    }
+
+    /// A scalar UDF that passes its boolean argument through, and panics if any value is true.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct PanicIfTrue(Signature);
+
+    impl ScalarUDFImpl for PanicIfTrue {
+        fn name(&self) -> &str {
+            "panic_if_true"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.0
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Boolean)
+        }
+
+        fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            let arg = args.args.remove(0);
+            let ColumnarValue::Array(values) = &arg else {
+                return exec_err!("panic_if_true expects an array argument");
+            };
+            if values.as_boolean().true_count() > 0 {
+                panic!("panic_if_true saw a true value");
+            }
+            Ok(arg)
+        }
     }
 
     /// Records one line per finished task: its stage, task number and outcome.

@@ -96,6 +96,7 @@ impl MemoryFootPrint for FlightData {
 #[cfg(test)]
 mod tests {
     use super::{MemoryFootPrint, spawn_select_all};
+    use crate::protocol::grpc::errors::tonic_status_to_datafusion_error;
     use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
     use std::error::Error;
     use std::sync::Arc;
@@ -180,6 +181,23 @@ mod tests {
         assert_eq!(reserved, 0);
 
         Ok(())
+    }
+
+    /// A panic while polling one stream must surface as an error rather than as that stream's end.
+    #[tokio::test]
+    async fn panic_in_stream_is_reported_as_error() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let panicking = futures::stream::iter(vec![Ok::<usize, Status>(1)])
+            .chain(futures::stream::poll_fn(|_| panic!("boom")));
+
+        let stream = spawn_select_all(vec![panicking], pool, 5);
+        let items: Vec<_> = stream.collect().await;
+
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].as_ref().ok(), Some(&1));
+        let status = items[1].as_ref().unwrap_err();
+        let err = tonic_status_to_datafusion_error(status).expect("a DataFusionError status");
+        assert_eq!(err.to_string(), "Execution error: Task panicked: boom");
     }
 
     impl MemoryFootPrint for usize {

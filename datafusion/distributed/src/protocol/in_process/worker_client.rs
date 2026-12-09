@@ -1,4 +1,3 @@
-use crate::common::catch_panic_stream;
 use crate::{
     CoordinatorToWorkerMsg, ExecuteTaskRequest, GetWorkerInfoRequest, GetWorkerInfoResponse,
     SetPlanRequest, Worker, WorkerChannel, WorkerToCoordinatorMsg,
@@ -50,12 +49,7 @@ impl WorkerChannel for InProcessWorkerClient {
         _task_ctx: &Arc<TaskContext>,
     ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
         let (result, _) = self.local_worker.execute_task(request).await?;
-        // The caller polls these streams directly, without the worker-side forwarding task that
-        // reports panics for remote tasks, so catch them here to fail the query the same way.
-        Ok(result
-            .into_iter()
-            .map(|v| catch_panic_stream(v).boxed())
-            .collect())
+        Ok(result.into_iter().map(|v| v.boxed()).collect())
     }
 
     async fn get_worker_info(

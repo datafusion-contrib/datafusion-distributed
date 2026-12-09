@@ -19,10 +19,8 @@ pub(crate) async fn catch_panic<F: Future>(fut: F) -> Result<F::Output, DataFusi
         .map_err(|payload| exec_datafusion_err!("Task panicked: {}", panic_message(&*payload)))
 }
 
-/// Yields the items of `stream`, turning a panic raised while polling it into a final error item.
-///
-/// For streams that are polled directly by the caller rather than through a forwarding task, so
-/// that a panic fails the query with the same error as one caught by [catch_panic].
+/// Yields the items of `stream`, turning a panic raised while polling it into a final error item,
+/// with the same error as one caught by [catch_panic].
 pub(crate) fn catch_panic_stream<S, T>(stream: S) -> impl Stream<Item = Result<T, DataFusionError>>
 where
     S: Stream<Item = Result<T, DataFusionError>> + Unpin,
