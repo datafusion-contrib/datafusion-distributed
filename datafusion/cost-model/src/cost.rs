@@ -26,7 +26,7 @@ impl AddAssign for Cost {
 
 fn sum_precision(one: Precision<usize>, other: Precision<usize>) -> Precision<usize> {
     match (one.get_value(), other.get_value()) {
-        (Some(one), Some(other)) => Precision::Inexact(one + other),
+        (Some(one), Some(other)) => Precision::Inexact(one.saturating_add(*other)),
         (Some(one), None) => Precision::Inexact(*one),
         (None, Some(other)) => Precision::Inexact(*other),
         (None, None) => Precision::Absent,
@@ -50,8 +50,9 @@ impl CalculateCostOptions {
 
 /// Calculates the accumulated cost of `plan` and all its descendants.
 ///
-/// Each node is described by the first of `opts.extensions` that handles it, falling back to the
-/// built-in model when none does.
+/// For each node and each cost dimension (CPU, memory, network) independently, the first of
+/// `opts.extensions` that returns `Some` is used, falling back to the built-in model when none
+/// does.
 pub fn calculate_cost(plan: &Arc<dyn ExecutionPlan>, opts: &CalculateCostOptions) -> Result<Cost> {
     f(plan, opts).map(|(cost, _stats)| cost)
 }
@@ -105,6 +106,7 @@ mod tests {
     use super::*;
     use crate::assert_snapshot;
     use crate::test_utils::TestPlanBuilder;
+    use datafusion::physical_plan::filter::FilterExec;
 
     #[tokio::test]
     async fn smoke_test() -> Result<()> {
@@ -118,6 +120,62 @@ mod tests {
             cpu: Inexact(154841),
             memory: Inexact(1),
             network: Inexact(0),
+        }
+        ");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cross_join_cost_does_not_overflow() -> Result<()> {
+        let plan = TestPlanBuilder::new()
+            .target_partitions(1)
+            .physical_plan(
+                "SELECT * FROM weather w0, weather w1, weather w2, weather w3, weather w4, weather w5",
+            )
+            .await;
+        let cost = calculate_cost(&plan, &CalculateCostOptions::default())?;
+        assert_eq!(cost.cpu, Precision::Inexact(usize::MAX));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn extension_overrides_per_dimension_and_falls_back_to_builtin() -> Result<()> {
+        struct OverrideFilterNetwork;
+        impl CostModelExtension for OverrideFilterNetwork {
+            fn complexity_network(&self, node: &Arc<dyn ExecutionPlan>) -> Option<Complexity> {
+                node.is::<FilterExec>().then_some(Complexity::Constant(42.))
+            }
+        }
+
+        struct OverrideFilterMemoryAndNetwork;
+        impl CostModelExtension for OverrideFilterMemoryAndNetwork {
+            fn complexity_memory(&self, node: &Arc<dyn ExecutionPlan>) -> Option<Complexity> {
+                node.is::<FilterExec>()
+                    .then_some(Complexity::Constant(100.))
+            }
+
+            fn complexity_network(&self, node: &Arc<dyn ExecutionPlan>) -> Option<Complexity> {
+                node.is::<FilterExec>()
+                    .then_some(Complexity::Constant(999.))
+            }
+        }
+
+        let plan = TestPlanBuilder::new()
+            .target_partitions(4)
+            .physical_plan(r#"SELECT * FROM weather WHERE "MinTemp" > 5"#)
+            .await;
+
+        // First extension sets network (42) and falls through on memory; second sets memory (100)
+        // and loses on network; CPU is untouched by both and falls back to the built-in model.
+        let opts = CalculateCostOptions::default()
+            .with_extension(OverrideFilterNetwork)
+            .with_extension(OverrideFilterMemoryAndNetwork);
+        let cost = calculate_cost(&plan, &opts)?;
+        assert_snapshot!(format!("{cost:#?}"), @r"
+        Cost {
+            cpu: Inexact(154841),
+            memory: Inexact(100),
+            network: Inexact(42),
         }
         ");
         Ok(())

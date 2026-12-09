@@ -1,4 +1,6 @@
-use crate::execution_plans::ChildrenIsolatorUnionExec;
+use crate::execution_plans::{
+    ChildrenIsolatorUnionExec, DistributedLeafExec, MetricsWrapperExec, SamplerExec,
+};
 use crate::{BroadcastExec, NetworkBoundaryExt};
 use datafusion::common::Result;
 use datafusion::physical_plan::ExecutionPlan;
@@ -25,6 +27,15 @@ impl CostModelExtension for DistributedCostModelExtension {
         if node.is::<BroadcastExec>() || node.is::<ChildrenIsolatorUnionExec>() {
             return Some(Complexity::Constant(1.));
         }
+        // Network boundaries (NetworkShuffleExec, NetworkCoalesceExec, NetworkBroadcastExec) and
+        // the remaining distributed execution plans process their output stream in O(N).
+        if node.is_network_boundary()
+            || node.is::<DistributedLeafExec>()
+            || node.is::<SamplerExec>()
+            || node.is::<MetricsWrapperExec>()
+        {
+            return Some(Complexity::Linear(LinearComplexity::AllOutputColumns));
+        }
         None
     }
 
@@ -33,26 +44,46 @@ impl CostModelExtension for DistributedCostModelExtension {
         if node.is::<BroadcastExec>() {
             return Some(Complexity::Linear(LinearComplexity::AllOutputColumns));
         }
+        // All other distributed execution plans stream batches without retaining full inputs.
+        if node.is_network_boundary()
+            || node.is::<ChildrenIsolatorUnionExec>()
+            || node.is::<DistributedLeafExec>()
+            || node.is::<SamplerExec>()
+            || node.is::<MetricsWrapperExec>()
+        {
+            return Some(Complexity::Constant(0.));
+        }
         None
     }
 
     fn complexity_network(&self, node: &Arc<dyn ExecutionPlan>) -> Option<Complexity> {
-        if !node.is_network_boundary() {
-            return None;
+        if node.is_network_boundary() {
+            let bytes = Complexity::Linear(LinearComplexity::AllOutputColumns);
+            // A broadcast boundary replicates its input to every consumer task, so the bytes that
+            // cross the network scale with the consumer task count, unlike shuffle/coalesce which
+            // move each row once. The broadcast boundary's only child is always a BroadcastExec
+            // (enforced by NetworkBroadcastExec::try_new), which carries the replication factor.
+            if let Some(bcast) = node
+                .children()
+                .first()
+                .copied()
+                .and_then(|c| c.downcast_ref::<BroadcastExec>())
+            {
+                return Some(
+                    bytes.multiply(Complexity::Constant(bcast.consumer_task_count() as f32)),
+                );
+            }
+            return Some(bytes);
         }
-        let bytes = Complexity::Linear(LinearComplexity::AllOutputColumns);
-        // A broadcast boundary replicates its input to every consumer task, so the bytes that
-        // cross the network scale with the consumer task count, unlike shuffle/coalesce which move
-        // each row once. The broadcast boundary's only child is always a BroadcastExec (enforced
-        // by NetworkBroadcastExec::try_new), which carries the replication factor.
-        if let Some(bcast) = node
-            .children()
-            .first()
-            .copied()
-            .and_then(|c| c.downcast_ref::<BroadcastExec>())
+        // Non-boundary distributed nodes do not move data across the network.
+        if node.is::<BroadcastExec>()
+            || node.is::<ChildrenIsolatorUnionExec>()
+            || node.is::<DistributedLeafExec>()
+            || node.is::<SamplerExec>()
+            || node.is::<MetricsWrapperExec>()
         {
-            return Some(bytes.multiply(Complexity::Constant(bcast.consumer_task_count() as f32)));
+            return Some(Complexity::Constant(0.));
         }
-        Some(bytes)
+        None
     }
 }
