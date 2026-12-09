@@ -5,6 +5,6 @@ mod network_boundary;
 
 pub(crate) use inject_network_boundaries::{
     InjectNetworkBoundaryContext, NetworkBoundaryBuilder, NetworkBoundaryBuilderResult,
-    inject_network_boundaries,
+    inject_network_boundaries, stage_range_target, verified_global_range_properties,
 };
 pub use network_boundary::{NetworkBoundary, NetworkBoundaryExt, ProducerHead};

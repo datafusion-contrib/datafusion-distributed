@@ -1,14 +1,15 @@
 use crate::distributed_planner::fragmenter::apply_desired_task_count_handlers::assign_user_defined_task_counts;
 use crate::distributed_planner::insert_broadcast::is_left_broadcast_safe;
 use crate::events::{DesiredTaskCountEvent, TaskCountAnnotation, TaskCountRestriction};
-use crate::execution_plans::ChildrenIsolatorUnionExec;
+use crate::execution_plans::{ChildrenIsolatorUnionExec, DistributedLeafExec};
 use crate::stage::LocalStage;
 use crate::worker_resolver::WorkerResolverExtension;
 use crate::{
-    BroadcastExec, DistributedConfig, NetworkBroadcastExec, NetworkCoalesceExec,
-    NetworkShuffleExec, Stage,
+    BroadcastExec, DistributedConfig, NetworkBoundaryExt, NetworkBroadcastExec,
+    NetworkCoalesceExec, NetworkShuffleExec, Stage,
 };
 use async_trait::async_trait;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{HashMap, JoinType, Result, plan_err};
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -18,7 +19,8 @@ use datafusion::physical_plan::joins::{
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{
-    ChildrenPropertiesMode, ExecutionPlan, PlanProperties, ReplaceChildrenOptions,
+    ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
+    ReplaceChildrenOptions,
 };
 use datafusion::prelude::SessionConfig;
 use std::any::TypeId;
@@ -436,6 +438,7 @@ async fn _inject_network_boundaries(
             result.input_stage,
             result.input_properties,
             1,
+            result.global_range_properties,
         )?);
         Ok(nb_ctx.plan_with_task_count(nb, result.consumer_task_count))
     } else if parent.is_none() {
@@ -464,6 +467,78 @@ pub(crate) struct NetworkBoundaryBuilderResult {
     /// actually execute. This information might not be present in the `input_stage` field, as it
     /// might be in [Stage::Remote] state because it was already sent for execution.
     pub(crate) input_properties: Arc<PlanProperties>,
+    /// Pre-scale-up global properties of the stage's range-partitioned output (or the child below
+    /// a head [RepartitionExec]), populated only when every range source in the stage was verified
+    /// to follow [crate::common::RangePartitionLayout].
+    pub(crate) global_range_properties: Option<Arc<PlanProperties>>,
+}
+
+/// Returns the node whose range layout describes the stage's distributed partitions: for a
+/// repartition stage this is the child below [RepartitionExec]; otherwise it is the stage head.
+pub(crate) fn stage_range_target(plan: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan> {
+    plan.downcast_ref::<RepartitionExec>()
+        .map(|repartition| repartition.input())
+        .unwrap_or(plan)
+}
+
+/// Returns `pre_scale_plan`'s global properties when its range target has [Partitioning::Range],
+/// preserves schema across scale-up, and every range source in `post_scale_plan` follows
+/// [crate::common::RangePartitionLayout].
+pub(crate) fn verified_global_range_properties(
+    pre_scale_plan: &Arc<dyn ExecutionPlan>,
+    post_scale_plan: &Arc<dyn ExecutionPlan>,
+    task_count: usize,
+) -> Option<Arc<PlanProperties>> {
+    let pre_target = stage_range_target(pre_scale_plan);
+    let post_target = stage_range_target(post_scale_plan);
+    if !matches!(pre_target.output_partitioning(), Partitioning::Range(_)) {
+        return None;
+    }
+    if pre_target.properties().eq_properties.schema()
+        != post_target.properties().eq_properties.schema()
+    {
+        return None;
+    }
+    if !stage_preserves_range_layout(post_target, task_count) {
+        return None;
+    }
+    Some(Arc::clone(pre_target.properties()))
+}
+
+fn stage_preserves_range_layout(stage_root: &Arc<dyn ExecutionPlan>, task_count: usize) -> bool {
+    if task_count <= 1 {
+        return true;
+    }
+    let mut found_range_source = false;
+    let mut all_valid = true;
+    let _ = stage_root.apply(|node| {
+        if let Some(leaf) = node.downcast_ref::<DistributedLeafExec>() {
+            if matches!(leaf.original.output_partitioning(), Partitioning::Range(_)) {
+                if !leaf.preserves_range_layout {
+                    all_valid = false;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                found_range_source = true;
+            }
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        if node.is_network_boundary() {
+            if node.is::<NetworkShuffleExec>()
+                && matches!(node.output_partitioning(), Partitioning::Range(_))
+            {
+                found_range_source = true;
+            }
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        if node.children().is_empty()
+            && matches!(node.output_partitioning(), Partitioning::Range(_))
+        {
+            all_valid = false;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    all_valid && found_range_source
 }
 
 #[async_trait]

@@ -17,7 +17,7 @@ pub use distributed_config::DistributedConfig;
 pub use distributed_query_planner::create_distributed_plan;
 pub(crate) use fragmenter::{
     InjectNetworkBoundaryContext, NetworkBoundaryBuilder, NetworkBoundaryBuilderResult,
-    inject_network_boundaries,
+    inject_network_boundaries, stage_range_target, verified_global_range_properties,
 };
 pub use fragmenter::{NetworkBoundary, NetworkBoundaryExt, ProducerHead};
 pub use session_state_builder_ext::SessionStateBuilderExt;

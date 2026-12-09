@@ -181,7 +181,12 @@ pub(crate) fn file_scan_config_scale_up_leaf_node(
             .into_iter()
             .map(|file_scan| DataSourceExec::from_data_source(file_scan) as _),
     );
-    let distributed_leaf = ok_or_some_err!(distributed_leaf_result);
+    let mut distributed_leaf = ok_or_some_err!(distributed_leaf_result);
+    if !supports_repartitioning
+        && matches!(file_scan.output_partitioning, Some(Partitioning::Range(_)))
+    {
+        distributed_leaf = distributed_leaf.with_preserves_range_layout();
+    }
 
     Some(Ok(ScaleUpLeafNodeEventResponse::new(Arc::new(
         distributed_leaf,
