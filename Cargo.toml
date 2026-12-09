@@ -19,6 +19,15 @@ resolver = "3"
 datafusion = { version = "56", default-features = false }
 datafusion-proto = { version = "56", default-features = false }
 
+[patch.crates-io]
+arrow-array = { git = "https://github.com/ariel-miculas/arrow-rs", rev = "ac0cdf962097673687b100d6e19e93c335bc88f3" }
+arrow-buffer = { git = "https://github.com/ariel-miculas/arrow-rs", rev = "ac0cdf962097673687b100d6e19e93c335bc88f3" }
+arrow-cmp = { git = "https://github.com/ariel-miculas/arrow-rs", rev = "ac0cdf962097673687b100d6e19e93c335bc88f3" }
+arrow-data = { git = "https://github.com/ariel-miculas/arrow-rs", rev = "ac0cdf962097673687b100d6e19e93c335bc88f3" }
+arrow-ipc = { git = "https://github.com/ariel-miculas/arrow-rs", rev = "ac0cdf962097673687b100d6e19e93c335bc88f3" }
+arrow-schema = { git = "https://github.com/ariel-miculas/arrow-rs", rev = "ac0cdf962097673687b100d6e19e93c335bc88f3" }
+arrow-select = { git = "https://github.com/ariel-miculas/arrow-rs", rev = "ac0cdf962097673687b100d6e19e93c335bc88f3" }
+
 [workspace.lints.clippy]
 disallowed_types = "deny"
 disallowed-methods = "deny"
