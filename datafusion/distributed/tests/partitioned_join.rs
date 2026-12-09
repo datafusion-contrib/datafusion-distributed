@@ -2,26 +2,18 @@
 mod tests {
     use arrow::{
         array::RecordBatch,
-        datatypes::DataType,
         util::pretty::{self, pretty_format_batches},
     };
     use datafusion::{
-        common::{ScalarValue, SplitPoint},
-        datasource::{
-            file_format::parquet::ParquetFormat,
-            listing::{ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl},
-        },
         error::Result,
-        logical_expr::{Partitioning, RangePartitioning},
         physical_plan::collect,
         prelude::{SessionContext, col},
     };
-    use datafusion_distributed::test_utils::testdata_path;
+    use datafusion_distributed::test_utils::parquet::RangeJoinFixture;
     use datafusion_distributed::{
         DefaultSessionBuilder, DistributedExt, assert_snapshot, display_plan_ascii,
         test_utils::{localhost::start_localhost_context, routing::UrlEmitterRouteTaskHandler},
     };
-    use std::sync::Arc;
     use test_case::test_case;
 
     #[test_case(&["A", "B", "C", "D"], Some(2); "even")]
@@ -45,6 +37,7 @@ mod tests {
             ORDER BY env, timestamp, service, host, value
         "#;
 
+        let fixture = RangeJoinFixture::try_new()?;
         let single_node_ctx = SessionContext::new();
         let (mut distributed_ctx, _guard, _) =
             start_localhost_context(task_count.unwrap_or(4), DefaultSessionBuilder).await;
@@ -56,12 +49,12 @@ mod tests {
             // Isolate partition assignment from dynamic-filter behavior.
             ctx.sql("SET datafusion.optimizer.enable_dynamic_filter_pushdown = false")
                 .await?;
-            register_tables(ctx, partition_keys).await?;
+            register_tables(&fixture, ctx, partition_keys).await?;
         }
 
         let expected = single_node_ctx.sql(query).await?.collect().await?;
         let (distributed_plan, distributed_results) =
-            execute_query(&distributed_ctx, query).await?;
+            execute_query(&fixture, &distributed_ctx, query).await?;
         assert_eq!(
             pretty_format_batches(&distributed_results)?.to_string(),
             pretty_format_batches(&expected)?.to_string(),
@@ -78,11 +71,11 @@ mod tests {
               │ SortExec: expr=[env@2 ASC NULLS LAST, timestamp@0 ASC NULLS LAST, service@3 ASC NULLS LAST, host@4 ASC NULLS LAST, value@1 ASC NULLS LAST], preserve_partitioning=[true]
               │   HashJoinExec: mode=Partitioned, join_type=Inner, on=[(d_dkey@3, f_dkey@2)], projection=[timestamp@4, value@5, env@0, service@1, host@2]
               │     DistributedLeafExec:
-              │       t0: DataSourceExec: file_groups={2 groups: [[/testdata/join/parquet_multiple_files/dim/d_dkey=A/A0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=A/A1.parquet], [/testdata/join/parquet_multiple_files/dim/d_dkey=B/B0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=B/B1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [(B)], 2), file_type=parquet
-              │       t1: DataSourceExec: file_groups={2 groups: [[/testdata/join/parquet_multiple_files/dim/d_dkey=C/C0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=C/C1.parquet], [/testdata/join/parquet_multiple_files/dim/d_dkey=D/D0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=D/D1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [(D)], 2), file_type=parquet
+              │       t0: DataSourceExec: file_groups={2 groups: [[testdata/range_join/dim/d_dkey=A/A0.parquet, testdata/range_join/dim/d_dkey=A/A1.parquet], [testdata/range_join/dim/d_dkey=B/B0.parquet, testdata/range_join/dim/d_dkey=B/B1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [(B)], 2), file_type=parquet
+              │       t1: DataSourceExec: file_groups={2 groups: [[testdata/range_join/dim/d_dkey=C/C0.parquet, testdata/range_join/dim/d_dkey=C/C1.parquet], [testdata/range_join/dim/d_dkey=D/D0.parquet, testdata/range_join/dim/d_dkey=D/D1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [(D)], 2), file_type=parquet
               │     DistributedLeafExec:
-              │       t0: DataSourceExec: file_groups={2 groups: [[/testdata/join/parquet_multiple_files/fact/f_dkey=A/A0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=A/A1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=A/A2.parquet], [/testdata/join/parquet_multiple_files/fact/f_dkey=B/B0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=B/B1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=B/B2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(B)], 2), file_type=parquet
-              │       t1: DataSourceExec: file_groups={2 groups: [[/testdata/join/parquet_multiple_files/fact/f_dkey=C/C0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=C/C1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=C/C2.parquet], [/testdata/join/parquet_multiple_files/fact/f_dkey=D/D0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=D/D1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=D/D2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(D)], 2), file_type=parquet
+              │       t0: DataSourceExec: file_groups={2 groups: [[testdata/range_join/fact/f_dkey=A/A0.parquet, testdata/range_join/fact/f_dkey=A/A1.parquet, testdata/range_join/fact/f_dkey=A/A2.parquet], [testdata/range_join/fact/f_dkey=B/B0.parquet, testdata/range_join/fact/f_dkey=B/B1.parquet, testdata/range_join/fact/f_dkey=B/B2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(B)], 2), file_type=parquet
+              │       t1: DataSourceExec: file_groups={2 groups: [[testdata/range_join/fact/f_dkey=C/C0.parquet, testdata/range_join/fact/f_dkey=C/C1.parquet, testdata/range_join/fact/f_dkey=C/C2.parquet], [testdata/range_join/fact/f_dkey=D/D0.parquet, testdata/range_join/fact/f_dkey=D/D1.parquet, testdata/range_join/fact/f_dkey=D/D2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(D)], 2), file_type=parquet
               └──────────────────────────────────────────────────
             "#);
         } else if task_count == Some(3) {
@@ -95,13 +88,13 @@ mod tests {
               │ SortExec: expr=[env@2 ASC NULLS LAST, timestamp@0 ASC NULLS LAST, service@3 ASC NULLS LAST, host@4 ASC NULLS LAST, value@1 ASC NULLS LAST], preserve_partitioning=[true]
               │   HashJoinExec: mode=Partitioned, join_type=Inner, on=[(d_dkey@3, f_dkey@2)], projection=[timestamp@4, value@5, env@0, service@1, host@2]
               │     DistributedLeafExec:
-              │       t0: DataSourceExec: file_groups={2 groups: [[/testdata/join/parquet_multiple_files/dim/d_dkey=A/A0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=A/A1.parquet], [/testdata/join/parquet_multiple_files/dim/d_dkey=B/B0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=B/B1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [(B)], 2), file_type=parquet
-              │       t1: DataSourceExec: file_groups={2 groups: [[/testdata/join/parquet_multiple_files/dim/d_dkey=C/C0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=C/C1.parquet], []]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [(D)], 2), file_type=parquet
-              │       t2: DataSourceExec: file_groups={2 groups: [[], [/testdata/join/parquet_multiple_files/dim/d_dkey=D/D0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=D/D1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [(D)], 2), file_type=parquet
+              │       t0: DataSourceExec: file_groups={2 groups: [[testdata/range_join/dim/d_dkey=A/A0.parquet, testdata/range_join/dim/d_dkey=A/A1.parquet], [testdata/range_join/dim/d_dkey=B/B0.parquet, testdata/range_join/dim/d_dkey=B/B1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [(B)], 2), file_type=parquet
+              │       t1: DataSourceExec: file_groups={2 groups: [[testdata/range_join/dim/d_dkey=C/C0.parquet, testdata/range_join/dim/d_dkey=C/C1.parquet], []]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [(D)], 2), file_type=parquet
+              │       t2: DataSourceExec: file_groups={2 groups: [[], [testdata/range_join/dim/d_dkey=D/D0.parquet, testdata/range_join/dim/d_dkey=D/D1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [(D)], 2), file_type=parquet
               │     DistributedLeafExec:
-              │       t0: DataSourceExec: file_groups={2 groups: [[/testdata/join/parquet_multiple_files/fact/f_dkey=A/A0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=A/A1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=A/A2.parquet], [/testdata/join/parquet_multiple_files/fact/f_dkey=B/B0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=B/B1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=B/B2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(B)], 2), file_type=parquet
-              │       t1: DataSourceExec: file_groups={2 groups: [[/testdata/join/parquet_multiple_files/fact/f_dkey=C/C0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=C/C1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=C/C2.parquet], []]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(D)], 2), file_type=parquet
-              │       t2: DataSourceExec: file_groups={2 groups: [[], [/testdata/join/parquet_multiple_files/fact/f_dkey=D/D0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=D/D1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=D/D2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(D)], 2), file_type=parquet
+              │       t0: DataSourceExec: file_groups={2 groups: [[testdata/range_join/fact/f_dkey=A/A0.parquet, testdata/range_join/fact/f_dkey=A/A1.parquet, testdata/range_join/fact/f_dkey=A/A2.parquet], [testdata/range_join/fact/f_dkey=B/B0.parquet, testdata/range_join/fact/f_dkey=B/B1.parquet, testdata/range_join/fact/f_dkey=B/B2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(B)], 2), file_type=parquet
+              │       t1: DataSourceExec: file_groups={2 groups: [[testdata/range_join/fact/f_dkey=C/C0.parquet, testdata/range_join/fact/f_dkey=C/C1.parquet, testdata/range_join/fact/f_dkey=C/C2.parquet], []]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(D)], 2), file_type=parquet
+              │       t2: DataSourceExec: file_groups={2 groups: [[], [testdata/range_join/fact/f_dkey=D/D0.parquet, testdata/range_join/fact/f_dkey=D/D1.parquet, testdata/range_join/fact/f_dkey=D/D2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(D)], 2), file_type=parquet
               └──────────────────────────────────────────────────
             "#);
         } else if task_count == Some(5) {
@@ -114,16 +107,16 @@ mod tests {
               │ SortExec: expr=[env@2 ASC NULLS LAST, timestamp@0 ASC NULLS LAST, service@3 ASC NULLS LAST, host@4 ASC NULLS LAST, value@1 ASC NULLS LAST], preserve_partitioning=[true]
               │   HashJoinExec: mode=Partitioned, join_type=Inner, on=[(d_dkey@3, f_dkey@2)], projection=[timestamp@4, value@5, env@0, service@1, host@2]
               │     DistributedLeafExec:
-              │       t0: DataSourceExec: file_groups={1 group: [[/testdata/join/parquet_multiple_files/dim/d_dkey=A/A0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=A/A1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [], 1), file_type=parquet
-              │       t1: DataSourceExec: file_groups={1 group: [[/testdata/join/parquet_multiple_files/dim/d_dkey=B/B0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=B/B1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [], 1), file_type=parquet
-              │       t2: DataSourceExec: file_groups={1 group: [[/testdata/join/parquet_multiple_files/dim/d_dkey=C/C0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=C/C1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [], 1), file_type=parquet
-              │       t3: DataSourceExec: file_groups={1 group: [[/testdata/join/parquet_multiple_files/dim/d_dkey=D/D0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=D/D1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [], 1), file_type=parquet
+              │       t0: DataSourceExec: file_groups={1 group: [[testdata/range_join/dim/d_dkey=A/A0.parquet, testdata/range_join/dim/d_dkey=A/A1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [], 1), file_type=parquet
+              │       t1: DataSourceExec: file_groups={1 group: [[testdata/range_join/dim/d_dkey=B/B0.parquet, testdata/range_join/dim/d_dkey=B/B1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [], 1), file_type=parquet
+              │       t2: DataSourceExec: file_groups={1 group: [[testdata/range_join/dim/d_dkey=C/C0.parquet, testdata/range_join/dim/d_dkey=C/C1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [], 1), file_type=parquet
+              │       t3: DataSourceExec: file_groups={1 group: [[testdata/range_join/dim/d_dkey=D/D0.parquet, testdata/range_join/dim/d_dkey=D/D1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [], 1), file_type=parquet
               │       t4: DataSourceExec: file_groups={1 group: [[]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [], 1), file_type=parquet
               │     DistributedLeafExec:
-              │       t0: DataSourceExec: file_groups={1 group: [[/testdata/join/parquet_multiple_files/fact/f_dkey=A/A0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=A/A1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=A/A2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [], 1), file_type=parquet
-              │       t1: DataSourceExec: file_groups={1 group: [[/testdata/join/parquet_multiple_files/fact/f_dkey=B/B0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=B/B1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=B/B2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [], 1), file_type=parquet
-              │       t2: DataSourceExec: file_groups={1 group: [[/testdata/join/parquet_multiple_files/fact/f_dkey=C/C0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=C/C1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=C/C2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [], 1), file_type=parquet
-              │       t3: DataSourceExec: file_groups={1 group: [[/testdata/join/parquet_multiple_files/fact/f_dkey=D/D0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=D/D1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=D/D2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [], 1), file_type=parquet
+              │       t0: DataSourceExec: file_groups={1 group: [[testdata/range_join/fact/f_dkey=A/A0.parquet, testdata/range_join/fact/f_dkey=A/A1.parquet, testdata/range_join/fact/f_dkey=A/A2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [], 1), file_type=parquet
+              │       t1: DataSourceExec: file_groups={1 group: [[testdata/range_join/fact/f_dkey=B/B0.parquet, testdata/range_join/fact/f_dkey=B/B1.parquet, testdata/range_join/fact/f_dkey=B/B2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [], 1), file_type=parquet
+              │       t2: DataSourceExec: file_groups={1 group: [[testdata/range_join/fact/f_dkey=C/C0.parquet, testdata/range_join/fact/f_dkey=C/C1.parquet, testdata/range_join/fact/f_dkey=C/C2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [], 1), file_type=parquet
+              │       t3: DataSourceExec: file_groups={1 group: [[testdata/range_join/fact/f_dkey=D/D0.parquet, testdata/range_join/fact/f_dkey=D/D1.parquet, testdata/range_join/fact/f_dkey=D/D2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [], 1), file_type=parquet
               │       t4: DataSourceExec: file_groups={1 group: [[]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [], 1), file_type=parquet
               └──────────────────────────────────────────────────
             "#);
@@ -137,13 +130,13 @@ mod tests {
               │ SortExec: expr=[env@2 ASC NULLS LAST, timestamp@0 ASC NULLS LAST, service@3 ASC NULLS LAST, host@4 ASC NULLS LAST, value@1 ASC NULLS LAST], preserve_partitioning=[true]
               │   HashJoinExec: mode=Partitioned, join_type=Inner, on=[(d_dkey@3, f_dkey@2)], projection=[timestamp@4, value@5, env@0, service@1, host@2]
               │     DistributedLeafExec:
-              │       t0: DataSourceExec: file_groups={2 groups: [[/testdata/join/parquet_multiple_files/dim/d_dkey=A/A0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=A/A1.parquet], [/testdata/join/parquet_multiple_files/dim/d_dkey=B/B0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=B/B1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [(B)], 2), file_type=parquet
-              │       t1: DataSourceExec: file_groups={2 groups: [[/testdata/join/parquet_multiple_files/dim/d_dkey=C/C0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=C/C1.parquet], [/testdata/join/parquet_multiple_files/dim/d_dkey=D/D0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=D/D1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [(D)], 2), file_type=parquet
-              │       t2: DataSourceExec: file_groups={2 groups: [[], [/testdata/join/parquet_multiple_files/dim/d_dkey=E/E0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=E/E1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [(E)], 2), file_type=parquet
+              │       t0: DataSourceExec: file_groups={2 groups: [[testdata/range_join/dim/d_dkey=A/A0.parquet, testdata/range_join/dim/d_dkey=A/A1.parquet], [testdata/range_join/dim/d_dkey=B/B0.parquet, testdata/range_join/dim/d_dkey=B/B1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [(B)], 2), file_type=parquet
+              │       t1: DataSourceExec: file_groups={2 groups: [[testdata/range_join/dim/d_dkey=C/C0.parquet, testdata/range_join/dim/d_dkey=C/C1.parquet], [testdata/range_join/dim/d_dkey=D/D0.parquet, testdata/range_join/dim/d_dkey=D/D1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [(D)], 2), file_type=parquet
+              │       t2: DataSourceExec: file_groups={2 groups: [[], [testdata/range_join/dim/d_dkey=E/E0.parquet, testdata/range_join/dim/d_dkey=E/E1.parquet]]}, projection=[env, service, host, d_dkey], output_partitioning=Range([d_dkey@3 ASC NULLS LAST], [(E)], 2), file_type=parquet
               │     DistributedLeafExec:
-              │       t0: DataSourceExec: file_groups={2 groups: [[/testdata/join/parquet_multiple_files/fact/f_dkey=A/A0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=A/A1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=A/A2.parquet], [/testdata/join/parquet_multiple_files/fact/f_dkey=B/B0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=B/B1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=B/B2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(B)], 2), file_type=parquet
-              │       t1: DataSourceExec: file_groups={2 groups: [[/testdata/join/parquet_multiple_files/fact/f_dkey=C/C0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=C/C1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=C/C2.parquet], [/testdata/join/parquet_multiple_files/fact/f_dkey=D/D0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=D/D1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=D/D2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(D)], 2), file_type=parquet
-              │       t2: DataSourceExec: file_groups={2 groups: [[], [/testdata/join/parquet_multiple_files/fact/f_dkey=E/E0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=E/E1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=E/E2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(E)], 2), file_type=parquet
+              │       t0: DataSourceExec: file_groups={2 groups: [[testdata/range_join/fact/f_dkey=A/A0.parquet, testdata/range_join/fact/f_dkey=A/A1.parquet, testdata/range_join/fact/f_dkey=A/A2.parquet], [testdata/range_join/fact/f_dkey=B/B0.parquet, testdata/range_join/fact/f_dkey=B/B1.parquet, testdata/range_join/fact/f_dkey=B/B2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(B)], 2), file_type=parquet
+              │       t1: DataSourceExec: file_groups={2 groups: [[testdata/range_join/fact/f_dkey=C/C0.parquet, testdata/range_join/fact/f_dkey=C/C1.parquet, testdata/range_join/fact/f_dkey=C/C2.parquet], [testdata/range_join/fact/f_dkey=D/D0.parquet, testdata/range_join/fact/f_dkey=D/D1.parquet, testdata/range_join/fact/f_dkey=D/D2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(D)], 2), file_type=parquet
+              │       t2: DataSourceExec: file_groups={2 groups: [[], [testdata/range_join/fact/f_dkey=E/E0.parquet, testdata/range_join/fact/f_dkey=E/E1.parquet, testdata/range_join/fact/f_dkey=E/E2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(E)], 2), file_type=parquet
               └──────────────────────────────────────────────────
             "#);
         }
@@ -181,12 +174,13 @@ mod tests {
         "#;
 
         // Use a four-worker context with range-partitioned tables.
+        let fixture = RangeJoinFixture::try_new()?;
         let (mut distributed_ctx, _guard, _) =
             start_localhost_context(4, DefaultSessionBuilder).await;
         set_configs(&mut distributed_ctx);
-        register_tables(&distributed_ctx, &["A", "B", "C", "D"]).await?;
+        register_tables(&fixture, &distributed_ctx, &["A", "B", "C", "D"]).await?;
         let (distributed_plan, distributed_results) =
-            execute_query(&distributed_ctx, query).await?;
+            execute_query(&fixture, &distributed_ctx, query).await?;
 
         // The join and key-preserving aggregation stay task-local; grouping by env and
         // time requires a shuffle.
@@ -209,11 +203,11 @@ mod tests {
             │         HashJoinExec: mode=Partitioned, join_type=Inner, on=[(d_dkey@1, f_dkey@2)], projection=[f_dkey@4, env@0, timestamp@2, value@3]
             │           FilterExec: service@1 = log, projection=[env@0, d_dkey@2]
             │             DistributedLeafExec:
-            │               t0: DataSourceExec: file_groups={2 groups: [[/testdata/join/parquet_multiple_files/dim/d_dkey=A/A0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=A/A1.parquet], [/testdata/join/parquet_multiple_files/dim/d_dkey=B/B0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=B/B1.parquet]]}, projection=[env, service, d_dkey], output_partitioning=Range([d_dkey@2 ASC NULLS LAST], [(B)], 2), file_type=parquet, predicate=service@1 = log, pruning_predicate=service_null_count@2 != row_count@3 AND service_min@0 <= log AND log <= service_max@1, required_guarantees=[service in (log)]
-            │               t1: DataSourceExec: file_groups={2 groups: [[/testdata/join/parquet_multiple_files/dim/d_dkey=C/C0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=C/C1.parquet], [/testdata/join/parquet_multiple_files/dim/d_dkey=D/D0.parquet, /testdata/join/parquet_multiple_files/dim/d_dkey=D/D1.parquet]]}, projection=[env, service, d_dkey], output_partitioning=Range([d_dkey@2 ASC NULLS LAST], [(D)], 2), file_type=parquet, predicate=service@1 = log, pruning_predicate=service_null_count@2 != row_count@3 AND service_min@0 <= log AND log <= service_max@1, required_guarantees=[service in (log)]
+            │               t0: DataSourceExec: file_groups={2 groups: [[testdata/range_join/dim/d_dkey=A/A0.parquet, testdata/range_join/dim/d_dkey=A/A1.parquet], [testdata/range_join/dim/d_dkey=B/B0.parquet, testdata/range_join/dim/d_dkey=B/B1.parquet]]}, projection=[env, service, d_dkey], output_partitioning=Range([d_dkey@2 ASC NULLS LAST], [(B)], 2), file_type=parquet, predicate=service@1 = log, pruning_predicate=service_null_count@2 != row_count@3 AND service_min@0 <= log AND log <= service_max@1, required_guarantees=[service in (log)]
+            │               t1: DataSourceExec: file_groups={2 groups: [[testdata/range_join/dim/d_dkey=C/C0.parquet, testdata/range_join/dim/d_dkey=C/C1.parquet], [testdata/range_join/dim/d_dkey=D/D0.parquet, testdata/range_join/dim/d_dkey=D/D1.parquet]]}, projection=[env, service, d_dkey], output_partitioning=Range([d_dkey@2 ASC NULLS LAST], [(D)], 2), file_type=parquet, predicate=service@1 = log, pruning_predicate=service_null_count@2 != row_count@3 AND service_min@0 <= log AND log <= service_max@1, required_guarantees=[service in (log)]
             │           DistributedLeafExec:
-            │             t0: DataSourceExec: file_groups={2 groups: [[/testdata/join/parquet_multiple_files/fact/f_dkey=A/A0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=A/A1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=A/A2.parquet], [/testdata/join/parquet_multiple_files/fact/f_dkey=B/B0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=B/B1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=B/B2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(B)], 2), file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-            │             t1: DataSourceExec: file_groups={2 groups: [[/testdata/join/parquet_multiple_files/fact/f_dkey=C/C0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=C/C1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=C/C2.parquet], [/testdata/join/parquet_multiple_files/fact/f_dkey=D/D0.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=D/D1.parquet, /testdata/join/parquet_multiple_files/fact/f_dkey=D/D2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(D)], 2), file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+            │             t0: DataSourceExec: file_groups={2 groups: [[testdata/range_join/fact/f_dkey=A/A0.parquet, testdata/range_join/fact/f_dkey=A/A1.parquet, testdata/range_join/fact/f_dkey=A/A2.parquet], [testdata/range_join/fact/f_dkey=B/B0.parquet, testdata/range_join/fact/f_dkey=B/B1.parquet, testdata/range_join/fact/f_dkey=B/B2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(B)], 2), file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+            │             t1: DataSourceExec: file_groups={2 groups: [[testdata/range_join/fact/f_dkey=C/C0.parquet, testdata/range_join/fact/f_dkey=C/C1.parquet, testdata/range_join/fact/f_dkey=C/C2.parquet], [testdata/range_join/fact/f_dkey=D/D0.parquet, testdata/range_join/fact/f_dkey=D/D1.parquet, testdata/range_join/fact/f_dkey=D/D2.parquet]]}, projection=[timestamp, value, f_dkey], output_partitioning=Range([f_dkey@2 ASC NULLS LAST], [(D)], 2), file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
             └──────────────────────────────────────────────────
         "#);
 
@@ -245,45 +239,45 @@ mod tests {
         options.optimizer.hash_join_single_partition_threshold_rows = 0;
     }
 
-    async fn register_tables(ctx: &SessionContext, partition_keys: &[&str]) -> Result<()> {
+    async fn register_tables(
+        fixture: &RangeJoinFixture,
+        ctx: &SessionContext,
+        partition_keys: &[&str],
+    ) -> Result<()> {
+        let file_pattern = format!("[{}]*.parquet", partition_keys.join(""));
         for (name, partition_column) in [("dim", "d_dkey"), ("fact", "f_dkey")] {
-            let output_partitioning = Partitioning::Range(RangePartitioning::try_new(
-                vec![col(partition_column).sort(true, false)],
-                partition_keys[1..]
-                    .iter()
-                    .map(|key| SplitPoint::new(vec![ScalarValue::Utf8(Some(key.to_string()))]))
-                    .collect(),
-            )?);
-            let mut options = ListingOptions::new(Arc::new(ParquetFormat::default()))
-                .with_table_partition_cols(vec![(partition_column.to_string(), DataType::Utf8)])
-                .with_output_partitioning(Some(output_partitioning));
-            if name == "fact" {
-                options = options.with_file_sort_order(vec![vec![
+            let sort_order = if name == "fact" {
+                vec![vec![
                     col(partition_column).sort(true, false),
                     col("timestamp").sort(true, false),
-                ]]);
-            }
-            // Select keys by filename: the glob ignores Hive partition directories.
-            let config = ListingTableConfig::new(ListingTableUrl::parse(testdata_path(&format!(
-                "join/parquet_multiple_files/{name}/[{}]*.parquet",
-                partition_keys.join(""),
-            )))?)
-            .with_listing_options(options)
-            .infer_schema(&ctx.state())
-            .await?;
-            ctx.register_table(name, Arc::new(ListingTable::try_new(config)?))?;
+                ]]
+            } else {
+                vec![]
+            };
+            fixture
+                .register_table(
+                    ctx,
+                    name,
+                    partition_column,
+                    &file_pattern,
+                    &partition_keys[1..],
+                    sort_order,
+                )
+                .await?;
         }
         Ok(())
     }
 
     async fn execute_query(
+        fixture: &RangeJoinFixture,
         ctx: &SessionContext,
         query: &'static str,
     ) -> Result<(String, Vec<RecordBatch>)> {
         let df = ctx.sql(query).await?;
         let (state, logical_plan) = df.into_parts();
         let physical_plan = state.create_physical_plan(&logical_plan).await?;
-        let distributed_plan = display_plan_ascii(physical_plan.as_ref(), false);
+        let distributed_plan =
+            fixture.normalize_plan(display_plan_ascii(physical_plan.as_ref(), false));
 
         let distributed_results = collect(physical_plan, state.task_ctx()).await?;
         pretty::print_batches(&distributed_results)?;
