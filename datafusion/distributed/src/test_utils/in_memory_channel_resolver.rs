@@ -43,6 +43,7 @@ impl InMemoryChannelResolver {
         let mut client = Some(client);
         let channel = Endpoint::try_from(DUMMY_URL)
             .expect("Invalid dummy URL for building an endpoint. This should never happen")
+            .initial_connection_window_size(grpc::MAX_CONNECTION_WINDOW_SIZE)
             .connect_with_connector_lazy(tower::service_fn(move |_| {
                 let client = client
                     .take()
@@ -169,6 +170,7 @@ pub async fn start_in_memory_cluster(
         let mut client = Some(client);
         let channel = Endpoint::try_from(format!("{DUMMY_URL_PREFIX}{i}"))
             .expect("Invalid dummy URL for building an endpoint")
+            .initial_connection_window_size(grpc::MAX_CONNECTION_WINDOW_SIZE)
             .connect_with_connector_lazy(tower::service_fn(move |_| {
                 let client = client.take().expect("Client taken twice");
                 async move { Ok::<_, std::io::Error>(TokioIo::new(client)) }

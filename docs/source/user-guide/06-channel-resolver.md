@@ -84,3 +84,26 @@ let worker = Worker::from_session_builder(move |ctx: WorkerQueryContext| {
     }
 });
 ```
+
+## HTTP/2 flow-control windows
+
+Each partition a worker sends is read over its own gRPC call, and all calls to
+one worker share one HTTP/2 connection. Data that has arrived but has not been
+read yet counts against both the call's flow-control window and the
+connection's window. A query can leave some partitions unread while it waits
+for others: for example, a sort-preserving merge waits for the first batch of
+every input. If the unread calls fill the connection window, the partition the
+query is waiting for cannot receive data, and the query hangs.
+
+`grpc::DefaultChannelResolver` sets the connection window to the HTTP/2 maximum
+(`2^31 - 1` bytes), so that unread calls are limited only by their own window.
+If you build your own Tonic channel, configure its `Endpoint` the same way:
+
+```rust
+let endpoint = Endpoint::from_shared(url.to_string())?
+    .initial_connection_window_size(i32::MAX as u32);
+```
+
+The connection window must stay larger than the stream window (Hyper's client
+default is 2 MiB) multiplied by the number of calls that can be left unread at
+once. Do not enable `http2_adaptive_window`, which overrides both windows.

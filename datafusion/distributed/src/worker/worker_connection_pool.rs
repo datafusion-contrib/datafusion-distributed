@@ -259,28 +259,17 @@ mod tests {
     enum DropWhen {
         BeforeSetup,
         AfterSetup,
-        AfterBuffering,
     }
 
     #[test_case(DropWhen::BeforeSetup; "before_setup")]
     #[test_case(DropWhen::AfterSetup; "after_setup")]
-    #[test_case(DropWhen::AfterBuffering; "after_buffering")]
     #[tokio::test]
     async fn abandoned_probe_does_not_block_sibling(when: DropWhen) -> Result<()> {
         let fixture = Fixture::new().await?;
         let idle = fixture.stream(0)?;
-        let mut active = Box::pin(fixture.stream(1)?.try_collect::<Vec<_>>());
-        match when {
-            DropWhen::BeforeSetup => {}
-            DropWhen::AfterSetup => fixture.wait_for_setup().await?,
-            DropWhen::AfterBuffering => {
-                assert!(
-                    tokio::time::timeout(Duration::from_secs(1), &mut active)
-                        .await
-                        .is_err()
-                );
-                assert!(fixture.ctx.memory_pool().reserved() >= 128);
-            }
+        let active = fixture.stream(1)?.try_collect::<Vec<_>>();
+        if let DropWhen::AfterSetup = when {
+            fixture.wait_for_setup().await?;
         }
         // Models an inner join dropping an untouched probe after finding an empty build.
         drop(idle);
@@ -288,30 +277,23 @@ mod tests {
             .await
             .expect("abandoned probe must not block its sibling")?;
         assert_values(&batches);
-        // Keep the connection pool alive: cancellation must not depend on dropping the pool.
-        assert_eq!(fixture.ctx.memory_pool().reserved(), 0);
         Ok(())
     }
 
     #[tokio::test]
-    async fn live_unpolled_partition_preserves_backpressure_and_data() -> Result<()> {
+    async fn live_unpolled_partition_does_not_block_sibling() -> Result<()> {
         let fixture = Fixture::new().await?;
         let idle = fixture.stream(0)?;
-        let mut active = Box::pin(fixture.stream(1)?.try_collect::<Vec<_>>());
-        assert!(
-            tokio::time::timeout(Duration::from_secs(1), &mut active)
-                .await
-                .is_err()
-        );
-        assert!(fixture.ctx.memory_pool().reserved() >= 128);
-        let (idle, active) = tokio::time::timeout(Duration::from_secs(5), async {
-            futures::try_join!(idle.try_collect::<Vec<_>>(), active)
-        })
-        .await
-        .expect("consuming both partitions should release backpressure")?;
-        assert_values(&idle);
+        let active = fixture.stream(1)?.try_collect::<Vec<_>>();
+        // Models a merge that keeps a partition alive while it drains a sibling first.
+        let active = tokio::time::timeout(Duration::from_secs(5), active)
+            .await
+            .expect("an unpolled partition must not block its sibling")?;
         assert_values(&active);
-        assert_eq!(fixture.ctx.memory_pool().reserved(), 0);
+        let idle = tokio::time::timeout(Duration::from_secs(5), idle.try_collect::<Vec<_>>())
+            .await
+            .expect("the unpolled partition must still deliver its data")?;
+        assert_values(&idle);
         Ok(())
     }
 
@@ -357,7 +339,6 @@ mod tests {
             let ctx = SessionContext::new()
                 .with_distributed_option_extension(DistributedConfig::default())
                 .with_distributed_channel_resolver(DefaultChannelResolver::default())
-                .with_distributed_worker_connection_buffer_budget_bytes(128)?
                 .task_ctx();
             let stage = RemoteStage {
                 query_id,

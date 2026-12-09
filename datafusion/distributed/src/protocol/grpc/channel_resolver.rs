@@ -26,6 +26,12 @@ pub(crate) static DEFAULT_CHANNEL_RESOLVER_PER_RUNTIME: LazyLock<
     >,
 > = LazyLock::new(|| moka::sync::Cache::builder().max_capacity(256).build());
 
+/// Every partition is read over its own HTTP/2 stream, and data that arrived but was not read
+/// yet counts against the connection window too. With a connection window as large as HTTP/2
+/// allows, partitions left unread only hold their own stream window, and cannot starve a sibling
+/// partition that a query waits for.
+pub(crate) const MAX_CONNECTION_WINDOW_SIZE: u32 = i32::MAX as u32;
+
 pub type BoxCloneSyncChannel = tower::util::BoxCloneSyncService<
     http::Request<Body>,
     http::Response<Body>,
@@ -66,11 +72,13 @@ impl DefaultChannelResolver {
         let channel = self.cache.get_with_by_ref(url, move || {
             let url = url.to_string();
             async move {
-                let endpoint = Channel::from_shared(url.clone()).map_err(|err| {
-                    config_datafusion_err!(
-                        "Invalid URL '{url}' returned by WorkerResolver implementation: {err}"
-                    )
-                })?;
+                let endpoint = Channel::from_shared(url.clone())
+                    .map_err(|err| {
+                        config_datafusion_err!(
+                            "Invalid URL '{url}' returned by WorkerResolver implementation: {err}"
+                        )
+                    })?
+                    .initial_connection_window_size(MAX_CONNECTION_WINDOW_SIZE);
                 let mut channel = endpoint.connect().await.map_err(|err| {
                     DataFusionError::Context(
                         format!("{err:?}"),

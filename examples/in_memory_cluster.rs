@@ -75,6 +75,9 @@ impl InMemoryChannelResolver {
         let mut client = Some(client);
         let channel = Endpoint::try_from(DUMMY_URL)
             .expect("Invalid dummy URL for building an endpoint. This should never happen")
+            // Each partition is its own HTTP/2 stream; a full connection window would let
+            // unread partitions starve the ones a query waits on.
+            .initial_connection_window_size(i32::MAX as u32)
             .connect_with_connector_lazy(tower::service_fn(move |_| {
                 let client = client
                     .take()

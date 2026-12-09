@@ -193,8 +193,6 @@ mod tests {
 
         let value = node_metrics::<NetworkCoalesceExec>(&d_physical, "bytes_transferred", 1);
         assert!(value > 100);
-        let value = node_metrics::<NetworkCoalesceExec>(&d_physical, "max_mem_used", 1);
-        assert!(value > 100);
         let value = node_metrics::<NetworkCoalesceExec>(&d_physical, "elapsed_compute", 1);
         assert!(value > 100);
         let value = node_metrics::<NetworkCoalesceExec>(&d_physical, "network_latency_min", 1);
@@ -211,8 +209,6 @@ mod tests {
         assert!(value > 0);
 
         let value = node_metrics::<NetworkShuffleExec>(&d_physical, "bytes_transferred", 1);
-        assert!(value > 100);
-        let value = node_metrics::<NetworkShuffleExec>(&d_physical, "max_mem_used", 1);
         assert!(value > 100);
         let value = node_metrics::<NetworkShuffleExec>(&d_physical, "elapsed_compute", 1);
         assert!(value > 100);

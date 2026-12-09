@@ -1,5 +1,5 @@
 use crate::config_extension_ext::set_distributed_option_extension;
-use crate::grpc::BoxCloneSyncChannel;
+use crate::grpc::{BoxCloneSyncChannel, MAX_CONNECTION_WINDOW_SIZE};
 use crate::worker::task_data::TaskDataMetrics;
 use crate::{DistributedConfig, DistributedExt, TaskData, TaskKey, Worker};
 use arrow_ipc::CompressionType;
@@ -53,6 +53,7 @@ impl MemoryWorkerHandle {
         let mut client = Some(client);
         let channel = Endpoint::try_from(format!("http://localhost:{task_index}"))
             .expect("Invalid dummy URL for building an endpoint. This should never happen")
+            .initial_connection_window_size(MAX_CONNECTION_WINDOW_SIZE)
             .connect_with_connector_lazy(tower::service_fn(move |_| {
                 let client = client
                     .take()

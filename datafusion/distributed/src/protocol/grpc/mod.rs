@@ -16,7 +16,9 @@ mod worker_service;
 pub const TASK_KEY_QUERY_ID_HEADER: &str = "x-datafusion-distributed-task-key-query-id";
 
 // TODO: this should not be exposed.
-pub(crate) use channel_resolver::DEFAULT_CHANNEL_RESOLVER_PER_RUNTIME;
+pub(crate) use channel_resolver::{
+    DEFAULT_CHANNEL_RESOLVER_PER_RUNTIME, MAX_CONNECTION_WINDOW_SIZE,
+};
 
 pub use channel_resolver::{BoxCloneSyncChannel, DefaultChannelResolver};
 pub use generated::worker::worker_service_client::WorkerServiceClient;
