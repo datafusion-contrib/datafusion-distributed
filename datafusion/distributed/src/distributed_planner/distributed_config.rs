@@ -47,6 +47,9 @@ extensions_options! {
         /// The compression used for sending data over the network between workers.
         /// It can be set to either `zstd`, `lz4` or `none`.
         pub compression: String, default = "lz4".to_string()
+        /// The Zstd compression level used for network IPC batches. A value of 0 uses Zstd's
+        /// default compression level. This option has no effect for other compression codecs.
+        pub zstd_compression_level: i32, default = 0
         /// Overrides `datafusion.execution.batch_size` for worker-executed stages. Because
         /// `RepartitionExec` reads `session_config().batch_size()` at execute time to size its
         /// output batches (via its internal `LimitedBatchCoalescer`), this knob lets users tune

@@ -167,17 +167,18 @@ impl pb::worker_service_server::WorkerService for Worker {
         let mut flight_streams = Vec::with_capacity(arrow_streams.len());
         for (partition, arrow_stream) in partition_range.zip(arrow_streams) {
             let flight_stream =
-                build_flight_data_stream(arrow_stream, compression)?.map(move |msg| {
-                    // For each FlightData produced by this stream, mark it with the appropriate
-                    // partition. This stream will be merged with several others from other partitions,
-                    // so marking it with the original partition allows it to be deconstructed into
-                    // the original per-partition streams in later steps.
-                    let flight_data = pb::FlightAppMetadata {
-                        partition: partition as u64,
-                        created_timestamp_unix_nanos: now_ns::<u64>(),
-                    };
-                    msg.map(|v| v.with_app_metadata(flight_data.encode_to_vec()))
-                });
+                build_flight_data_stream(arrow_stream, compression, d_cfg.zstd_compression_level)?
+                    .map(move |msg| {
+                        // For each FlightData produced by this stream, mark it with the appropriate
+                        // partition. This stream will be merged with several others from other partitions,
+                        // so marking it with the original partition allows it to be deconstructed into
+                        // the original per-partition streams in later steps.
+                        let flight_data = pb::FlightAppMetadata {
+                            partition: partition as u64,
+                            created_timestamp_unix_nanos: now_ns::<u64>(),
+                        };
+                        msg.map(|v| v.with_app_metadata(flight_data.encode_to_vec()))
+                    });
 
             flight_streams.push(flight_stream);
         }
@@ -436,13 +437,17 @@ fn missing(field: &'static str) -> impl FnOnce() -> Status {
 fn build_flight_data_stream(
     stream: SendableRecordBatchStream,
     compression_type: Option<CompressionType>,
+    zstd_compression_level: i32,
 ) -> datafusion::common::Result<FlightDataEncoder, Status> {
+    let compression_level = matches!(compression_type, Some(CompressionType::ZSTD))
+        .then_some(zstd_compression_level)
+        .filter(|level| *level != 0);
+    let write_options = IpcWriteOptions::default()
+        .try_with_compression(compression_type)
+        .and_then(|options| options.try_with_compression_level(compression_level))
+        .map_err(|err| Status::invalid_argument(err.to_string()))?;
     let stream = FlightDataEncoderBuilder::new()
-        .with_options(
-            IpcWriteOptions::default()
-                .try_with_compression(compression_type)
-                .map_err(|err| Status::internal(err.to_string()))?,
-        )
+        .with_options(write_options)
         .with_schema(stream.schema())
         // This tells the encoder to send dictionaries across the wire as-is.
         // The alternative (`DictionaryHandling::Hydrate`) would expand the dictionaries
