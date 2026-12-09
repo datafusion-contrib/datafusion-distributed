@@ -389,6 +389,7 @@ async fn _inject_network_boundaries(
         let shuffle = Arc::new(NetworkShuffleExec::from_stage(
             result.input_stage,
             result.input_properties,
+            result.global_range_properties,
         ));
         Ok(nb_ctx.plan_with_task_count(shuffle, result.consumer_task_count))
     }

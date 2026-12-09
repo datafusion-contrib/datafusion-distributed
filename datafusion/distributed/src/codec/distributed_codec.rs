@@ -116,6 +116,7 @@ impl PhysicalExtensionCodec for DistributedCodec {
                 salt,
                 ordering,
                 output_partitioning,
+                producer_input_partitioning,
             })
             | DistributedExecNode::NetworkRangeShuffle(NetworkShuffleExecProto {
                 schema,
@@ -126,6 +127,7 @@ impl PhysicalExtensionCodec for DistributedCodec {
                 salt,
                 ordering,
                 output_partitioning,
+                producer_input_partitioning,
             }) => {
                 let schema: Schema = schema
                     .as_ref()
@@ -146,6 +148,20 @@ impl PhysicalExtensionCodec for DistributedCodec {
                     &schema,
                     proto_converter,
                 )?;
+                let producer_input_range = match parse_protobuf_partitioning(
+                    producer_input_partitioning.as_ref(),
+                    &decode_ctx,
+                    &schema,
+                    proto_converter,
+                )? {
+                    Some(Partitioning::Range(range)) => Some(range),
+                    Some(other) => {
+                        return Err(proto_error(format!(
+                            "NetworkShuffleExec producer_input_partitioning must be Range, got {other}"
+                        )));
+                    }
+                    None => None,
+                };
 
                 let sort_exprs =
                     parse_physical_sort_exprs(&ordering, &decode_ctx, &schema, proto_converter)?;
@@ -173,6 +189,7 @@ impl PhysicalExtensionCodec for DistributedCodec {
                     parse_stage_proto(input_stage, inputs)?,
                     mode,
                 );
+                shuffle.producer_input_range = producer_input_range;
                 if let Some(output_partitioning) = output_partitioning {
                     shuffle.properties = Arc::new(
                         shuffle
@@ -398,6 +415,17 @@ impl PhysicalExtensionCodec for DistributedCodec {
                 } else {
                     None
                 },
+                producer_input_partitioning: node
+                    .producer_input_range
+                    .as_ref()
+                    .map(|range| {
+                        serialize_partitioning(
+                            &Partitioning::Range(range.clone()),
+                            self,
+                            proto_converter,
+                        )
+                    })
+                    .transpose()?,
             };
 
             let node = if is_range {
@@ -707,6 +735,10 @@ pub struct NetworkShuffleExecProto {
     /// Present only on [DistributedExecNode::NetworkRangeShuffle].
     #[prost(message, optional, tag = "8")]
     output_partitioning: Option<protobuf::Partitioning>,
+    /// Complete global input range partitioning of the producer stage before task specialization.
+    /// Present only for multi-task same-key range-to-range shuffles.
+    #[prost(message, optional, tag = "9")]
+    producer_input_partitioning: Option<protobuf::Partitioning>,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -787,6 +819,7 @@ fn new_network_shuffle_exec(
     NetworkShuffleExec {
         properties,
         producer_partitioning: partitioning,
+        producer_input_range: None,
         worker_connections: WorkerConnectionPool::new(input_stage.task_count()),
         input_stage,
         mode,
@@ -1419,6 +1452,74 @@ mod tests {
             decoded_exec.properties.output_partitioning(),
             &Partitioning::Range(local)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_roundtrip_range_shuffle_with_producer_input_range() -> datafusion::common::Result<()> {
+        use datafusion::arrow::compute::SortOptions;
+        use datafusion::common::{ScalarValue, SplitPoint};
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, RangePartitioning};
+
+        let codec = DistributedCodec;
+        let ctx = create_context();
+
+        let schema = schema_i32("a");
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("a", 0)),
+            SortOptions::default(),
+        )])
+        .unwrap();
+        let input_range = RangePartitioning::try_new(
+            ordering.clone(),
+            vec![
+                SplitPoint::new(vec![ScalarValue::Int32(Some(15))]),
+                SplitPoint::new(vec![ScalarValue::Int32(Some(45))]),
+            ],
+        )?;
+        let output_range = RangePartitioning::try_new(
+            ordering.clone(),
+            vec![
+                SplitPoint::new(vec![ScalarValue::Int32(Some(10))]),
+                SplitPoint::new(vec![ScalarValue::Int32(Some(30))]),
+                SplitPoint::new(vec![ScalarValue::Int32(Some(50))]),
+            ],
+        )?;
+        let local_range = RangePartitioning::try_new(
+            ordering,
+            vec![SplitPoint::new(vec![ScalarValue::Int32(Some(10))])],
+        )?;
+
+        let mut shuffle = new_network_shuffle_exec(
+            Partitioning::Range(output_range.clone()),
+            EquivalenceProperties::new(schema),
+            dummy_stage(),
+            ShuffleMode::Direct,
+        );
+        shuffle.producer_input_range = Some(input_range.clone());
+        shuffle.properties = Arc::new(
+            shuffle
+                .properties
+                .as_ref()
+                .clone()
+                .with_partitioning(Partitioning::Range(local_range.clone())),
+        );
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(shuffle);
+
+        let mut buf = Vec::new();
+        codec.try_encode(plan, &mut buf, &default_proto_converter())?;
+        let decoded = codec.try_decode(&buf, &[], &ctx, &default_proto_converter())?;
+
+        let decoded_exec = decoded.downcast_ref::<NetworkShuffleExec>().unwrap();
+        assert_eq!(
+            decoded_exec.producer_partitioning,
+            Partitioning::Range(output_range)
+        );
+        assert_eq!(
+            decoded_exec.properties.output_partitioning(),
+            &Partitioning::Range(local_range)
+        );
+        assert_eq!(decoded_exec.producer_input_range, Some(input_range));
         Ok(())
     }
 }

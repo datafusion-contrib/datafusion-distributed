@@ -1,6 +1,11 @@
-use crate::common::{RangePartitionLayout, require_one_child};
+use crate::common::{
+    RangePartitionLayout, range_partitionings_compatible, require_one_child,
+    slice_range_partitioning,
+};
 use crate::distributed_planner::ProducerHead;
-use crate::execution_plans::common::{salted_partitioning, scale_partitioning};
+use crate::execution_plans::common::{
+    drain_empty_streams, salted_partitioning, scale_partitioning,
+};
 use crate::stage::{LocalStage, Stage};
 use crate::worker::{PartitionMapping, WorkerConnectionPool};
 use crate::{DistributedTaskContext, MaybeEncoded, NetworkBoundary};
@@ -9,7 +14,7 @@ use datafusion::common::{Result, not_impl_err, plan_err};
 use datafusion::error::DataFusionError;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::{Partitioning, PhysicalExpr};
+use datafusion::physical_expr::{Partitioning, PhysicalExpr, RangePartitioning};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -129,9 +134,19 @@ pub struct NetworkShuffleExec {
     /// In TwoPhase mode `properties` advertises UnknownPartitioning since salt breaks hash
     /// guarantees, so the original hash expressions are retained here too.
     pub(crate) producer_partitioning: Partitioning,
+    /// Complete global input range partitioning of the producer stage before task specialization.
+    /// Present only for multi-task same-key range-to-range shuffles whose producer stage preserves
+    /// [RangePartitionLayout], letting consumers skip disjoint producer tasks and narrow each
+    /// producer's [RepartitionExec] to its reachable output range.
+    pub(crate) producer_input_range: Option<RangePartitioning>,
     pub(crate) input_stage: Stage,
     pub(crate) worker_connections: WorkerConnectionPool,
     pub(crate) mode: ShuffleMode,
+}
+
+struct ShuffleFetches {
+    real: Vec<ProducerFetch>,
+    empty_drains: Vec<(String, ProducerFetch)>,
 }
 
 struct ProducerFetch {
@@ -168,8 +183,27 @@ impl NetworkShuffleExec {
         }
     }
 
-    pub(crate) fn from_stage(input_stage: Stage, input_properties: Arc<PlanProperties>) -> Self {
+    pub(crate) fn from_stage(
+        input_stage: Stage,
+        input_properties: Arc<PlanProperties>,
+        global_range_properties: Option<Arc<PlanProperties>>,
+    ) -> Self {
         let producer_partitioning = input_properties.partitioning.clone();
+        let producer_input_range = match (&producer_partitioning, global_range_properties) {
+            (Partitioning::Range(output_range), Some(global_props))
+                if input_stage.task_count() > 1 =>
+            {
+                match &global_props.partitioning {
+                    Partitioning::Range(input_range)
+                        if range_partitionings_compatible(input_range, output_range) =>
+                    {
+                        Some(input_range.clone())
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let base_properties = Arc::new(PlanProperties::new(
             input_properties.equivalence_properties().clone(),
             producer_partitioning.clone(),
@@ -180,6 +214,7 @@ impl NetworkShuffleExec {
         Self {
             properties,
             producer_partitioning,
+            producer_input_range,
             worker_connections: WorkerConnectionPool::new(input_stage.task_count()),
             input_stage,
             mode: ShuffleMode::Direct,
@@ -200,6 +235,7 @@ impl NetworkShuffleExec {
         Self {
             properties,
             producer_partitioning: self.producer_partitioning.clone(),
+            producer_input_range: None,
             worker_connections: self.worker_connections.clone(),
             input_stage: self.input_stage.clone(),
             mode: ShuffleMode::TwoPhase {
@@ -256,6 +292,7 @@ impl NetworkShuffleExec {
                 metrics_set: Default::default(),
             }),
             input_properties,
+            None,
         ))
     }
     fn producer_fetches(
@@ -263,19 +300,97 @@ impl NetworkShuffleExec {
         task_context: DistributedTaskContext,
         consumer_partition: usize,
         producer_task_count: usize,
-    ) -> Result<Vec<ProducerFetch>> {
+    ) -> Result<ShuffleFetches> {
         let task_index = task_context.task_index;
         if !matches!(self.mode, ShuffleMode::Direct) {
             // TwoPhase: each consumer task reads from exactly one producer task.
-            return Ok(vec![ProducerFetch {
-                producer_task: consumer_partition,
-                mapping: PartitionMapping {
-                    target_partition_range: task_index..task_index + 1,
-                    target_partition: task_index,
-                    consumer_partition,
-                },
-                producer_head: self.producer_head(task_context.task_count)?,
-            }]);
+            return Ok(ShuffleFetches {
+                real: vec![ProducerFetch {
+                    producer_task: consumer_partition,
+                    mapping: PartitionMapping {
+                        target_partition_range: task_index..task_index + 1,
+                        target_partition: task_index,
+                        consumer_partition,
+                    },
+                    producer_head: self.producer_head(task_context.task_count)?,
+                }],
+                empty_drains: vec![],
+            });
+        }
+
+        if let Partitioning::Range(output_range) = &self.producer_partitioning
+            && let Some(input_range) = &self.producer_input_range
+            && producer_task_count > 1
+        {
+            let consumer_layout =
+                RangePartitionLayout::try_new(output_range.clone(), task_context.task_count)?;
+            let consumer_slice = consumer_layout.task_slice(task_index)?;
+            let Some(global_partition) = consumer_slice.global_partition(consumer_partition) else {
+                // Padding must not fetch a neighboring task's partition.
+                return Ok(ShuffleFetches {
+                    real: vec![],
+                    empty_drains: vec![],
+                });
+            };
+            let consumer_range = consumer_slice.global_range();
+            let producer_layout =
+                RangePartitionLayout::try_new(input_range.clone(), producer_task_count)?;
+            let preserve_order = self.properties.output_ordering().is_some();
+
+            let mut real = Vec::with_capacity(producer_task_count);
+            let mut empty_drains = Vec::new();
+            for producer_task in 0..producer_task_count {
+                let reachable = producer_layout.reachable_outputs(producer_task, output_range)?;
+                if reachable.is_empty() {
+                    // Empty producer tasks still participate in dynamic-filter and
+                    // task-completion reporting; drain them once from global partition 0.
+                    if global_partition == 0 {
+                        let empty_head = ProducerHead::RepartitionExec {
+                            partitioning: MaybeEncoded::Decoded(Partitioning::Range(
+                                RangePartitioning::try_new(
+                                    output_range.ordering().clone(),
+                                    vec![],
+                                )?,
+                            )),
+                            preserve_order,
+                        };
+                        empty_drains.push((
+                            format!("empty producer task {producer_task}"),
+                            ProducerFetch {
+                                producer_task,
+                                mapping: PartitionMapping {
+                                    target_partition_range: 0..1,
+                                    target_partition: 0,
+                                    consumer_partition,
+                                },
+                                producer_head: empty_head,
+                            },
+                        ));
+                    }
+                    continue;
+                }
+
+                let overlap_start = consumer_range.start.max(reachable.start);
+                let overlap_end = consumer_range.end.min(reachable.end);
+                if global_partition < overlap_start || global_partition >= overlap_end {
+                    continue;
+                }
+                let narrowed_range = slice_range_partitioning(output_range, reachable.clone())?;
+                real.push(ProducerFetch {
+                    producer_task,
+                    mapping: PartitionMapping {
+                        target_partition_range: (overlap_start - reachable.start)
+                            ..(overlap_end - reachable.start),
+                        target_partition: global_partition - reachable.start,
+                        consumer_partition,
+                    },
+                    producer_head: ProducerHead::RepartitionExec {
+                        partitioning: MaybeEncoded::Decoded(Partitioning::Range(narrowed_range)),
+                        preserve_order,
+                    },
+                });
+            }
+            return Ok(ShuffleFetches { real, empty_drains });
         }
 
         let (global_partition, partition_range) =
@@ -284,7 +399,10 @@ impl NetworkShuffleExec {
                 let slice = layout.task_slice(task_index)?;
                 let Some(global_partition) = slice.global_partition(consumer_partition) else {
                     // Padding must not fetch a neighboring task's partition.
-                    return Ok(vec![]);
+                    return Ok(ShuffleFetches {
+                        real: vec![],
+                        empty_drains: vec![],
+                    });
                 };
                 (global_partition, slice.global_range())
             } else {
@@ -296,17 +414,20 @@ impl NetworkShuffleExec {
         let producer_head = self.producer_head(task_context.task_count)?;
         // All owned partitions share one range key so the connection pool returns the
         // same cached stream group for every partition call.
-        Ok((0..producer_task_count)
-            .map(|producer_task| ProducerFetch {
-                producer_task,
-                mapping: PartitionMapping {
-                    target_partition_range: partition_range.clone(),
-                    target_partition: global_partition,
-                    consumer_partition,
-                },
-                producer_head: producer_head.clone(),
-            })
-            .collect())
+        Ok(ShuffleFetches {
+            real: (0..producer_task_count)
+                .map(|producer_task| ProducerFetch {
+                    producer_task,
+                    mapping: PartitionMapping {
+                        target_partition_range: partition_range.clone(),
+                        target_partition: global_partition,
+                        consumer_partition,
+                    },
+                    producer_head: producer_head.clone(),
+                })
+                .collect(),
+            empty_drains: vec![],
+        })
     }
 }
 
@@ -317,6 +438,9 @@ impl NetworkBoundary for NetworkShuffleExec {
 
     fn with_input_stage(&self, input_stage: Stage) -> Result<Arc<dyn NetworkBoundary>> {
         let mut self_clone = self.clone();
+        if input_stage.task_count() != self.input_stage.task_count() {
+            self_clone.producer_input_range = None;
+        }
         self_clone.worker_connections = WorkerConnectionPool::new(input_stage.task_count());
         self_clone.properties =
             Self::compute_properties(&self.properties, input_stage.task_count());
@@ -419,8 +543,8 @@ impl ExecutionPlan for NetworkShuffleExec {
 
         let schema = self.schema();
         let fetches = self.producer_fetches(*task_context, partition, producer_task_count)?;
-        let mut streams = Vec::with_capacity(fetches.len());
-        for fetch in fetches {
+        let mut streams = Vec::with_capacity(fetches.real.len());
+        for fetch in fetches.real {
             let stream = self.worker_connections.execute(
                 remote_stage,
                 fetch.producer_task,
@@ -433,16 +557,24 @@ impl ExecutionPlan for NetworkShuffleExec {
                     as SendableRecordBatchStream,
             );
         }
-
-        if streams.is_empty() {
-            return Ok(Box::pin(EmptyRecordBatchStream::new(self.schema())));
+        let mut empty_streams = Vec::with_capacity(fetches.empty_drains.len());
+        for (label, fetch) in fetches.empty_drains {
+            let stream = self.worker_connections.execute(
+                remote_stage,
+                fetch.producer_task,
+                fetch.mapping,
+                fetch.producer_head,
+                &context,
+            )?;
+            empty_streams.push((label, stream));
         }
-        // When there is only one input task stream, no merging or interleaving is needed.
-        if streams.len() == 1 {
-            return Ok(streams.pop().unwrap());
-        }
 
-        if let Some(ordering) = self.properties.output_ordering()
+        let primary: SendableRecordBatchStream = if streams.is_empty() {
+            Box::pin(EmptyRecordBatchStream::new(self.schema()))
+        } else if streams.len() == 1 {
+            // When there is only one real input task stream, no merging or interleaving is needed.
+            streams.pop().unwrap()
+        } else if let Some(ordering) = self.properties.output_ordering()
             && !ordering.is_empty()
         {
             let reservation = MemoryConsumer::new(format!("NetworkShuffleExec[{partition}]"))
@@ -458,13 +590,15 @@ impl ExecutionPlan for NetworkShuffleExec {
                 .with_metrics(metrics)
                 .with_batch_size(batch_size)
                 .with_reservation(reservation)
-                .build()
+                .build()?
         } else {
-            Ok(Box::pin(RecordBatchStreamAdapter::new(
+            Box::pin(RecordBatchStreamAdapter::new(
                 self.schema(),
                 futures::stream::select_all(streams),
-            )))
-        }
+            ))
+        };
+
+        Ok(drain_empty_streams(self.schema(), primary, empty_streams))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

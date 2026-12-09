@@ -283,6 +283,7 @@ impl TransportFixture {
                     Boundedness::Bounded,
                 )),
                 producer_partitioning,
+                producer_input_range: None,
                 input_stage: input_stage.clone(),
                 worker_connections: crate::worker::WorkerConnectionPool::new(
                     self.bench.producer_tasks,

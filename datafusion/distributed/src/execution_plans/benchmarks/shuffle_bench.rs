@@ -232,6 +232,7 @@ impl ShuffleFixture {
                     Boundedness::Bounded,
                 )),
                 producer_partitioning,
+                producer_input_range: None,
                 input_stage: input_stage.clone(),
                 worker_connections: WorkerConnectionPool::new(self.bench.producer_tasks),
                 mode: ShuffleMode::TwoPhase {

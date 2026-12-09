@@ -21,6 +21,7 @@ mod partitioned_join;
 mod passthrough_headers;
 mod range_coalesce;
 mod range_shuffle;
+mod range_shuffle_pruning;
 mod shuffle;
 mod sorted_data_source;
 mod stateful_data_cleanup;
