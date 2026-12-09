@@ -85,25 +85,36 @@ let worker = Worker::from_session_builder(move |ctx: WorkerQueryContext| {
 });
 ```
 
-## HTTP/2 flow-control windows
+## Tonic settings
 
 Each partition a worker sends is read over its own gRPC call, and all calls to
-one worker share one HTTP/2 connection. Data that has arrived but has not been
-read yet counts against both the call's flow-control window and the
-connection's window. A query can leave some partitions unread while it waits
-for others: for example, a sort-preserving merge waits for the first batch of
-every input. If the unread calls fill the connection window, the partition the
-query is waiting for cannot receive data, and the query hangs.
+one worker share one HTTP/2 connection. A query can leave some of those calls
+unread while it waits for others: for example, a sort-preserving merge waits
+for the first batch of every input. Two HTTP/2 limits can then make the query
+hang:
 
-`grpc::DefaultChannelResolver` sets the connection window to the HTTP/2 maximum
-(`2^31 - 1` bytes), so that unread calls are limited only by their own window.
-If you build your own Tonic channel, configure its `Endpoint` the same way:
+- Data that has arrived but has not been read counts against the connection's
+  flow-control window as well as the call's. If unread calls fill the
+  connection window, the call the query waits for cannot receive data.
+- If a server caps concurrent streams per connection, calls over the cap are
+  queued behind unread calls that never finish.
+
+`grpc::DefaultChannelResolver` already configures its channels. If you build
+your own Tonic channels or servers, apply the same settings with
+`grpc::EndpointExt` and `grpc::ServerExt`:
 
 ```rust
+use datafusion_distributed::grpc::{EndpointExt, ServerExt};
+
 let endpoint = Endpoint::from_shared(url.to_string())?
-    .initial_connection_window_size(i32::MAX as u32);
+    .with_distributed_datafusion_defaults();
+
+Server::builder()
+    .with_distributed_datafusion_defaults()
+    .add_service(worker.into_worker_server())
+    .serve(addr)
+    .await?;
 ```
 
-The connection window must stay larger than the stream window (Hyper's client
-default is 2 MiB) multiplied by the number of calls that can be left unread at
-once. Do not enable `http2_adaptive_window`, which overrides both windows.
+Do not enable `http2_adaptive_window` on the endpoint: it overrides the
+connection window that `with_distributed_datafusion_defaults` sets.

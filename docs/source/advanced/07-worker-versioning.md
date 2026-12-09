@@ -169,6 +169,7 @@ let ctx = SessionContext::from(state);
 let worker = Worker::default().with_version(worker_version);
 
 Server::builder()
+    .with_distributed_datafusion_defaults()
     .add_service(worker.into_worker_server())
     .serve(addr)
     .await?;

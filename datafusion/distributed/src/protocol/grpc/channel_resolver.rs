@@ -1,3 +1,4 @@
+use crate::protocol::grpc::tonic_ext::EndpointExt;
 use crate::protocol::grpc::worker_client::create_worker_client;
 use crate::{ChannelResolver, WorkerChannel};
 use async_trait::async_trait;
@@ -25,12 +26,6 @@ pub(crate) static DEFAULT_CHANNEL_RESOLVER_PER_RUNTIME: LazyLock<
         /* ChannelResolver that reuses built channels */ Arc<DefaultChannelResolver>,
     >,
 > = LazyLock::new(|| moka::sync::Cache::builder().max_capacity(256).build());
-
-/// Every partition is read over its own HTTP/2 stream, and data that arrived but was not read
-/// yet counts against the connection window too. With a connection window as large as HTTP/2
-/// allows, partitions left unread only hold their own stream window, and cannot starve a sibling
-/// partition that a query waits for.
-pub(crate) const MAX_CONNECTION_WINDOW_SIZE: u32 = i32::MAX as u32;
 
 pub type BoxCloneSyncChannel = tower::util::BoxCloneSyncService<
     http::Request<Body>,
@@ -78,7 +73,7 @@ impl DefaultChannelResolver {
                             "Invalid URL '{url}' returned by WorkerResolver implementation: {err}"
                         )
                     })?
-                    .initial_connection_window_size(MAX_CONNECTION_WINDOW_SIZE);
+                    .with_distributed_datafusion_defaults();
                 let mut channel = endpoint.connect().await.map_err(|err| {
                     DataFusionError::Context(
                         format!("{err:?}"),
@@ -122,6 +117,7 @@ impl ChannelResolver for DefaultChannelResolver {
 mod tests {
     use super::*;
     use crate::Worker;
+    use crate::protocol::grpc::tonic_ext::ServerExt;
     use datafusion::common::assert_contains;
     use datafusion::common::runtime::SpawnedTask;
     use std::error::Error;
@@ -176,6 +172,7 @@ mod tests {
             let worker = Worker::default();
             let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
             if let Err(err) = Server::builder()
+                .with_distributed_datafusion_defaults()
                 .add_service(worker.into_worker_server())
                 .serve_with_incoming(incoming)
                 .await

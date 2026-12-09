@@ -83,6 +83,7 @@ on its own:
 +     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
 + 
 +     tonic::Server::builder()
++         .with_distributed_datafusion_defaults()
 +         .add_service(worker.into_worker_server())
 +         .serve(addr)
 +         .await?;

@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use datafusion::common::{DataFusionError, exec_datafusion_err};
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::prelude::SessionContext;
+use grpc::{EndpointExt, ServerExt};
 use hyper_util::rt::TokioIo;
 use std::sync::Arc;
 use tonic::transport::{Endpoint, Server};
@@ -43,7 +44,7 @@ impl InMemoryChannelResolver {
         let mut client = Some(client);
         let channel = Endpoint::try_from(DUMMY_URL)
             .expect("Invalid dummy URL for building an endpoint. This should never happen")
-            .initial_connection_window_size(grpc::MAX_CONNECTION_WINDOW_SIZE)
+            .with_distributed_datafusion_defaults()
             .connect_with_connector_lazy(tower::service_fn(move |_| {
                 let client = client
                     .take()
@@ -65,6 +66,7 @@ impl InMemoryChannelResolver {
         #[allow(clippy::disallowed_methods)]
         tokio::spawn(async move {
             Server::builder()
+                .with_distributed_datafusion_defaults()
                 .http2_max_header_list_size(MAX_HEADER_LIST_BYTES)
                 .add_service(endpoint.into_worker_server())
                 .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server)))
@@ -170,7 +172,7 @@ pub async fn start_in_memory_cluster(
         let mut client = Some(client);
         let channel = Endpoint::try_from(format!("{DUMMY_URL_PREFIX}{i}"))
             .expect("Invalid dummy URL for building an endpoint")
-            .initial_connection_window_size(grpc::MAX_CONNECTION_WINDOW_SIZE)
+            .with_distributed_datafusion_defaults()
             .connect_with_connector_lazy(tower::service_fn(move |_| {
                 let client = client.take().expect("Client taken twice");
                 async move { Ok::<_, std::io::Error>(TokioIo::new(client)) }
@@ -194,6 +196,7 @@ pub async fn start_in_memory_cluster(
         #[allow(clippy::disallowed_methods)]
         tokio::spawn(async move {
             Server::builder()
+                .with_distributed_datafusion_defaults()
                 .http2_max_header_list_size(MAX_HEADER_LIST_BYTES)
                 .add_service(endpoint.into_worker_server())
                 .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server)))

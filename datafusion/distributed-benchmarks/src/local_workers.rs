@@ -1,6 +1,7 @@
 use crate::backend::BenchmarkBackend;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::error::Result;
+use datafusion_distributed::grpc::ServerExt;
 use datafusion_distributed::test_utils::work_unit_file_scan::WorkUnitFileScanCodec;
 use datafusion_distributed::{DistributedExt, Worker, WorkerQueryContext};
 use tokio::net::TcpListener;
@@ -54,7 +55,9 @@ impl LocalWorkers {
             });
             workers.push(worker.clone());
 
-            let server = Server::builder().add_service(worker.into_worker_server());
+            let server = Server::builder()
+                .with_distributed_datafusion_defaults()
+                .add_service(worker.into_worker_server());
             tasks.push(SpawnedTask::spawn(async move {
                 let result = server
                     .serve_with_incoming_shutdown(TcpListenerStream::new(listener), signal)

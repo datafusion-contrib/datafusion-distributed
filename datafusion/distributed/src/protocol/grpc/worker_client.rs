@@ -519,6 +519,7 @@ fn missing(field: &'static str) -> DataFusionError {
 /// # use tonic::transport::Channel;
 /// # use url::Url;
 /// # use datafusion_distributed::{ChannelResolver, WorkerChannel, grpc};
+/// # use datafusion_distributed::grpc::EndpointExt;
 ///
 /// struct MyResolver;
 ///
@@ -527,6 +528,7 @@ fn missing(field: &'static str) -> DataFusionError {
 ///     async fn get_worker_client_for_url(&self, url: &Url) -> Result<Box<dyn WorkerChannel>> {
 ///         let channel = Channel::from_shared(url.to_string())
 ///             .map_err(|err| DataFusionError::External(Box::new(err)))?
+///             .with_distributed_datafusion_defaults()
 ///             .connect()
 ///             .await
 ///             .map_err(|err| DataFusionError::External(Box::new(err)))?;

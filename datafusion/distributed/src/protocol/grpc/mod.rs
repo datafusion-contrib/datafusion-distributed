@@ -3,6 +3,7 @@ mod errors;
 mod generated;
 mod observability;
 mod spawn_select_all;
+mod tonic_ext;
 mod worker_client;
 mod worker_service;
 
@@ -16,9 +17,7 @@ mod worker_service;
 pub const TASK_KEY_QUERY_ID_HEADER: &str = "x-datafusion-distributed-task-key-query-id";
 
 // TODO: this should not be exposed.
-pub(crate) use channel_resolver::{
-    DEFAULT_CHANNEL_RESOLVER_PER_RUNTIME, MAX_CONNECTION_WINDOW_SIZE,
-};
+pub(crate) use channel_resolver::DEFAULT_CHANNEL_RESOLVER_PER_RUNTIME;
 
 pub use channel_resolver::{BoxCloneSyncChannel, DefaultChannelResolver};
 pub use generated::worker::worker_service_client::WorkerServiceClient;
@@ -28,4 +27,5 @@ pub use observability::{
     ObservabilityServiceImpl, ObservabilityServiceServer, PingRequest, PingResponse, TaskProgress,
     TaskStatus, WorkerMetrics,
 };
+pub use tonic_ext::{EndpointExt, ServerExt};
 pub use worker_client::create_worker_client;

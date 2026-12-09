@@ -19,12 +19,14 @@ have.
 
 ```rust
 use datafusion_distributed::Worker;
+use datafusion_distributed::grpc::ServerExt;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let worker = Worker::default();
 
     Server::builder()
+        .with_distributed_datafusion_defaults()
         .add_service(worker.into_worker_server())
         .serve(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8000))
         .await?;
@@ -34,7 +36,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 ```
 
 `into_worker_server()` builds a `WorkerServiceServer` ready to add as a Tonic
-service.
+service. `with_distributed_datafusion_defaults()` applies the server settings a
+worker needs; see [Tonic settings](06-channel-resolver.md#tonic-settings).
 
 ## Customizing the session
 
@@ -127,6 +130,7 @@ worker as one more service on the same server and port:
 
 ```rust
 Server::builder()
++   .with_distributed_datafusion_defaults()
     .add_service(MyServiceServer::new(my_service))
 +   .add_service(worker.into_worker_server())
     .serve(addr)
