@@ -16,6 +16,7 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::metrics::{Label, Metric, MetricsSet};
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{
     ColumnStatistics, ExecutionPlan, ExecutionPlanProperties, StatisticsArgs, StatisticsContext,
     displayable,
@@ -581,11 +582,11 @@ fn format_tasks_for_stage(n_tasks: usize, head: &Arc<dyn ExecutionPlan>) -> Stri
 pub(crate) fn stage_partition_count(n_tasks: usize, head: &Arc<dyn ExecutionPlan>) -> usize {
     let partitioning = head.properties().output_partitioning();
     let input_partitions = partitioning.partition_count();
-    let hash_shuffle = matches!(partitioning, Partitioning::Hash(_, _));
-    // In a hash shuffle every task reads the same partition range, so the stage spans
-    // `input_partitions` distinct partitions. Otherwise each task owns its own slice, for a total
-    // of `n_tasks * input_partitions`.
-    match hash_shuffle {
+    let shared_partitions = matches!(partitioning, Partitioning::Hash(_, _))
+        || (matches!(partitioning, Partitioning::Range(_)) && head.is::<RepartitionExec>());
+    // Shuffle producers use the same global partition IDs on every task. Native range scans
+    // and range-shuffle consumers instead expose task-local slices, including padding.
+    match shared_partitions {
         true => input_partitions,
         false => n_tasks * input_partitions,
     }
@@ -1025,7 +1026,6 @@ mod tests {
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_expr::{Partitioning, PhysicalExpr};
     use datafusion::physical_plan::metrics::{Count, MetricValue};
-    use datafusion::physical_plan::repartition::RepartitionExec;
 
     /// Builds an `output_rows` metric holding `rows`, optionally tagged with a task id.
     fn output_rows(rows: usize, task_id: Option<u64>) -> Arc<Metric> {
@@ -1087,8 +1087,8 @@ mod tests {
     }
 
     #[test]
-    fn format_tasks_for_stage_non_hash_counts_every_task_slice() {
-        // Non-hash: each task owns a distinct slice of 3 partitions, so 2 tasks span 6 partitions.
+    fn format_tasks_for_stage_non_shuffle_counts_every_task_slice() {
+        // Each task owns a distinct slice of 3 partitions, so 2 tasks span 6 partitions.
         let plan: Arc<dyn ExecutionPlan> = Arc::new(MockExec::new_partitioned(
             vec![vec![], vec![], vec![]],
             single_column_schema(),

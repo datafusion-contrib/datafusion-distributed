@@ -115,6 +115,17 @@ impl PhysicalExtensionCodec for DistributedCodec {
                 two_phase,
                 salt,
                 ordering,
+                output_partitioning,
+            })
+            | DistributedExecNode::NetworkRangeShuffle(NetworkShuffleExecProto {
+                schema,
+                partitioning,
+                input_stage,
+                equivalence_classes,
+                two_phase,
+                salt,
+                ordering,
+                output_partitioning,
             }) => {
                 let schema: Schema = schema
                     .as_ref()
@@ -129,6 +140,12 @@ impl PhysicalExtensionCodec for DistributedCodec {
                     proto_converter,
                 )?
                 .ok_or(proto_error("NetworkShuffleExec is missing partitioning"))?;
+                let output_partitioning = parse_protobuf_partitioning(
+                    output_partitioning.as_ref(),
+                    &decode_ctx,
+                    &schema,
+                    proto_converter,
+                )?;
 
                 let sort_exprs =
                     parse_physical_sort_exprs(&ordering, &decode_ctx, &schema, proto_converter)?;
@@ -150,12 +167,22 @@ impl PhysicalExtensionCodec for DistributedCodec {
                 } else {
                     ShuffleMode::Direct
                 };
-                Ok(Arc::new(new_network_hash_shuffle_exec(
+                let mut shuffle = new_network_shuffle_exec(
                     partitioning,
                     equivalence_properties,
                     parse_stage_proto(input_stage, inputs)?,
                     mode,
-                )))
+                );
+                if let Some(output_partitioning) = output_partitioning {
+                    shuffle.properties = Arc::new(
+                        shuffle
+                            .properties
+                            .as_ref()
+                            .clone()
+                            .with_partitioning(output_partitioning),
+                    );
+                }
+                Ok(Arc::new(shuffle))
             }
             DistributedExecNode::NetworkCoalesceTasks(NetworkCoalesceExecProto {
                 schema,
@@ -332,6 +359,7 @@ impl PhysicalExtensionCodec for DistributedCodec {
                 })
                 .transpose()?
                 .unwrap_or_default();
+            let is_range = matches!(node.producer_partitioning, Partitioning::Range(_));
             let inner = NetworkShuffleExecProto {
                 schema: Some(node.schema().try_into()?),
                 partitioning: Some(serialize_partitioning(
@@ -348,11 +376,23 @@ impl PhysicalExtensionCodec for DistributedCodec {
                 two_phase,
                 salt,
                 ordering,
+                output_partitioning: if is_range {
+                    Some(serialize_partitioning(
+                        node.properties().output_partitioning(),
+                        self,
+                        proto_converter,
+                    )?)
+                } else {
+                    None
+                },
             };
 
-            let wrapper = DistributedExecProto {
-                node: Some(DistributedExecNode::NetworkHashShuffle(inner)),
+            let node = if is_range {
+                DistributedExecNode::NetworkRangeShuffle(inner)
+            } else {
+                DistributedExecNode::NetworkHashShuffle(inner)
             };
+            let wrapper = DistributedExecProto { node: Some(node) };
 
             wrapper.encode(buf).map_err(|e| proto_error(format!("{e}")))
         } else if let Some(node) = node.downcast_ref::<NetworkCoalesceExec>() {
@@ -589,7 +629,7 @@ pub struct ExecutionTaskProto {
 
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DistributedExecProto {
-    #[prost(oneof = "DistributedExecNode", tags = "1, 2, 3, 4, 5, 6, 7")]
+    #[prost(oneof = "DistributedExecNode", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub node: Option<DistributedExecNode>,
 }
 
@@ -608,6 +648,10 @@ pub enum DistributedExecNode {
     Broadcast(BroadcastExecProto),
     #[prost(message, tag = "7")]
     Sampler(SamplerExecProto),
+    /// Range shuffles use task-local slices of global split points instead of hash scaling.
+    /// A distinct variant makes older workers reject unsupported range shuffles at decode time.
+    #[prost(message, tag = "8")]
+    NetworkRangeShuffle(NetworkShuffleExecProto),
 }
 
 /// Protobuf representation of the [NetworkShuffleExec] physical node. It serves as
@@ -631,6 +675,10 @@ pub struct NetworkShuffleExecProto {
     /// Sort expressions preserved across tasks and used by workers to sort-merge streams.
     #[prost(message, repeated, tag = "7")]
     ordering: Vec<protobuf::PhysicalSortExprNode>,
+    /// Task-local range partitioning. `partitioning` retains the complete global layout.
+    /// Present only on [DistributedExecNode::NetworkRangeShuffle].
+    #[prost(message, optional, tag = "8")]
+    output_partitioning: Option<protobuf::Partitioning>,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -691,7 +739,7 @@ pub struct ChildIdxWithTaskContextProto {
     task_count: u64,
 }
 
-fn new_network_hash_shuffle_exec(
+fn new_network_shuffle_exec(
     partitioning: Partitioning,
     equivalence_properties: EquivalenceProperties,
     input_stage: Stage,
@@ -853,7 +901,7 @@ mod tests {
 
         let schema = schema_i32("a");
         let part = Partitioning::Hash(vec![Arc::new(Column::new("a", 0))], 4);
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(new_network_hash_shuffle_exec(
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(new_network_shuffle_exec(
             part,
             EquivalenceProperties::new(schema),
             dummy_stage(),
@@ -875,13 +923,13 @@ mod tests {
         let ctx = create_context();
 
         let schema = schema_i32("c");
-        let left = Arc::new(new_network_hash_shuffle_exec(
+        let left = Arc::new(new_network_shuffle_exec(
             Partitioning::RoundRobinBatch(2),
             EquivalenceProperties::new(schema.clone()),
             dummy_stage(),
             DEFAULT_MODE,
         ));
-        let right = Arc::new(new_network_hash_shuffle_exec(
+        let right = Arc::new(new_network_shuffle_exec(
             Partitioning::RoundRobinBatch(2),
             EquivalenceProperties::new(schema.clone()),
             dummy_stage(),
@@ -907,7 +955,7 @@ mod tests {
         let ctx = create_context();
 
         let schema = schema_i32("d");
-        let flight = Arc::new(new_network_hash_shuffle_exec(
+        let flight = Arc::new(new_network_shuffle_exec(
             Partitioning::UnknownPartitioning(1),
             EquivalenceProperties::new(schema.clone()),
             dummy_stage(),
@@ -963,7 +1011,7 @@ mod tests {
 
         let schema = schema_i32("a");
         let part = Partitioning::Hash(vec![Arc::new(Column::new("a", 0))], 4);
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(new_network_hash_shuffle_exec(
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(new_network_shuffle_exec(
             part,
             EquivalenceProperties::new(schema),
             dummy_stage_with_plan(),
@@ -1075,7 +1123,7 @@ mod tests {
         let children = annotations
             .iter()
             .map(|_| {
-                Arc::new(new_network_hash_shuffle_exec(
+                Arc::new(new_network_shuffle_exec(
                     Partitioning::RoundRobinBatch(2),
                     EquivalenceProperties::new(schema.clone()),
                     dummy_stage(),
@@ -1150,7 +1198,7 @@ mod tests {
         let plans: Vec<(&str, Arc<dyn ExecutionPlan>)> = vec![
             (
                 "shuffle",
-                Arc::new(new_network_hash_shuffle_exec(
+                Arc::new(new_network_shuffle_exec(
                     Partitioning::UnknownPartitioning(1),
                     equivalence_properties.clone(),
                     dummy_stage(),
@@ -1218,7 +1266,7 @@ mod tests {
         // Use a non-default salt to confirm the exact value survives serialization.
         let salt = PRODUCER_SALT_DEFAULT.wrapping_add(1);
         let part = Partitioning::Hash(vec![Arc::new(Column::new("a", 0))], 4);
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(new_network_hash_shuffle_exec(
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(new_network_shuffle_exec(
             part,
             EquivalenceProperties::new(schema),
             dummy_stage(),
@@ -1255,7 +1303,7 @@ mod tests {
         let schema = schema_i32("a");
         let salt = PRODUCER_SALT_DEFAULT;
         let part = Partitioning::Hash(vec![Arc::new(Column::new("a", 0))], 3);
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(new_network_hash_shuffle_exec(
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(new_network_shuffle_exec(
             part,
             EquivalenceProperties::new(schema),
             dummy_stage_with_plan(),
@@ -1279,6 +1327,69 @@ mod tests {
             "producer_partitioning partition count was not preserved through encode/decode"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_roundtrip_range_shuffle_uses_dedicated_variant() -> datafusion::common::Result<()> {
+        use datafusion::arrow::compute::SortOptions;
+        use datafusion::common::{ScalarValue, SplitPoint};
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, RangePartitioning};
+
+        let codec = DistributedCodec;
+        let ctx = create_context();
+
+        let schema = schema_i32("a");
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("a", 0)),
+            SortOptions::default(),
+        )])
+        .unwrap();
+        let global = RangePartitioning::try_new(
+            ordering.clone(),
+            vec![
+                SplitPoint::new(vec![ScalarValue::Int32(Some(10))]),
+                SplitPoint::new(vec![ScalarValue::Int32(Some(20))]),
+                SplitPoint::new(vec![ScalarValue::Int32(Some(30))]),
+            ],
+        )?;
+        let local = RangePartitioning::try_new(
+            ordering,
+            vec![SplitPoint::new(vec![ScalarValue::Int32(Some(10))])],
+        )?;
+        let mut shuffle = new_network_shuffle_exec(
+            Partitioning::Range(global.clone()),
+            EquivalenceProperties::new(schema),
+            dummy_stage(),
+            ShuffleMode::Direct,
+        );
+        shuffle.properties = Arc::new(
+            shuffle
+                .properties
+                .as_ref()
+                .clone()
+                .with_partitioning(Partitioning::Range(local.clone())),
+        );
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(shuffle);
+
+        let mut buf = Vec::new();
+        codec.try_encode(plan, &mut buf, &default_proto_converter())?;
+        let proto = DistributedExecProto::decode(buf.as_slice()).unwrap();
+        assert!(matches!(
+            proto.node,
+            Some(DistributedExecNode::NetworkRangeShuffle(_))
+        ));
+
+        let decoded = codec.try_decode(&buf, &[], &ctx, &default_proto_converter())?;
+        let decoded_exec = decoded.downcast_ref::<NetworkShuffleExec>().unwrap();
+        assert_eq!(
+            decoded_exec.producer_partitioning,
+            Partitioning::Range(global)
+        );
+        assert_eq!(
+            decoded_exec.properties.output_partitioning(),
+            &Partitioning::Range(local)
+        );
         Ok(())
     }
 }

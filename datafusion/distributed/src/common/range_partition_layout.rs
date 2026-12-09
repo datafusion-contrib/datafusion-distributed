@@ -102,6 +102,17 @@ impl TaskRangeSlice<'_> {
             .contains(&global_partition)
             .then_some(global_partition - self.local_partition_offset)
     }
+
+    /// Maps a local slot back to its global partition ID, or `None` for padding slots.
+    pub(crate) fn global_partition(&self, local_slot: usize) -> Option<usize> {
+        if local_slot >= self.local_partition_count {
+            return None;
+        }
+        let global_partition = self.local_partition_offset + local_slot;
+        self.global_range
+            .contains(&global_partition)
+            .then_some(global_partition)
+    }
 }
 
 #[cfg(test)]
@@ -144,6 +155,9 @@ mod tests {
         assert_eq!(task1.global_range(), 3..5);
         assert_eq!(task1.local_slot(3), Some(0));
         assert_eq!(task1.local_slot(4), Some(1));
+        assert_eq!(task1.global_partition(0), Some(3));
+        assert_eq!(task1.global_partition(1), Some(4));
+        assert_eq!(task1.global_partition(2), None);
         assert_eq!(
             task1.local_partitioning()?.split_points(),
             int_range(&[40, 50]).split_points()
@@ -153,6 +167,9 @@ mod tests {
         assert_eq!(task2.global_range(), 5..7);
         assert_eq!(task2.local_slot(5), Some(1));
         assert_eq!(task2.local_slot(6), Some(2));
+        assert_eq!(task2.global_partition(0), None);
+        assert_eq!(task2.global_partition(1), Some(5));
+        assert_eq!(task2.global_partition(2), Some(6));
         assert_eq!(
             task2.local_partitioning()?.split_points(),
             int_range(&[50, 60]).split_points()

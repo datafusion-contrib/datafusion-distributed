@@ -10,7 +10,7 @@ use crate::dynamic_filtering::{
     maybe_roundtrip_plan_to_sever_in_memory_dynamic_filter_relationships,
 };
 use crate::events::{RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandlers};
-use crate::execution_plans::{ChildrenIsolatorUnionExec, DistributedLeafExec};
+use crate::execution_plans::{ChildrenIsolatorUnionExec, DistributedLeafExec, NetworkShuffleExec};
 use crate::passthrough_headers::get_passthrough_headers;
 use crate::work_unit_feed::WorkUnitFeedRegistry;
 use crate::work_unit_feed::{build_work_unit_batch_msg, set_work_unit_send_time};
@@ -25,6 +25,7 @@ use datafusion::common::instant::Instant;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, HashSet, Result, internal_datafusion_err, internal_err};
 use datafusion::execution::TaskContext;
+use datafusion::physical_expr::Partitioning;
 use datafusion::physical_expr_common::metrics::{ExecutionPlanMetricsSet, Label, MetricBuilder};
 use datafusion::physical_plan::metrics::{Count, Gauge};
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -367,7 +368,7 @@ impl<'a> StageCoordinator<'a> {
     /// Specializes the [Arc<dyn ExecutionPlan>] for this stage to provided task index. This implies
     /// trimming down any unnecessary information that the specific `task_i` task is not going to
     /// need, like unexecuted branches in [ChildrenIsolatorUnionExec], or unexecuted variants of
-    /// [DistributedLeafExec].
+    /// [DistributedLeafExec], and selecting task-local range partitioning for shuffles.
     fn task_specialized_plan(&self, task_i: usize) -> Result<TaskSpecializedPlan> {
         let session_config = self.task_ctx.session_config();
         let wuf_registry = session_config
@@ -407,6 +408,13 @@ impl<'a> StageCoordinator<'a> {
             if let Some(dle) = plan.downcast_ref::<DistributedLeafExec>() {
                 let specialized = dle.to_task_specialized(d_ctx.task_index);
                 return Ok(Transformed::yes(specialized));
+            }
+
+            if let Some(shuffle) = plan.downcast_ref::<NetworkShuffleExec>()
+                && matches!(shuffle.producer_partitioning, Partitioning::Range(_))
+            {
+                let specialized = shuffle.to_task_specialized(d_ctx)?;
+                return Ok(Transformed::yes(Arc::new(specialized)));
             }
 
             // Rebuild each RepartitionExec so every task gets its own instance with
