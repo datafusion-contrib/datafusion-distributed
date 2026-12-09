@@ -33,6 +33,7 @@ If you believe you found a bug, please indicate a way to reproduce it, what you 
 ## Before you contribute
 
 To contribute, use GitHub Pull Requests, from your own fork.
+Before pushing to your fork, enable GitHub Actions in your fork's **Actions** tab (see [Pull Requests from Forks](https://datafusion-contrib.github.io/datafusion-distributed/contributor-guide/01-index.html#pull-requests-from-forks)).
 
 Also, make sure you have set up your Git authorship correctly:
 

@@ -100,6 +100,25 @@ cargo test --features tpcds
 cargo test --features clickbench
 ```
 
+## CI Workflow Tests
+
+The CI workflow skip validator and fork CI status bridge have regression tests
+covering skip conditions, job dependencies, fork run discovery, polling
+behavior, and concurrency groups. They run in the `check-ci-workflows` CI job.
+
+Run them locally with Python 3, [PyYAML](https://pypi.org/project/PyYAML/), and
+Node.js 24:
+
+```bash
+python3 .github/ci/scripts/check_ci_workflow_skips.py
+python3 .github/ci/scripts/test_ci_workflow_skips.py
+node --test .github/ci/scripts/test_fork_ci_status.cjs
+```
+
+The validator tests mutate the workflow in memory without modifying files, and
+the bridge tests use stubbed GitHub API responses without making network
+requests.
+
 ## Resources
 
 - [Integration tests directory](https://github.com/datafusion-contrib/datafusion-distributed/tree/main/datafusion/distributed/tests) -

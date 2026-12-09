@@ -1,21 +1,43 @@
+# # Pull requests from forks
+#
+# A pull request from a fork to `main` runs this workflow on the fork, on the
+# contributor's own runners, and `fork_ci_status.yml` mirrors that run as the
+# `CI (fork)` check on the pull request. Upstream runs `format-check`, `typos`,
+# and `check-ci-workflows` for such a pull request; the other jobs carry an
+# `if:` that skips them. Pull requests from branches in this repository, fork
+# pull requests to branches other than `main`, merge queue runs, and pushes to
+# `main` run every job upstream. Upstream pushes to branches other than `main`
+# skip all jobs so maintainer branches do not duplicate their `pull_request` run.
+# `.github/ci/scripts/check_ci_workflow_skips.py` keeps the skipped set explicit.
+#
 name: CI
 
 on:
-  pull_request:
   push:
-    branches:
-      - main
+    branches-ignore:
+      - 'gh-readonly-queue/**'
+      - 'dependabot/**'
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+  pull_request:
+  workflow_dispatch:
+  merge_group:
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
 concurrency:
-  group: ${{ github.ref }}
+  # Fork pushes cancel superseded runs on the same branch. Upstream pull
+  # requests cancel superseded runs on the same PR. Upstream main and merge
+  # queue runs keep separate groups for each SHA.
+  group: ${{ github.repository }}-${{ (github.event_name != 'pull_request' && github.repository == 'datafusion-contrib/datafusion-distributed' && github.sha) || github.ref }}-${{ github.workflow }}
   cancel-in-progress: true
 
 jobs:
   build:
+    if: ${{ !(github.event_name == 'push' && github.repository == 'datafusion-contrib/datafusion-distributed' && github.ref != 'refs/heads/main') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,6 +45,7 @@ jobs:
       - run: cargo build -p datafusion-distributed
 
   clippy:
+    if: ${{ !(github.event_name == 'push' && github.repository == 'datafusion-contrib/datafusion-distributed' && github.ref != 'refs/heads/main') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,6 +55,7 @@ jobs:
       - run: cargo clippy -p datafusion-distributed -p datafusion-distributed-iceberg -p datafusion-cost-model --all-targets --all-features -- -D warnings
 
   unit-test:
+    if: ${{ !(github.event_name == 'push' && github.repository == 'datafusion-contrib/datafusion-distributed' && github.ref != 'refs/heads/main') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -41,6 +65,7 @@ jobs:
       - run: cargo test -p datafusion-distributed -p datafusion-cost-model --features integration
 
   tpch-correctness-test:
+    if: ${{ !(github.event_name == 'push' && github.repository == 'datafusion-contrib/datafusion-distributed' && github.ref != 'refs/heads/main') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -54,6 +79,7 @@ jobs:
           ADAPTIVE: ${{ matrix.planning_mode == 'adaptive' }}
 
   tpch-sorted-correctness-test:
+    if: ${{ !(github.event_name == 'push' && github.repository == 'datafusion-contrib/datafusion-distributed' && github.ref != 'refs/heads/main') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -67,6 +93,7 @@ jobs:
           ADAPTIVE: ${{ matrix.planning_mode == 'adaptive' }}
 
   tpch-plans-test:
+    if: ${{ !(github.event_name == 'push' && github.repository == 'datafusion-contrib/datafusion-distributed' && github.ref != 'refs/heads/main') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -74,6 +101,7 @@ jobs:
       - run: "cargo test -p datafusion-distributed --features tpch --test integration tpch_plans_test::"
 
   tpch-sorted-plans-test:
+    if: ${{ !(github.event_name == 'push' && github.repository == 'datafusion-contrib/datafusion-distributed' && github.ref != 'refs/heads/main') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -81,6 +109,7 @@ jobs:
       - run: "cargo test -p datafusion-distributed --features tpch --test integration tpch_sorted_plans_test::"
 
   tpcds-correctness-test:
+    if: ${{ !(github.event_name == 'push' && github.repository == 'datafusion-contrib/datafusion-distributed' && github.ref != 'refs/heads/main') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -95,6 +124,7 @@ jobs:
           ADAPTIVE: ${{ matrix.planning_mode == 'adaptive' }}
 
   tpcds-plans-test:
+    if: ${{ !(github.event_name == 'push' && github.repository == 'datafusion-contrib/datafusion-distributed' && github.ref != 'refs/heads/main') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -102,6 +132,7 @@ jobs:
       - run: "cargo test -p datafusion-distributed --features tpcds --test integration tpcds_plans_test::"
 
   clickbench-correctness-test:
+    if: ${{ !(github.event_name == 'push' && github.repository == 'datafusion-contrib/datafusion-distributed' && github.ref != 'refs/heads/main') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -119,6 +150,7 @@ jobs:
           ADAPTIVE: ${{ matrix.planning_mode == 'adaptive' }}
 
   clickbench-plans-test:
+    if: ${{ !(github.event_name == 'push' && github.repository == 'datafusion-contrib/datafusion-distributed' && github.ref != 'refs/heads/main') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -130,6 +162,7 @@ jobs:
       - run: "cargo test -p datafusion-distributed --features clickbench --test integration clickbench_plans_test::"
 
   iceberg-test:
+    if: ${{ !(github.event_name == 'push' && github.repository == 'datafusion-contrib/datafusion-distributed' && github.ref != 'refs/heads/main') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -137,6 +170,7 @@ jobs:
       - run: cargo test -p datafusion-distributed-iceberg -p datafusion-distributed-iceberg-test-tools
 
   chaos-test:
+    if: ${{ !(github.event_name == 'push' && github.repository == 'datafusion-contrib/datafusion-distributed' && github.ref != 'refs/heads/main') && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork && github.base_ref == 'main') }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -150,6 +184,7 @@ jobs:
           ADAPTIVE: ${{ matrix.planning_mode == 'adaptive' }}
 
   format-check:
+    if: ${{ !(github.event_name == 'push' && github.repository == 'datafusion-contrib/datafusion-distributed' && github.ref != 'refs/heads/main') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -160,6 +195,7 @@ jobs:
 
   typos:
     name: Spell Check with Typos
+    if: ${{ !(github.event_name == 'push' && github.repository == 'datafusion-contrib/datafusion-distributed' && github.ref != 'refs/heads/main') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -171,3 +207,18 @@ jobs:
           tool: typos@1.46.1
       - name: Run typos check
         run: .github/ci/scripts/typos_check.sh
+
+  check-ci-workflows:
+    name: Check CI workflows
+    if: ${{ !(github.event_name == 'push' && github.repository == 'datafusion-contrib/datafusion-distributed' && github.ref != 'refs/heads/main') }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - run: pip install pyyaml
+      - run: python3 .github/ci/scripts/check_ci_workflow_skips.py
+      - run: python3 .github/ci/scripts/test_ci_workflow_skips.py
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
+        with:
+          node-version: "24"
+      - run: node --test .github/ci/scripts/test_fork_ci_status.cjs
