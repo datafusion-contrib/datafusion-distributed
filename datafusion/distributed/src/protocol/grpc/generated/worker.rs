@@ -298,13 +298,16 @@ pub struct TaskKey {
     pub task_number: u64,
 }
 /// FlightAppMetadata represents all types of app_metadata which we use in the distributed execution.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FlightAppMetadata {
     #[prost(uint64, tag = "1")]
     pub partition: u64,
     /// Unix timestamp in nanoseconds at which this message was created.
     #[prost(uint64, tag = "2")]
     pub created_timestamp_unix_nanos: u64,
+    /// Pads the enclosing FlightData prefix so its IPC body is Arrow-aligned.
+    #[prost(bytes = "vec", tag = "3")]
+    pub alignment_padding: ::prost::alloc::vec::Vec<u8>,
 }
 /// Generated client implementations.
 pub mod worker_service_client {
@@ -386,6 +389,12 @@ pub mod worker_service_client {
         #[must_use]
         pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
             self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Align the start of each uncompressed response message passed to the decoder.
+        #[must_use]
+        pub fn decode_message_alignment(mut self, alignment: std::num::NonZeroUsize) -> Self {
+            self.inner = self.inner.decode_message_alignment(alignment);
             self
         }
         /// Limits the maximum size of an encoded message.

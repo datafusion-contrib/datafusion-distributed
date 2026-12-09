@@ -1,11 +1,12 @@
 mod channel_resolver;
 mod errors;
-mod flight_stream;
 mod generated;
 mod observability;
 mod spawn_select_all;
 mod worker_client;
 mod worker_service;
+
+const ARROW_BUFFER_ALIGNMENT: usize = 64;
 
 /// Set by the gRPC client on every `CoordinatorChannel` and `ExecuteTask` call to the query id of
 /// the [TaskKey](crate::TaskKey) the call names, as a hyphenated UUID, overwriting a passthrough

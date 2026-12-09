@@ -92,7 +92,6 @@ arrow-select = { version = "60", optional = true }
 arrow-ipc = { version = "60", features = ["zstd"], optional = true }
 tonic = { version = "0.14.1", features = ["transport"], optional = true }
 tower = { version = "0.5.2", optional = true }
-http-body-util = { version = "0.1", optional = true }
 
 # integration_tests deps
 insta = { version = "1.46.0", features = ["filters"], optional = true }
@@ -114,8 +113,7 @@ grpc = [
     "arrow-select",
     "arrow-ipc",
     "tonic",
-    "tower",
-    "http-body-util"
+    "tower"
 ]
 
 integration = ["insta", "dep:parquet", "arrow", "hyper-util", "grpc", "parquet", "sql"]

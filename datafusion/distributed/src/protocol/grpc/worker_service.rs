@@ -1,7 +1,7 @@
-use super::TASK_KEY_QUERY_ID_HEADER;
 use super::errors::{datafusion_error_to_tonic_status, map_status_to_datafusion_error};
 use super::generated::worker as pb;
 use super::spawn_select_all::spawn_select_all;
+use super::{ARROW_BUFFER_ALIGNMENT, TASK_KEY_QUERY_ID_HEADER};
 
 use crate::common::{deserialize_uuid, now_ns};
 use crate::metrics::df_metrics_set_to_proto;
@@ -172,11 +172,12 @@ impl pb::worker_service_server::WorkerService for Worker {
                     // partition. This stream will be merged with several others from other partitions,
                     // so marking it with the original partition allows it to be deconstructed into
                     // the original per-partition streams in later steps.
-                    let flight_data = pb::FlightAppMetadata {
+                    let flight_metadata = pb::FlightAppMetadata {
                         partition: partition as u64,
                         created_timestamp_unix_nanos: now_ns::<u64>(),
+                        alignment_padding: vec![],
                     };
-                    msg.map(|v| v.with_app_metadata(flight_data.encode_to_vec()))
+                    msg.map(|v| align_flight_data_body(v, flight_metadata))
                 });
 
             flight_streams.push(flight_stream);
@@ -471,6 +472,25 @@ fn build_flight_data_stream(
     Ok(stream)
 }
 
+fn align_flight_data_body(
+    mut flight_data: FlightData,
+    mut metadata: pb::FlightAppMetadata,
+) -> FlightData {
+    if flight_data.data_body.is_empty() {
+        return flight_data.with_app_metadata(metadata.encode_to_vec());
+    }
+
+    for padding in 0..=ARROW_BUFFER_ALIGNMENT * 4 {
+        metadata.alignment_padding.resize(padding, 0);
+        flight_data.app_metadata = metadata.encode_to_vec().into();
+        let body_offset = flight_data.encoded_len() - flight_data.data_body.len();
+        if body_offset.is_multiple_of(ARROW_BUFFER_ALIGNMENT) {
+            return flight_data;
+        }
+    }
+    unreachable!("protobuf padding must cover every alignment offset")
+}
+
 /// Garbage collects values sub-arrays.
 ///
 /// We apply this before sending RecordBatches over the network to avoid sending
@@ -527,6 +547,50 @@ mod tests {
     use super::*;
     use datafusion::physical_expr::expressions::lit;
     use datafusion::prelude::SessionContext;
+
+    #[test]
+    fn aligns_flight_data_body_within_encoded_message() {
+        for header_len in 0..=ARROW_BUFFER_ALIGNMENT * 4 {
+            let flight_data = FlightData {
+                data_header: vec![42; header_len].into(),
+                data_body: vec![7; 1024].into(),
+                ..Default::default()
+            };
+            let flight_data = align_flight_data_body(
+                flight_data,
+                pb::FlightAppMetadata {
+                    partition: 7,
+                    created_timestamp_unix_nanos: 11,
+                    alignment_padding: vec![],
+                },
+            );
+
+            let body_offset = flight_data.encoded_len() - flight_data.data_body.len();
+            assert_eq!(body_offset % ARROW_BUFFER_ALIGNMENT, 0);
+
+            let metadata = pb::FlightAppMetadata::decode(flight_data.app_metadata.clone()).unwrap();
+            assert_eq!(metadata.partition, 7);
+            assert_eq!(metadata.created_timestamp_unix_nanos, 11);
+            assert!(metadata.alignment_padding.len() <= ARROW_BUFFER_ALIGNMENT * 4);
+
+            let encoded_len = flight_data.encoded_len();
+            let mut encoded = bytes::BytesMut::with_capacity(
+                encoded_len.checked_add(ARROW_BUFFER_ALIGNMENT - 1).unwrap(),
+            );
+            let padding = (ARROW_BUFFER_ALIGNMENT
+                - (encoded.as_ptr() as usize % ARROW_BUFFER_ALIGNMENT))
+                % ARROW_BUFFER_ALIGNMENT;
+            encoded.resize(padding, 0);
+            let mut encoded = encoded.split_off(padding);
+            flight_data.encode(&mut encoded).unwrap();
+
+            let decoded = FlightData::decode(encoded.freeze()).unwrap();
+            assert_eq!(
+                decoded.data_body.as_ptr() as usize % ARROW_BUFFER_ALIGNMENT,
+                0
+            );
+        }
+    }
 
     #[test]
     fn encode_produced_dynamic_filter() {

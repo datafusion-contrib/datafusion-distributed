@@ -268,4 +268,6 @@ message FlightAppMetadata {
   uint64 partition = 1;
   // Unix timestamp in nanoseconds at which this message was created.
   uint64 created_timestamp_unix_nanos = 2;
+  // Pads the enclosing FlightData prefix so its IPC body is Arrow-aligned.
+  bytes alignment_padding = 3;
 }
