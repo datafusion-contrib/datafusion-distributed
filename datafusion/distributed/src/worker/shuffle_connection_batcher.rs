@@ -12,12 +12,14 @@ use datafusion::physical_expr_common::metrics::{ExecutionPlanMetricsSet, MetricB
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryFutureExt};
 use http::HeaderMap;
+use moka::sync::Cache;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{OnceCell, oneshot};
 use url::Url;
 
 const BATCH_WINDOW: Duration = Duration::from_millis(1);
+const WORKER_CAPABILITY_CACHE_SIZE: u64 = 256;
 
 type StreamResult = Result<BoxStream<'static, Result<RecordBatch>>, Arc<DataFusionError>>;
 
@@ -30,6 +32,12 @@ struct BatchKey {
     passthrough_headers: Vec<(String, Vec<u8>)>,
     channel_resolver_id: usize,
     memory_pool_id: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WorkerCapabilityKey {
+    target_url: Url,
+    channel_resolver_id: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -64,9 +72,20 @@ pub(crate) struct ShuffleConnectionRequest {
     pub(crate) ctx: Arc<TaskContext>,
 }
 
-#[derive(Default)]
 pub(crate) struct ShuffleConnectionBatcher {
     pending: DashMap<BatchKey, Arc<Mutex<Vec<PendingRequest>>>>,
+    worker_capabilities: Cache<WorkerCapabilityKey, Arc<OnceCell<bool>>>,
+}
+
+impl Default for ShuffleConnectionBatcher {
+    fn default() -> Self {
+        Self {
+            pending: DashMap::new(),
+            worker_capabilities: Cache::builder()
+                .max_capacity(WORKER_CAPABILITY_CACHE_SIZE)
+                .build(),
+        }
+    }
 }
 
 impl ShuffleConnectionBatcher {
@@ -210,8 +229,23 @@ impl ShuffleConnectionBatcher {
         let supports_partition_list = if is_local {
             true
         } else {
-            match client.get_worker_info(GetWorkerInfoRequest {}).await {
-                Ok(info) => info.supports_partition_list,
+            let capability = self.worker_capabilities.get_with(
+                WorkerCapabilityKey {
+                    target_url: key.target_url.clone(),
+                    channel_resolver_id: key.channel_resolver_id,
+                },
+                || Arc::new(OnceCell::new()),
+            );
+            match capability
+                .get_or_try_init(|| async {
+                    client
+                        .get_worker_info(GetWorkerInfoRequest {})
+                        .await
+                        .map(|info| info.supports_partition_list)
+                })
+                .await
+            {
+                Ok(supports_partition_list) => *supports_partition_list,
                 Err(error) => {
                     Self::send_error(requests, error);
                     return;
@@ -320,6 +354,7 @@ mod tests {
     use futures::{StreamExt, TryStreamExt};
     use http::HeaderMap;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use uuid::Uuid;
 
     #[tokio::test]
@@ -381,6 +416,31 @@ mod tests {
         .await?;
 
         assert_eq!(*requests.lock().unwrap(), vec![vec![2], vec![7], vec![9]]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn caches_partition_list_capability_across_batches() -> Result<()> {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let worker_info_requests = Arc::new(AtomicUsize::new(0));
+        let ctx = task_context_with_support_and_probe_count(
+            Arc::clone(&requests),
+            true,
+            Arc::clone(&worker_info_requests),
+        );
+        let batcher = Arc::new(ShuffleConnectionBatcher::default());
+
+        batcher
+            .execute(request(2, Arc::clone(&ctx)))?
+            .try_collect::<Vec<_>>()
+            .await?;
+        batcher
+            .execute(request(9, ctx))?
+            .try_collect::<Vec<_>>()
+            .await?;
+
+        assert_eq!(*requests.lock().unwrap(), vec![vec![2], vec![9]]);
+        assert_eq!(worker_info_requests.load(Ordering::Relaxed), 1);
         Ok(())
     }
 
@@ -464,9 +524,22 @@ mod tests {
         requests: Arc<Mutex<Vec<Vec<usize>>>>,
         supports_partition_list: bool,
     ) -> Arc<TaskContext> {
+        task_context_with_support_and_probe_count(
+            requests,
+            supports_partition_list,
+            Arc::new(AtomicUsize::new(0)),
+        )
+    }
+
+    fn task_context_with_support_and_probe_count(
+        requests: Arc<Mutex<Vec<Vec<usize>>>>,
+        supports_partition_list: bool,
+        worker_info_requests: Arc<AtomicUsize>,
+    ) -> Arc<TaskContext> {
         let config = SessionConfig::new().with_distributed_channel_resolver(RecordingResolver {
             requests,
             supports_partition_list,
+            worker_info_requests,
         });
         SessionContext::new_with_config(config).task_ctx()
     }
@@ -479,6 +552,7 @@ mod tests {
             SessionConfig::new().with_distributed_channel_resolver(RecordingResolver {
                 requests,
                 supports_partition_list: true,
+                worker_info_requests: Arc::new(AtomicUsize::new(0)),
             });
         let mut headers = HeaderMap::new();
         headers.insert("x-shuffle-test", value.parse().unwrap());
@@ -519,6 +593,7 @@ mod tests {
     struct RecordingResolver {
         requests: Arc<Mutex<Vec<Vec<usize>>>>,
         supports_partition_list: bool,
+        worker_info_requests: Arc<AtomicUsize>,
     }
 
     #[async_trait]
@@ -527,6 +602,7 @@ mod tests {
             Ok(Box::new(RecordingChannel {
                 requests: Arc::clone(&self.requests),
                 supports_partition_list: self.supports_partition_list,
+                worker_info_requests: Arc::clone(&self.worker_info_requests),
             }))
         }
     }
@@ -534,6 +610,7 @@ mod tests {
     struct RecordingChannel {
         requests: Arc<Mutex<Vec<Vec<usize>>>>,
         supports_partition_list: bool,
+        worker_info_requests: Arc<AtomicUsize>,
     }
 
     #[async_trait]
@@ -577,6 +654,7 @@ mod tests {
             &mut self,
             _request: GetWorkerInfoRequest,
         ) -> Result<GetWorkerInfoResponse> {
+            self.worker_info_requests.fetch_add(1, Ordering::Relaxed);
             Ok(GetWorkerInfoResponse {
                 version: String::new(),
                 supports_partition_list: self.supports_partition_list,
