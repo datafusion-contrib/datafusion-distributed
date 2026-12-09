@@ -1,5 +1,8 @@
+use datafusion::arrow::compute::SortOptions;
+use datafusion::common::utils::compare_rows;
 use datafusion::common::{Result, plan_datafusion_err, plan_err};
 use datafusion::physical_expr::RangePartitioning;
+use std::cmp::Ordering;
 use std::ops::Range;
 
 /// Divides `partition_count` global partitions contiguously across `task_count` tasks.
@@ -100,6 +103,76 @@ impl RangePartitionLayout {
         })?;
         Ok((task_index, local_slot))
     }
+
+    /// Computes the contiguous range of global output partitions in `output_range` whose key
+    /// intervals intersect the input partitions owned by `producer_task_index`.
+    ///
+    /// Returns `0..0` when the producer task owns no partitions (or an empty interval).
+    /// Callers must ensure `range_partitionings_compatible(&self.global, output_range)`.
+    pub(crate) fn reachable_outputs(
+        &self,
+        producer_task_index: usize,
+        output_range: &RangePartitioning,
+    ) -> Result<Range<usize>> {
+        let slice = self.task_slice(producer_task_index)?;
+        let producer_range = slice.global_range();
+        if producer_range.is_empty() {
+            return Ok(0..0);
+        }
+
+        let sort_options: Vec<SortOptions> = output_range
+            .ordering()
+            .iter()
+            .map(|expr| expr.options)
+            .collect();
+        let input_splits = self.global.split_points();
+        let producer_lower = producer_range
+            .start
+            .checked_sub(1)
+            .and_then(|idx| input_splits.get(idx));
+        let producer_upper = input_splits.get(producer_range.end - 1);
+
+        if let (Some(lower), Some(upper)) = (producer_lower, producer_upper)
+            && compare_rows(lower.values(), upper.values(), &sort_options)? != Ordering::Less
+        {
+            return Ok(0..0);
+        }
+
+        let output_splits = output_range.split_points();
+        let start = match producer_lower {
+            None => 0,
+            Some(lower) => {
+                let mut idx = 0;
+                for split in output_splits {
+                    if compare_rows(split.values(), lower.values(), &sort_options)?
+                        != Ordering::Greater
+                    {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                idx
+            }
+        };
+        let end = match producer_upper {
+            None => output_range.partition_count(),
+            Some(upper) => {
+                let mut idx = 0;
+                for split in output_splits {
+                    if compare_rows(split.values(), upper.values(), &sort_options)?
+                        == Ordering::Less
+                    {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                idx + 1
+            }
+        };
+        Ok(start..end)
+    }
 }
 
 /// One task's contiguous slice of a [RangePartitionLayout], including its padded local view.
@@ -120,13 +193,10 @@ impl TaskRangeSlice<'_> {
     }
 
     pub(crate) fn local_partitioning(&self) -> Result<RangePartitioning> {
-        let end = self.local_partition_offset + self.local_partition_count - 1;
-        let split_points = self
-            .global
-            .split_points()
-            .get(self.local_partition_offset..end)
-            .ok_or_else(|| plan_datafusion_err!("Range partition assignment exceeds its layout"))?;
-        RangePartitioning::try_new(self.global.ordering().clone(), split_points.to_vec())
+        slice_range_partitioning(
+            self.global,
+            self.local_partition_offset..self.local_partition_offset + self.local_partition_count,
+        )
     }
 
     /// Maps an owned `global_partition` to its slot in this task's local view.
@@ -148,10 +218,58 @@ impl TaskRangeSlice<'_> {
     }
 }
 
+/// Builds a [RangePartitioning] covering the contiguous global partition slice `partitions`.
+pub(crate) fn slice_range_partitioning(
+    original: &RangePartitioning,
+    partitions: Range<usize>,
+) -> Result<RangePartitioning> {
+    if partitions.is_empty() || partitions.end > original.partition_count() {
+        return plan_err!(
+            "Range partition slice {partitions:?} exceeds layout of {} partitions",
+            original.partition_count()
+        );
+    }
+    let split_points = original
+        .split_points()
+        .get(partitions.start..partitions.end - 1)
+        .ok_or_else(|| plan_datafusion_err!("Range partition assignment exceeds its layout"))?;
+    RangePartitioning::try_new(original.ordering().clone(), split_points.to_vec())
+}
+
+/// Returns whether `input_range` and `output_range` share identical sort expressions, sort
+/// options, and comparable split-point data types so their key intervals can be compared.
+pub(crate) fn range_partitionings_compatible(
+    input_range: &RangePartitioning,
+    output_range: &RangePartitioning,
+) -> bool {
+    if input_range.ordering() != output_range.ordering() {
+        return false;
+    }
+    for col_idx in 0..output_range.ordering().len() {
+        let input_dt = input_range
+            .split_points()
+            .iter()
+            .filter_map(|split| split.values().get(col_idx))
+            .find(|val| !val.is_null())
+            .map(|val| val.data_type());
+        let output_dt = output_range
+            .split_points()
+            .iter()
+            .filter_map(|split| split.values().get(col_idx))
+            .find(|val| !val.is_null())
+            .map(|val| val.data_type());
+        if let (Some(input_dt), Some(output_dt)) = (input_dt, output_dt)
+            && input_dt != output_dt
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::compute::SortOptions;
     use datafusion::common::{ScalarValue, SplitPoint};
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
@@ -217,6 +335,73 @@ mod tests {
         let sparse = RangePartitionLayout::try_new(int_range(&[10, 20]), 5)?;
         assert_eq!(sparse.empty_tasks(), 3..5);
         assert_eq!(sparse.owner_of(2)?, (2, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn reachable_outputs_prune_disjoint_shifted_and_boundary_ranges() -> Result<()> {
+        let input_layout = RangePartitionLayout::try_new(int_range(&[15, 30, 45, 55]), 2)?;
+        let output = int_range(&[10, 20, 30, 40, 50, 60]);
+
+        let task0 = input_layout.reachable_outputs(0, &output)?;
+        let task1 = input_layout.reachable_outputs(1, &output)?;
+        assert_eq!(task0, 0..5);
+        assert_eq!(task1, 4..7);
+        assert_eq!(
+            slice_range_partitioning(&output, task0)?.split_points(),
+            int_range(&[10, 20, 30, 40]).split_points()
+        );
+        assert_eq!(
+            slice_range_partitioning(&output, task1)?.split_points(),
+            int_range(&[50, 60]).split_points()
+        );
+
+        let exact_layout = RangePartitionLayout::try_new(int_range(&[20, 40]), 4)?;
+        let exact_out = int_range(&[10, 20, 30, 40]);
+        assert_eq!(exact_layout.reachable_outputs(0, &exact_out)?, 0..2);
+        assert_eq!(exact_layout.reachable_outputs(1, &exact_out)?, 2..4);
+        let single = exact_layout.reachable_outputs(2, &exact_out)?;
+        assert_eq!(single, 4..5);
+        assert!(
+            slice_range_partitioning(&exact_out, single)?
+                .split_points()
+                .is_empty()
+        );
+        assert_eq!(exact_layout.reachable_outputs(3, &exact_out)?, 0..0);
+        Ok(())
+    }
+
+    #[test]
+    fn descending_composite_and_compatibility_checks() -> Result<()> {
+        let desc = SortOptions {
+            descending: true,
+            nulls_first: false,
+        };
+        let desc_range = |splits: &[i64]| {
+            let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+                Arc::new(Column::new("key", 0)),
+                desc,
+            )])
+            .unwrap();
+            RangePartitioning::try_new(
+                ordering,
+                splits
+                    .iter()
+                    .map(|value| SplitPoint::new(vec![ScalarValue::Int64(Some(*value))]))
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let input_layout = RangePartitionLayout::try_new(desc_range(&[50, 30]), 3)?;
+        let output = desc_range(&[40, 20]);
+        assert_eq!(input_layout.reachable_outputs(0, &output)?, 0..1);
+        assert_eq!(input_layout.reachable_outputs(1, &output)?, 0..2);
+        assert_eq!(input_layout.reachable_outputs(2, &output)?, 1..3);
+
+        assert!(!range_partitionings_compatible(
+            &int_range(&[10]),
+            &desc_range(&[10])
+        ));
         Ok(())
     }
 }
