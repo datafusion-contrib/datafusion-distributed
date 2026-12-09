@@ -1,3 +1,4 @@
+use crate::common::{RangePartitionLayout, contiguous_partition_range};
 use crate::events::{
     DesiredTaskCountEvent, DesiredTaskCountEventResponse, ScaleUpLeafNodeEvent,
     ScaleUpLeafNodeEventResponse,
@@ -9,7 +10,7 @@ use datafusion::common::plan_err;
 use datafusion::datasource::physical_plan::{FileGroup, FileGroupPartitioner, FileScanConfig};
 use datafusion::datasource::source::DataSource;
 use datafusion::error::Result;
-use datafusion::physical_expr::{Partitioning, RangePartitioning};
+use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::ExecutionPlanProperties;
 use std::sync::Arc;
 
@@ -70,48 +71,45 @@ pub(crate) fn file_scan_config_scale_up_leaf_node(
 
     match (is_sorted, supports_repartitioning) {
         (_, false) if is_pre_partitioned => {
+            if file_scan.file_groups.len() != partition_count {
+                return Some(plan_err!(
+                    "Pre-partitioned file scan has {} file groups for {} declared partitions",
+                    file_scan.file_groups.len(),
+                    partition_count
+                ));
+            }
             // Assign contiguous partition ranges to tasks. Do not split, merge, or re-arrange
             // partitions. If a user configured their data source to be partitioned, then respect
             // that configuration.
-            let partitions_per_task = partition_count / ev.task_count;
-            let extra_partitions = partition_count % ev.task_count;
-            let mut start = 0;
-            for (task, scan) in file_scans.iter_mut().enumerate() {
-                let end = start + partitions_per_task + usize::from(task < extra_partitions);
-                let (offset, count) =
-                    if let Some(Partitioning::Range(range)) = &file_scan.output_partitioning {
-                        // Sometimes a split point must be re-used.
-                        //
-                        // For example, imagine we have 13 partitions distributed across
-                        // 4 tasks with up to 4 partitions each. The partitions are A–M,
-                        // with boundaries 10, 20, …, 120.
-                        //
-                        // Task 0: [ A |10| B |20| C |30| D ]     splits: [10, 20, 30]
-                        // Task 1: [ E |50| F |60| G |70| - ]     splits: [50, 60, 70]
-                        // Task 2: [ H |80| I |90| J |100| - ]    splits: [80, 90, 100]
-                        // Task 3: [ - |100| K |110| L |120| M ]  splits: [100, 110, 120]
-                        //
-                        // The split point 100 is re-used.
-                        //
-                        // TODO: Consider improving this upstream so split points do not need
-                        // to be re-used. https://github.com/apache/datafusion/issues/26509
-                        let count = partition_count.div_ceil(ev.task_count);
-                        let offset = start.min(partition_count - count);
-                        scan.output_partitioning = Some(Partitioning::Range(ok_or_some_err!(
-                            RangePartitioning::try_new(
-                                range.ordering().clone(),
-                                range.split_points()[offset..offset + count - 1].to_vec(),
-                            )
-                        )));
-                        (offset, count)
-                    } else {
-                        // Hash partition IDs must retain the original modulus.
-                        (0, partition_count)
-                    };
-                scan.file_groups.resize(count, FileGroup::default());
-                scan.file_groups[start - offset..end - offset]
-                    .clone_from_slice(&file_scan.file_groups[start..end]);
-                start = end;
+            if let Some(Partitioning::Range(range)) = &file_scan.output_partitioning {
+                let layout =
+                    ok_or_some_err!(RangePartitionLayout::try_new(range.clone(), ev.task_count,));
+                for (task, scan) in file_scans.iter_mut().enumerate() {
+                    let slice = ok_or_some_err!(layout.task_slice(task));
+                    scan.output_partitioning = Some(Partitioning::Range(ok_or_some_err!(
+                        slice.local_partitioning()
+                    )));
+                    scan.file_groups
+                        .resize(slice.local_partition_count(), FileGroup::default());
+                    for global_partition in slice.global_range() {
+                        if let Some(local_slot) = slice.local_slot(global_partition) {
+                            scan.file_groups[local_slot] =
+                                file_scan.file_groups[global_partition].clone();
+                        }
+                    }
+                }
+            } else {
+                // Hash partition IDs must retain the original modulus.
+                for (task, scan) in file_scans.iter_mut().enumerate() {
+                    let range = ok_or_some_err!(contiguous_partition_range(
+                        partition_count,
+                        ev.task_count,
+                        task,
+                    ));
+                    scan.file_groups
+                        .resize(partition_count, FileGroup::default());
+                    scan.file_groups[range.clone()].clone_from_slice(&file_scan.file_groups[range]);
+                }
             }
         }
         // does not support repartitioning

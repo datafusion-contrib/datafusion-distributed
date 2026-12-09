@@ -1,0 +1,162 @@
+use datafusion::common::{Result, plan_datafusion_err, plan_err};
+use datafusion::physical_expr::RangePartitioning;
+use std::ops::Range;
+
+/// Divides `partition_count` global partitions contiguously across `task_count` tasks.
+///
+/// Earlier tasks receive one extra partition when `partition_count` is not divisible by
+/// `task_count`. Tasks with `task_index >= partition_count` receive an empty range.
+pub(crate) fn contiguous_partition_range(
+    partition_count: usize,
+    task_count: usize,
+    task_index: usize,
+) -> Result<Range<usize>> {
+    if partition_count == 0 || task_count == 0 || task_index >= task_count {
+        return plan_err!(
+            "Cannot assign {partition_count} partitions to task {task_index} of {task_count}"
+        );
+    }
+    let partitions_per_task = partition_count / task_count;
+    let extra_partitions = partition_count % task_count;
+    let start = task_index * partitions_per_task + task_index.min(extra_partitions);
+    let end = start + partitions_per_task + usize::from(task_index < extra_partitions);
+    Ok(start..end)
+}
+
+/// Distributes a global [RangePartitioning] contiguously across `task_count` tasks while giving
+/// every task the same local partition count.
+///
+/// Short tasks are padded with empty partitions. Under DataFusion 56 (which requires strictly
+/// increasing split points), a short final task is left-padded so its local split points remain
+/// valid boundaries from `global`. Keeping padding placement internal here isolates the DataFusion
+/// 57 equal-split-point simplification (#986) to this module.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RangePartitionLayout {
+    global: RangePartitioning,
+    task_count: usize,
+}
+
+impl RangePartitionLayout {
+    pub(crate) fn try_new(global: RangePartitioning, task_count: usize) -> Result<Self> {
+        if global.partition_count() == 0 || task_count == 0 {
+            return plan_err!(
+                "Cannot distribute {} range partitions across {task_count} tasks",
+                global.partition_count()
+            );
+        }
+        Ok(Self { global, task_count })
+    }
+
+    pub(crate) fn local_partition_count(&self) -> usize {
+        self.global.partition_count().div_ceil(self.task_count)
+    }
+
+    pub(crate) fn task_slice(&self, task_index: usize) -> Result<TaskRangeSlice<'_>> {
+        let partition_count = self.global.partition_count();
+        let global_range =
+            contiguous_partition_range(partition_count, self.task_count, task_index)?;
+        let local_partition_count = self.local_partition_count();
+        // Left-pad a short final task so its local boundaries remain actual split points.
+        let local_partition_offset = global_range
+            .start
+            .min(partition_count - local_partition_count);
+        Ok(TaskRangeSlice {
+            global: &self.global,
+            global_range,
+            local_partition_offset,
+            local_partition_count,
+        })
+    }
+}
+
+/// One task's contiguous slice of a [RangePartitionLayout], including its padded local view.
+pub(crate) struct TaskRangeSlice<'a> {
+    global: &'a RangePartitioning,
+    global_range: Range<usize>,
+    local_partition_offset: usize,
+    local_partition_count: usize,
+}
+
+impl TaskRangeSlice<'_> {
+    pub(crate) fn global_range(&self) -> Range<usize> {
+        self.global_range.clone()
+    }
+
+    pub(crate) fn local_partition_count(&self) -> usize {
+        self.local_partition_count
+    }
+
+    pub(crate) fn local_partitioning(&self) -> Result<RangePartitioning> {
+        let end = self.local_partition_offset + self.local_partition_count - 1;
+        let split_points = self
+            .global
+            .split_points()
+            .get(self.local_partition_offset..end)
+            .ok_or_else(|| plan_datafusion_err!("Range partition assignment exceeds its layout"))?;
+        RangePartitioning::try_new(self.global.ordering().clone(), split_points.to_vec())
+    }
+
+    /// Maps an owned `global_partition` to its slot in this task's local view.
+    pub(crate) fn local_slot(&self, global_partition: usize) -> Option<usize> {
+        self.global_range
+            .contains(&global_partition)
+            .then_some(global_partition - self.local_partition_offset)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::compute::SortOptions;
+    use datafusion::common::{ScalarValue, SplitPoint};
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+    use std::sync::Arc;
+
+    fn int_range(splits: &[i64]) -> RangePartitioning {
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("key", 0)),
+            SortOptions::default(),
+        )])
+        .unwrap();
+        let split_points = splits
+            .iter()
+            .map(|value| SplitPoint::new(vec![ScalarValue::Int64(Some(*value))]))
+            .collect();
+        RangePartitioning::try_new(ordering, split_points).unwrap()
+    }
+
+    #[test]
+    fn range_layout_pads_middle_tasks_right_and_final_task_left() -> Result<()> {
+        let layout = RangePartitionLayout::try_new(int_range(&[10, 20, 30, 40, 50, 60]), 3)?;
+        assert_eq!(layout.local_partition_count(), 3);
+
+        let task0 = layout.task_slice(0)?;
+        assert_eq!(task0.global_range(), 0..3);
+        assert_eq!(task0.local_slot(0), Some(0));
+        assert_eq!(task0.local_slot(2), Some(2));
+        assert_eq!(
+            task0.local_partitioning()?.split_points(),
+            int_range(&[10, 20]).split_points()
+        );
+
+        let task1 = layout.task_slice(1)?;
+        assert_eq!(task1.global_range(), 3..5);
+        assert_eq!(task1.local_slot(3), Some(0));
+        assert_eq!(task1.local_slot(4), Some(1));
+        assert_eq!(
+            task1.local_partitioning()?.split_points(),
+            int_range(&[40, 50]).split_points()
+        );
+
+        let task2 = layout.task_slice(2)?;
+        assert_eq!(task2.global_range(), 5..7);
+        assert_eq!(task2.local_slot(5), Some(1));
+        assert_eq!(task2.local_slot(6), Some(2));
+        assert_eq!(
+            task2.local_partitioning()?.split_points(),
+            int_range(&[50, 60]).split_points()
+        );
+        Ok(())
+    }
+}
