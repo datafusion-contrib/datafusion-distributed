@@ -189,6 +189,14 @@ impl PhysicalExtensionCodec for DistributedCodec {
                 partitioning,
                 input_stage,
                 equivalence_classes,
+                ordering,
+            })
+            | DistributedExecNode::NetworkRangeCoalesce(NetworkCoalesceExecProto {
+                schema,
+                partitioning,
+                input_stage,
+                equivalence_classes,
+                ordering,
             }) => {
                 let schema: Schema = schema
                     .as_ref()
@@ -203,13 +211,18 @@ impl PhysicalExtensionCodec for DistributedCodec {
                     proto_converter,
                 )?
                 .ok_or(proto_error("NetworkCoalesceExec is missing partitioning"))?;
+                let sort_exprs =
+                    parse_physical_sort_exprs(&ordering, &decode_ctx, &schema, proto_converter)?;
                 let schema = Arc::new(schema);
-                let equivalence_properties = parse_equivalence_properties(
+                let mut equivalence_properties = parse_equivalence_properties(
                     equivalence_classes,
                     schema,
                     &decode_ctx,
                     proto_converter,
                 )?;
+                if !sort_exprs.is_empty() {
+                    equivalence_properties.add_orderings([sort_exprs]);
+                }
 
                 Ok(Arc::new(new_network_coalesce_tasks_exec(
                     partitioning,
@@ -396,6 +409,13 @@ impl PhysicalExtensionCodec for DistributedCodec {
 
             wrapper.encode(buf).map_err(|e| proto_error(format!("{e}")))
         } else if let Some(node) = node.downcast_ref::<NetworkCoalesceExec>() {
+            let is_range = matches!(node.properties().partitioning, Partitioning::Range(_));
+            let ordering = match (is_range, node.properties().output_ordering()) {
+                (true, Some(ordering)) => {
+                    serialize_physical_sort_exprs(ordering.iter().cloned(), self, proto_converter)?
+                }
+                _ => vec![],
+            };
             let inner = NetworkCoalesceExecProto {
                 schema: Some(node.schema().try_into()?),
                 partitioning: Some(serialize_partitioning(
@@ -409,11 +429,15 @@ impl PhysicalExtensionCodec for DistributedCodec {
                     self,
                     proto_converter,
                 )?,
+                ordering,
             };
 
-            let wrapper = DistributedExecProto {
-                node: Some(DistributedExecNode::NetworkCoalesceTasks(inner)),
+            let node = if is_range {
+                DistributedExecNode::NetworkRangeCoalesce(inner)
+            } else {
+                DistributedExecNode::NetworkCoalesceTasks(inner)
             };
+            let wrapper = DistributedExecProto { node: Some(node) };
 
             wrapper.encode(buf).map_err(|e| proto_error(format!("{e}")))
         } else if let Some(node) = node.downcast_ref::<NetworkBroadcastExec>() {
@@ -629,7 +653,7 @@ pub struct ExecutionTaskProto {
 
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DistributedExecProto {
-    #[prost(oneof = "DistributedExecNode", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+    #[prost(oneof = "DistributedExecNode", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
     pub node: Option<DistributedExecNode>,
 }
 
@@ -652,6 +676,10 @@ pub enum DistributedExecNode {
     /// A distinct variant makes older workers reject unsupported range shuffles at decode time.
     #[prost(message, tag = "8")]
     NetworkRangeShuffle(NetworkShuffleExecProto),
+    /// Global range IDs require different routing from tag 2's flat task-local indices.
+    /// A distinct variant makes older workers reject unsupported range gathers.
+    #[prost(message, tag = "9")]
+    NetworkRangeCoalesce(NetworkCoalesceExecProto),
 }
 
 /// Protobuf representation of the [NetworkShuffleExec] physical node. It serves as
@@ -765,9 +793,7 @@ fn new_network_shuffle_exec(
     }
 }
 
-/// Protobuf representation of the [NetworkShuffleExec] physical node. It serves as
-/// an intermediate format for serializing/deserializing [NetworkShuffleExec] nodes
-/// to send them over the wire.
+/// Protobuf representation of [NetworkCoalesceExec], shared by flat and global-range gathers.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct NetworkCoalesceExecProto {
     #[prost(message, optional, tag = "1")]
@@ -778,6 +804,9 @@ pub struct NetworkCoalesceExecProto {
     input_stage: Option<StageProto>,
     #[prost(message, repeated, tag = "4")]
     equivalence_classes: Vec<EquivalenceClassProto>,
+    /// Row ordering within each partition, independent of the range-key ordering.
+    #[prost(message, repeated, tag = "5")]
+    ordering: Vec<protobuf::PhysicalSortExprNode>,
 }
 
 fn new_network_coalesce_tasks_exec(

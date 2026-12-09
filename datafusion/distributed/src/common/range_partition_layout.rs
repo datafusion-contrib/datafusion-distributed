@@ -51,6 +51,11 @@ impl RangePartitionLayout {
         self.global.partition_count().div_ceil(self.task_count)
     }
 
+    /// Tasks beyond the global partition count own no real partitions.
+    pub(crate) fn empty_tasks(&self) -> Range<usize> {
+        self.global.partition_count().min(self.task_count)..self.task_count
+    }
+
     pub(crate) fn task_slice(&self, task_index: usize) -> Result<TaskRangeSlice<'_>> {
         let partition_count = self.global.partition_count();
         let global_range =
@@ -66,6 +71,34 @@ impl RangePartitionLayout {
             local_partition_offset,
             local_partition_count,
         })
+    }
+
+    /// Finds the owning task index and task-local slot for `global_partition`.
+    pub(crate) fn owner_of(&self, global_partition: usize) -> Result<(usize, usize)> {
+        let partition_count = self.global.partition_count();
+        if global_partition >= partition_count {
+            return plan_err!(
+                "Cannot locate partition {global_partition} of {partition_count} across {} tasks",
+                self.task_count
+            );
+        }
+        let partitions_per_task = partition_count / self.task_count;
+        let extra_tasks = partition_count % self.task_count;
+        let extra_end = partition_count - partitions_per_task * (self.task_count - extra_tasks);
+        let task_index = if global_partition < extra_end {
+            global_partition / (partitions_per_task + 1)
+        } else {
+            // When there are more tasks than partitions, every valid partition is in the
+            // first arm, so this division always has a nonzero denominator.
+            extra_tasks + (global_partition - extra_end) / partitions_per_task
+        };
+        let slice = self.task_slice(task_index)?;
+        let local_slot = slice.local_slot(global_partition).ok_or_else(|| {
+            plan_datafusion_err!(
+                "Partition {global_partition} missing from owning task {task_index}"
+            )
+        })?;
+        Ok((task_index, local_slot))
     }
 }
 
@@ -174,6 +207,16 @@ mod tests {
             task2.local_partitioning()?.split_points(),
             int_range(&[50, 60]).split_points()
         );
+
+        assert_eq!(layout.empty_tasks(), 3..3);
+        assert_eq!(layout.owner_of(0)?, (0, 0));
+        assert_eq!(layout.owner_of(3)?, (1, 0));
+        assert_eq!(layout.owner_of(5)?, (2, 1));
+        assert_eq!(layout.owner_of(6)?, (2, 2));
+
+        let sparse = RangePartitionLayout::try_new(int_range(&[10, 20]), 5)?;
+        assert_eq!(sparse.empty_tasks(), 3..5);
+        assert_eq!(sparse.owner_of(2)?, (2, 0));
         Ok(())
     }
 }

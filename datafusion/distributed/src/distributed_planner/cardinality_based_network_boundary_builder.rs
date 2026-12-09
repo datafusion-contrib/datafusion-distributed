@@ -1,5 +1,6 @@
 use crate::distributed_planner::fragmenter::{
     InjectNetworkBoundaryContext, NetworkBoundaryBuilder, NetworkBoundaryBuilderResult,
+    verified_global_range_properties,
 };
 use crate::events::TaskCountAnnotation;
 use crate::stage::LocalStage;
@@ -59,15 +60,19 @@ impl NetworkBoundaryBuilder for CardinalityBasedNetworkBoundaryBuilder {
         nb_ctx: &'a InjectNetworkBoundaryContext<'a>,
     ) -> Result<NetworkBoundaryBuilderResult> {
         let tc = nb_ctx.task_count(&input_stage.plan)?;
+        let pre_scale_plan = Arc::clone(&input_stage.plan);
         input_stage.plan =
             nb_ctx.propagate_task_count_until_network_boundaries(&input_stage.plan, tc)?;
         let input_properties = Arc::clone(input_stage.plan.properties());
+        let global_range_properties =
+            verified_global_range_properties(&pre_scale_plan, &input_stage.plan, input_stage.tasks);
 
         if nb_type == TypeId::of::<NetworkCoalesceExec>() {
             return Ok(NetworkBoundaryBuilderResult {
                 consumer_task_count: TaskCountAnnotation::exact(NonZeroUsize::MIN, tc.soft),
                 input_stage: Stage::Local(input_stage),
                 input_properties,
+                global_range_properties,
             });
         }
 
@@ -101,6 +106,7 @@ impl NetworkBoundaryBuilder for CardinalityBasedNetworkBoundaryBuilder {
             consumer_task_count: TaskCountAnnotation::soft(producer_soft_count * f),
             input_stage: Stage::Local(input_stage),
             input_properties,
+            global_range_properties,
         })
     }
 }

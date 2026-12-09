@@ -74,6 +74,7 @@ pub struct DistributedLeafExec {
     pub(crate) original: Arc<dyn ExecutionPlan>,
     pub(crate) properties: Arc<PlanProperties>,
     pub(crate) variants: Vec<Arc<dyn ExecutionPlan>>,
+    pub(crate) preserves_range_layout: bool,
 }
 
 impl DistributedLeafExec {
@@ -126,7 +127,15 @@ impl DistributedLeafExec {
             original,
             properties,
             variants,
+            preserves_range_layout: false,
         })
+    }
+
+    /// Marks that `variants` distribute `original`'s range partitions contiguously across tasks
+    /// using [crate::common::RangePartitionLayout].
+    pub(crate) fn with_preserves_range_layout(mut self) -> Self {
+        self.preserves_range_layout = true;
+        self
     }
 
     /// The plan this leaf was built from (the leaf passed to

@@ -1,7 +1,7 @@
 use crate::DistributedTaskContext;
-use crate::common::require_one_child;
+use crate::common::{RangePartitionLayout, require_one_child};
 use crate::distributed_planner::{NetworkBoundary, ProducerHead};
-use crate::execution_plans::common::scale_partitioning_props;
+use crate::execution_plans::common::{drain_empty_streams, scale_partitioning_props};
 use crate::stage::{LocalStage, Stage};
 use crate::worker::{PartitionMapping, WorkerConnectionPool};
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -115,16 +115,31 @@ impl NetworkCoalesceExec {
         input_stage: Stage,
         input_properties: Arc<PlanProperties>,
         consumer_tasks: usize,
+        global_range_properties: Option<Arc<PlanProperties>>,
     ) -> Result<Self> {
         // Each output task coalesces a group of input tasks. We size the output partition count
         // per output task based on the maximum group size, returning empty streams for tasks with
         // smaller groups.
         let max_input_task_count = input_stage.task_count().div_ceil(consumer_tasks).max(1);
-        let props =
+        let mut properties =
             Self::scale_partitioning_props(&input_properties, |p| p * max_input_task_count)?;
 
+        if consumer_tasks == 1
+            && let Some(global_properties) = global_range_properties
+            && matches!(global_properties.partitioning, Partitioning::Range(_))
+        {
+            // Restore equivalence/ordering properties too: constants inferred for task 0
+            // need not hold for the other tasks being gathered.
+            properties = Arc::new(PlanProperties::new(
+                global_properties.eq_properties.clone(),
+                global_properties.partitioning.clone(),
+                input_properties.emission_type,
+                input_properties.boundedness,
+            ));
+        }
+
         Ok(Self {
-            properties: props,
+            properties,
             worker_connections: WorkerConnectionPool::new(input_stage.task_count()),
             input_stage,
         })
@@ -167,6 +182,7 @@ impl NetworkCoalesceExec {
             }),
             input_properties,
             consumer_tasks,
+            None,
         )
     }
 
@@ -227,9 +243,14 @@ impl NetworkBoundary for NetworkCoalesceExec {
 
     fn with_input_stage(&self, input_stage: Stage) -> Result<Arc<dyn NetworkBoundary>> {
         let mut self_clone = self.clone();
-        self_clone.properties = Self::scale_partitioning_props(self_clone.properties(), |p| {
-            p * input_stage.task_count() / self_clone.input_stage.task_count().max(1)
-        })?;
+        let task_count_changed = input_stage.task_count() != self_clone.input_stage.task_count();
+        if task_count_changed
+            || !matches!(self_clone.properties.partitioning, Partitioning::Range(_))
+        {
+            self_clone.properties = Self::scale_partitioning_props(self_clone.properties(), |p| {
+                p * input_stage.task_count() / self_clone.input_stage.task_count().max(1)
+            })?;
+        }
         self_clone.worker_connections = WorkerConnectionPool::new(input_stage.task_count());
         self_clone.input_stage = input_stage;
         Ok(Arc::new(self_clone))
@@ -248,7 +269,11 @@ impl DisplayAs for NetworkCoalesceExec {
         write!(
             f,
             "[Stage {stage}] => NetworkCoalesceExec: output_partitions={partitions}, input_tasks={input_tasks}",
-        )
+        )?;
+        if let Partitioning::Range(range) = &self.properties.partitioning {
+            write!(f, ", partitioning={range}")?;
+        }
+        Ok(())
     }
 }
 
@@ -310,6 +335,74 @@ impl ExecutionPlan for NetworkCoalesceExec {
                 task_context.task_index,
                 task_context.task_count
             );
+        }
+
+        if let Partitioning::Range(global) = &self.properties.partitioning {
+            if task_context.task_count != 1 {
+                return exec_err!("A global range gather must have one consumer task");
+            }
+            let layout = RangePartitionLayout::try_new(global.clone(), remote_stage.workers.len())?;
+            let (target_task, local_slot) = layout.owner_of(partition)?;
+            let slice = layout.task_slice(target_task)?;
+            let local_partition_count = layout.local_partition_count();
+            let primary = Box::pin(RecordBatchStreamAdapter::new(
+                self.schema(),
+                self.worker_connections.execute(
+                    remote_stage,
+                    target_task,
+                    PartitionMapping {
+                        target_partition_range: 0..local_partition_count,
+                        target_partition: local_slot,
+                        consumer_partition: partition,
+                    },
+                    self.producer_head(1)?,
+                    &context,
+                )?,
+            )) as SendableRecordBatchStream;
+
+            let mut empty_streams = Vec::new();
+            // Hash joins can wait for a build report from every local partition, including
+            // padding. Drain padding alongside the owner's first real output partition.
+            if partition == slice.global_range().start {
+                for local_partition in 0..local_partition_count {
+                    if slice.global_partition(local_partition).is_none() {
+                        let stream = self.worker_connections.execute(
+                            remote_stage,
+                            target_task,
+                            PartitionMapping {
+                                target_partition_range: 0..local_partition_count,
+                                target_partition: local_partition,
+                                consumer_partition: partition,
+                            },
+                            self.producer_head(1)?,
+                            &context,
+                        )?;
+                        empty_streams.push((
+                            format!("padding partition {local_partition} of task {target_task}"),
+                            stream,
+                        ));
+                    }
+                }
+            }
+            // Tasks beyond the global partition count own only padding, but can still
+            // participate in dynamic-filter and task-completion reporting.
+            if partition == 0 {
+                for empty_task in layout.empty_tasks() {
+                    let stream = self.worker_connections.execute(
+                        remote_stage,
+                        empty_task,
+                        PartitionMapping {
+                            target_partition_range: 0..local_partition_count,
+                            target_partition: 0,
+                            consumer_partition: partition,
+                        },
+                        self.producer_head(1)?,
+                        &context,
+                    )?;
+                    empty_streams.push((format!("empty task {empty_task}"), stream));
+                }
+            }
+            return Ok(drain_empty_streams(self.schema(), primary, empty_streams));
         }
 
         let out_partitions = self.properties().partitioning.partition_count();

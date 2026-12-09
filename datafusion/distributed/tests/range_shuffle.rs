@@ -81,7 +81,7 @@ mod tests {
             @"
         ┌───── DistributedExec
         │ SortPreservingMergeExec: [key@0 ASC NULLS LAST]
-        │   [Stage 2] => NetworkCoalesceExec: output_partitions=8, input_tasks=4
+        │   [Stage 2] => NetworkCoalesceExec: output_partitions=5, input_tasks=4, partitioning=Range([key@0 ASC NULLS LAST], [(B), (C), (D), (E)], 5)
         └──────────────────────────────────────────────────
           ┌───── Stage 2 ── tasks=4, partitions=8
           │ ProjectionExec: expr=[d_dkey@0 as key, count(Int64(1))@1 as matched_rows]
@@ -272,7 +272,7 @@ mod tests {
             @"
         ┌───── DistributedExec
         │ SortPreservingMergeExec: [key@0 ASC NULLS LAST]
-        │   [Stage 2] => NetworkCoalesceExec: output_partitions=2, input_tasks=2
+        │   [Stage 2] => NetworkCoalesceExec: output_partitions=2, input_tasks=2, partitioning=Range([key@0 ASC NULLS LAST], [(D)], 2)
         └──────────────────────────────────────────────────
           ┌───── Stage 2 ── tasks=2, partitions=2
           │ ProjectionExec: expr=[d_dkey@0 as key, count(Int64(1))@1 as matched_rows, max(f.value)@2 as max_value]
