@@ -47,6 +47,9 @@ extensions_options! {
         /// The compression used for sending data over the network between workers.
         /// It can be set to either `zstd`, `lz4` or `none`.
         pub compression: String, default = "lz4".to_string()
+        /// How Arrow dictionary arrays are sent over the network. `resend` preserves dictionary
+        /// encoding, while `hydrate` expands dictionary arrays to their underlying value type.
+        pub dictionary_handling: String, default = "resend".to_string()
         /// Overrides `datafusion.execution.batch_size` for worker-executed stages. Because
         /// `RepartitionExec` reads `session_config().batch_size()` at execute time to size its
         /// output batches (via its internal `LimitedBatchCoalescer`), this knob lets users tune

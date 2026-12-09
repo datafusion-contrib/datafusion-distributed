@@ -167,17 +167,18 @@ impl pb::worker_service_server::WorkerService for Worker {
         let mut flight_streams = Vec::with_capacity(arrow_streams.len());
         for (partition, arrow_stream) in partition_range.zip(arrow_streams) {
             let flight_stream =
-                build_flight_data_stream(arrow_stream, compression)?.map(move |msg| {
-                    // For each FlightData produced by this stream, mark it with the appropriate
-                    // partition. This stream will be merged with several others from other partitions,
-                    // so marking it with the original partition allows it to be deconstructed into
-                    // the original per-partition streams in later steps.
-                    let flight_data = pb::FlightAppMetadata {
-                        partition: partition as u64,
-                        created_timestamp_unix_nanos: now_ns::<u64>(),
-                    };
-                    msg.map(|v| v.with_app_metadata(flight_data.encode_to_vec()))
-                });
+                build_flight_data_stream(arrow_stream, compression, &d_cfg.dictionary_handling)?
+                    .map(move |msg| {
+                        // For each FlightData produced by this stream, mark it with the appropriate
+                        // partition. This stream will be merged with several others from other partitions,
+                        // so marking it with the original partition allows it to be deconstructed into
+                        // the original per-partition streams in later steps.
+                        let flight_data = pb::FlightAppMetadata {
+                            partition: partition as u64,
+                            created_timestamp_unix_nanos: now_ns::<u64>(),
+                        };
+                        msg.map(|v| v.with_app_metadata(flight_data.encode_to_vec()))
+                    });
 
             flight_streams.push(flight_stream);
         }
@@ -436,7 +437,17 @@ fn missing(field: &'static str) -> impl FnOnce() -> Status {
 fn build_flight_data_stream(
     stream: SendableRecordBatchStream,
     compression_type: Option<CompressionType>,
+    dictionary_handling: &str,
 ) -> datafusion::common::Result<FlightDataEncoder, Status> {
+    let dictionary_handling = match dictionary_handling {
+        "resend" => DictionaryHandling::Resend,
+        "hydrate" => DictionaryHandling::Hydrate,
+        value => {
+            return Err(Status::invalid_argument(format!(
+                "Unknown dictionary handling {value}"
+            )));
+        }
+    };
     let stream = FlightDataEncoderBuilder::new()
         .with_options(
             IpcWriteOptions::default()
@@ -444,15 +455,10 @@ fn build_flight_data_stream(
                 .map_err(|err| Status::internal(err.to_string()))?,
         )
         .with_schema(stream.schema())
-        // This tells the encoder to send dictionaries across the wire as-is.
-        // The alternative (`DictionaryHandling::Hydrate`) would expand the dictionaries
-        // into their value types, which can potentially blow up the size of the data transfer.
-        // The main reason to use `DictionaryHandling::Hydrate` is for compatibility with clients
-        // that do not support dictionaries, but since we are using the same server/client on both
-        // sides, we can safely use `DictionaryHandling::Resend`.
-        // Note that we do garbage collection of unused dictionary values above, so we are not sending
-        // unused dictionary values over the wire.
-        .with_dictionary_handling(DictionaryHandling::Resend)
+        // Resend preserves dictionary arrays on the wire. Hydrate expands them into their value
+        // types for compatibility with clients that do not support dictionary encoding.
+        // Garbage collection below removes unused dictionary values before either mode runs.
+        .with_dictionary_handling(dictionary_handling)
         // Set max flight data size to unlimited.
         // This requires servers and clients to also be configured to handle unlimited sizes.
         // Using unlimited sizes avoids splitting RecordBatches into multiple FlightData messages,
