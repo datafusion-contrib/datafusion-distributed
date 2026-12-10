@@ -184,10 +184,18 @@ impl pb::worker_service_server::WorkerService for Worker {
             flight_streams.push(flight_stream);
         }
 
-        // Merge all the per-partition streams into one. Each message in the stream is marked with
-        // the original partition, so they can be reconstructed at the other side of the boundary.
-        let memory_pool = Arc::clone(&task_ctx.runtime_env().memory_pool);
-        let stream = spawn_select_all(flight_streams, memory_pool, RECORD_BATCH_BUFFER_SIZE);
+        // Clients request one partition per stream, so there is nothing to merge, and the task,
+        // channel and memory reservation `spawn_select_all` sets up per partition would be
+        // pure overhead. Ranges of several partitions remain supported for older clients.
+        let stream = if flight_streams.len() == 1 {
+            flight_streams.swap_remove(0).boxed()
+        } else {
+            // Merge all the per-partition streams into one. Each message in the stream is marked
+            // with the original partition, so they can be reconstructed at the other side of the
+            // boundary.
+            let memory_pool = Arc::clone(&task_ctx.runtime_env().memory_pool);
+            spawn_select_all(flight_streams, memory_pool, RECORD_BATCH_BUFFER_SIZE).boxed()
+        };
 
         Ok(Response::new(Box::pin(stream.map_err(|err| match err {
             FlightError::Tonic(status) => *status,

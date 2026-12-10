@@ -99,6 +99,11 @@ hang:
 - If a server caps concurrent streams per connection, calls over the cap are
   queued behind unread calls that never finish.
 
+A query that ends early or is cancelled resets all its calls at once. Past
+HTTP/2's limits on reset streams, the client or the server closes the shared
+connection, failing every other query on it, so these settings lift those
+limits as well.
+
 `grpc::DefaultChannelResolver` already configures its channels. If you build
 your own Tonic channels or servers, apply the same settings with
 `grpc::EndpointExt` and `grpc::ServerExt`:
@@ -116,5 +121,6 @@ Server::builder()
     .await?;
 ```
 
-Do not enable `http2_adaptive_window` on the endpoint: it overrides the
-connection window that `with_distributed_datafusion_defaults` sets.
+`with_distributed_datafusion_defaults` disables `http2_adaptive_window`. Do not
+enable it after that call: it overrides the connection window these settings
+set.
