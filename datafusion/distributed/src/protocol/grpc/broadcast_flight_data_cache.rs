@@ -35,9 +35,9 @@ struct BroadcastBatchKey {
 /// the task's `TaskData` is released); a late consumer simply falls back to encoding on miss.
 ///
 /// Note: this module mirrors upstream `arrow_flight::encode::FlightDataEncoder` (with
-/// `DictionaryHandling::Resend` and unlimited message size) plus a per-batch caching layer.
-/// When upgrading Arrow, review upstream changes to `FlightDataEncoder` and port any relevant
-/// fixes or improvements here.
+/// `DictionaryHandling::Resend` and unlimited message size) plus a per-batch caching layer. When
+/// upgrading Arrow, review upstream changes to `FlightDataEncoder` and port any relevant fixes or
+/// improvements here.
 #[derive(Default)]
 pub(crate) struct BroadcastFlightDataCache {
     cache: OnceLock<Cache<BroadcastBatchKey, Arc<Vec<FlightData>>>>,
@@ -79,39 +79,45 @@ pub(super) fn build_cached_flight_data_stream(
     let schema_data =
         with_partition_metadata(partition, Ok(encode_schema(&schema, &write_options)));
 
+    // Like `FlightDataEncoder`, the stream ends right after yielding its first error.
     let batch_stream = stream::unfold(
         (
             stream.enumerate(),
             cache,
             write_options,
             IpcWriteContext::default(),
+            false,
         ),
-        move |(mut stream, cache, write_options, mut write_ctx)| async move {
+        move |(mut stream, cache, write_options, mut write_ctx, done)| async move {
+            if done {
+                return None;
+            }
             let (batch_idx, batch_res) = stream.next().await?;
-            let frames = match batch_res {
-                Err(err) => vec![Err(FlightError::Tonic(Box::new(
-                    datafusion_error_to_tonic_status(err),
-                )))],
-                Ok(batch) if batch.num_rows() == 0 => Vec::new(),
+            let result = match batch_res {
+                Err(err) => Err(datafusion_error_to_tonic_status(err)),
+                Ok(batch) if batch.num_rows() == 0 => Ok(Vec::new()),
                 Ok(batch) => {
                     let key = BroadcastBatchKey {
                         real_partition,
                         batch_idx,
                     };
-                    match cache
+                    cache
                         .get_or_encode(key, batch, &write_options, &mut write_ctx)
                         .await
-                    {
-                        Ok(frames) => frames
-                            .iter()
-                            .cloned()
-                            .map(|frame| with_partition_metadata(partition, Ok(frame)))
-                            .collect(),
-                        Err(status) => vec![Err(FlightError::Tonic(Box::new(status)))],
-                    }
+                        .map(|frames| {
+                            frames
+                                .iter()
+                                .cloned()
+                                .map(|frame| with_partition_metadata(partition, Ok(frame)))
+                                .collect()
+                        })
                 }
             };
-            Some((frames, (stream, cache, write_options, write_ctx)))
+            let (frames, done) = match result {
+                Ok(frames) => (frames, false),
+                Err(status) => (vec![Err(FlightError::Tonic(Box::new(status)))], true),
+            };
+            Some((frames, (stream, cache, write_options, write_ctx, done)))
         },
     )
     .flat_map(stream::iter);
@@ -139,7 +145,12 @@ fn encode_batch(
 ) -> Result<Vec<FlightData>, Status> {
     let batch = garbage_collect_arrays(batch).map_err(datafusion_error_to_tonic_status)?;
     let data_gen = IpcDataGenerator::default();
+    // Unlike `FlightDataEncoder`, which keeps one tracker per stream and skips dictionaries equal
+    // to the last one sent, every batch gets a fresh tracker and always carries its dictionaries.
+    // Cached frames are shared by consumers in arbitrary order (and re-encoded after TTL
+    // eviction), so they must not depend on what a previous batch already sent.
     let mut dict_tracker = DictionaryTracker::new(false);
+    // Encoding the schema registers its dictionary IDs in the tracker; the bytes are discarded.
     let _ = data_gen.schema_to_bytes_with_dictionary_tracker(
         batch.schema_ref().as_ref(),
         &mut dict_tracker,

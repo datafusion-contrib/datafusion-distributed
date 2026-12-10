@@ -521,13 +521,8 @@ fn build_flight_data_stream(
     Ok(stream)
 }
 
-/// Garbage collects values sub-arrays.
-///
-/// We apply this before sending RecordBatches over the network to avoid sending
-/// values that are not referenced by any dictionary keys or buffers that are not used.
-///
-/// Unused values can arise from operations such as filtering, where
-/// some keys may no longer be referenced in the filtered result.
+/// Stamps `msg` with the partition it belongs to, so the receiver can split the merged stream
+/// back into per-partition streams.
 pub(super) fn with_partition_metadata<E>(
     partition: usize,
     msg: Result<FlightData, E>,
@@ -539,6 +534,13 @@ pub(super) fn with_partition_metadata<E>(
     msg.map(|v| v.with_app_metadata(flight_data.encode_to_vec()))
 }
 
+/// Garbage collects values sub-arrays.
+///
+/// We apply this before sending RecordBatches over the network to avoid sending
+/// values that are not referenced by any dictionary keys or buffers that are not used.
+///
+/// Unused values can arise from operations such as filtering, where
+/// some keys may no longer be referenced in the filtered result.
 pub(super) fn garbage_collect_arrays(batch: RecordBatch) -> Result<RecordBatch, DataFusionError> {
     let (schema, arrays, row_count) = batch.into_parts();
 
