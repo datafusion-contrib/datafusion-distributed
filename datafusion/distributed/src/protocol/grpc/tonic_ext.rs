@@ -6,6 +6,11 @@ use tonic::transport::{Endpoint, Server};
 /// partition that a query waits for.
 const MAX_CONNECTION_WINDOW_SIZE: u32 = i32::MAX as u32;
 
+/// A cancelled query resets one stream per partition it reads from a worker, all at once, and
+/// h2's default of 20 is far below that. The limit stays finite because it is h2's guard against
+/// HTTP/2 rapid-reset attacks: it caps how many reset streams can wait in the accept queue.
+const MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 4096;
+
 /// Applies the settings Distributed DataFusion needs on a Tonic client [Endpoint] that connects
 /// to a worker.
 ///
@@ -56,7 +61,7 @@ pub trait ServerExt {
     /// each). Streams over the limit would be queued behind ones that never finish, and the
     /// query would hang.
     ///
-    /// Also lifts the limit on streams the client resets before the server accepts them. A
+    /// Also raises the limit on streams the client resets before the server accepts them. A
     /// query cancelled right after it started resets one stream per partition at once, and
     /// past that limit the server closes the connection, failing every other query on it.
     fn with_distributed_datafusion_defaults(self) -> Self;
@@ -65,6 +70,6 @@ pub trait ServerExt {
 impl<L> ServerExt for Server<L> {
     fn with_distributed_datafusion_defaults(self) -> Self {
         self.max_concurrent_streams(None)
-            .http2_max_pending_accept_reset_streams(Some(usize::MAX))
+            .http2_max_pending_accept_reset_streams(Some(MAX_PENDING_ACCEPT_RESET_STREAMS))
     }
 }

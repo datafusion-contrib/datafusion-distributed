@@ -101,8 +101,8 @@ hang:
 
 A query that ends early or is cancelled resets all its calls at once. Past
 HTTP/2's limits on reset streams, the client or the server closes the shared
-connection, failing every other query on it, so these settings lift those
-limits as well.
+connection, failing every other query on it, so these settings lift or raise
+those limits as well.
 
 `grpc::DefaultChannelResolver` already configures its channels. If you build
 your own Tonic channels or servers, apply the same settings with
