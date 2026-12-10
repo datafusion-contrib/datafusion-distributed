@@ -1,4 +1,5 @@
 use crate::coordinator::DistributedExec;
+use crate::distributed_planner::ProducerHead;
 use crate::execution_plans::{DistributedLeafExec, NetworkCoalesceExec};
 use crate::metrics::DISTRIBUTED_DATAFUSION_TASK_ID_LABEL;
 use crate::{
@@ -14,6 +15,7 @@ use datafusion::common::{exec_err, plan_err};
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::Partitioning;
+use datafusion::physical_expr_common::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::metrics::{Label, Metric, MetricsSet};
 use datafusion::physical_plan::{
@@ -123,6 +125,25 @@ pub struct RemoteStage {
     pub workers: Vec<Url>,
     /// Statistics collected at runtime, if any.
     pub runtime_stats: Arc<RuntimeStatistics>,
+    /// Information available only in the coordinating machine.
+    pub coordinator_info: Option<RemoteStageCoordinatorInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteStageCoordinatorInfo {
+    /// The stage plan that was fanned out to workers right before sending it over the wire.
+    pub stage_plan: Arc<dyn ExecutionPlan>,
+    /// Metrics collected by the coordinator related to sending the plan
+    pub metrics: ExecutionPlanMetricsSet,
+}
+
+impl RemoteStageCoordinatorInfo {
+    pub fn from_plan(plan: Arc<dyn ExecutionPlan>) -> Self {
+        Self {
+            stage_plan: plan,
+            metrics: ExecutionPlanMetricsSet::new(),
+        }
+    }
 }
 
 impl Stage {
@@ -173,14 +194,22 @@ impl Stage {
                 &StatisticsArgs::new().with_partition(partition),
             ),
             Stage::Remote(remote) => {
-                let runtime_stats = match remote.runtime_stats.get() {
-                    Some(runtime_stats) => runtime_stats,
-                    None => Arc::new(Statistics::new_unknown(&schema)),
+                let stats = match (remote.runtime_stats.get(), &remote.coordinator_info) {
+                    (Some(runtime_stats), _) => runtime_stats,
+                    // Without runtime statistics, like in stages that are not sampled, the stage
+                    // is estimated from its plan, below the producer head, where a sampler
+                    // would have measured it.
+                    (None, Some(coord_info)) => {
+                        let input =
+                            ProducerHead::None.insert(Arc::clone(&coord_info.stage_plan))?;
+                        StatisticsContext::new().compute(input.as_ref(), &StatisticsArgs::new())?
+                    }
+                    (None, None) => return Ok(Arc::new(Statistics::new_unknown(&schema))),
                 };
                 match partition {
-                    None => Ok(runtime_stats),
+                    None => Ok(stats),
                     Some(_) => Ok(Arc::new(multiply_stats(
-                        runtime_stats.as_ref(),
+                        stats.as_ref(),
                         1.0 / partition_count as f32,
                     ))),
                 }
@@ -1015,8 +1044,11 @@ pub(crate) fn find_all_stages(plan: &Arc<dyn ExecutionPlan>) -> Vec<&Stage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BroadcastExec;
     use crate::test_utils::mock_exec::MockExec;
+    use datafusion::arrow::array::{Int32Array, RecordBatch};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
     use datafusion::physical_expr::{Partitioning, PhysicalExpr};
@@ -1125,5 +1157,39 @@ mod tests {
             Arc::new(SortExec::new(ordering, mock).with_fetch(Some(5)));
         assert_eq!(plan.name(), "SortExec(TopK)");
         assert_eq!(node_id(plan.as_ref(), 0, 1, 2), "SortExec_TopK_0_1_2")
+    }
+
+    fn memory_plan_with_rows(schema: SchemaRef, rows: usize) -> Result<Arc<dyn ExecutionPlan>> {
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1; rows]))],
+        )?;
+        Ok(MemorySourceConfig::try_new_exec(
+            &[vec![batch]],
+            schema,
+            None,
+        )?)
+    }
+
+    #[test]
+    fn remote_stage_partition_statistics_falls_back_to_snapshot_below_producer_head() -> Result<()>
+    {
+        let schema = single_column_schema();
+        let leaf = memory_plan_with_rows(Arc::clone(&schema), 100)?;
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(BroadcastExec::new(leaf, 4));
+        let stage = Stage::Remote(RemoteStage {
+            query_id: Uuid::nil(),
+            num: 1,
+            workers: vec![],
+            runtime_stats: Arc::new(RuntimeStatistics::default()),
+            coordinator_info: Some(RemoteStageCoordinatorInfo::from_plan(plan)),
+        });
+
+        let total = stage.partition_statistics(None, 4, Arc::clone(&schema))?;
+        assert_eq!(total.num_rows, Precision::Exact(100));
+
+        let per_partition = stage.partition_statistics(Some(0), 4, schema)?;
+        assert_eq!(per_partition.num_rows, Precision::Inexact(25));
+        Ok(())
     }
 }
