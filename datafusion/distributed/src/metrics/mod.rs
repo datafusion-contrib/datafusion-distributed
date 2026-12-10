@@ -15,6 +15,7 @@ pub use latency_metric::{
     P50LatencyMetric, P75LatencyMetric, P95LatencyMetric, P99LatencyMetric,
 };
 pub use max_gauge_metric::{GaugeMetricExt, MaxGaugeMetric};
+pub use metrics_proto::{decode_metrics_set, encode_metrics_set};
 pub(crate) use metrics_proto::{df_metrics_set_to_proto, metrics_set_proto_to_df};
 pub use plan_dump::{
     DisplayPlanDumpOptions, FullNodeDumpDisplay, GeneratePlanDumpOptions, MinimalNodeDumpDisplay,
