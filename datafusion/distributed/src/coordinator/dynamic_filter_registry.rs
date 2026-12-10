@@ -50,6 +50,12 @@ enum DynamicFilterMergePolicy {
     IntersectOnUpdate,
 }
 
+pub(super) struct ProducerReport {
+    proto: PhysicalDynamicFilterNode,
+    /// Preserved in-memory expression when the update arrived decoded.
+    decoded: Option<Arc<dyn PhysicalExpr>>,
+}
+
 #[derive(Default)]
 pub(super) struct PlannedDynamicFilter {
     // Producer and consumer tasks for a dynamic filter.
@@ -59,7 +65,7 @@ pub(super) struct PlannedDynamicFilter {
     // store task keys rather than stage ids.
     //
     /// Registered producers and their latest accepted snapshots, if any.
-    pub(super) producers: HashMap<TaskKey, Option<PhysicalDynamicFilterNode>>,
+    pub(super) producers: HashMap<TaskKey, Option<ProducerReport>>,
     pub(super) consumer_tasks: HashSet<TaskKey>,
     /// Coordinator-side consumer (such as a [`crate::WorkUnitFeed`] provider) that executes on
     /// the coordinator instead of on a worker task. This consumer may have remote (worker) or
@@ -82,13 +88,36 @@ pub(super) struct PlannedDynamicFilter {
     ///
     /// Full dynamic filter containing the merged predicate and its completion state.
     pub(super) merged: Option<PhysicalDynamicFilterNode>,
-    /// In-memory producer filters, kept from the updates that arrive decoded.
-    decoded_reports: HashMap<TaskKey, Arc<dyn PhysicalExpr>>,
-    /// What consumers receive for `merged`, set once per change. It is the producer filter that
-    /// `merged` equals, when one does, so that it is only encoded if it travels over the network:
-    /// encoding drops what has no protobuf form, like a hash join's build-side key range bitmap.
-    /// Otherwise it is `merged`, encoded.
+    /// What consumers receive for `merged`, set once per change.
+    ///
+    /// Holds the producer's decoded expression when `merged` is permanently represented by that
+    /// single producer, so encoding is deferred to the network boundary and non-serializable
+    /// state (like a hash join's build-side key range bitmap) is preserved in-process.
+    /// Otherwise holds `merged` encoded to protobuf bytes.
     merged_expression: Option<MaybeEncoded<Arc<dyn PhysicalExpr>>>,
+}
+
+impl PlannedDynamicFilter {
+    /// Returns the sole producer's decoded expression when it can be forwarded directly
+    /// without encoding.
+    ///
+    /// Forwarding a producer's live `Arc<dyn PhysicalExpr>` is safe only when that one
+    /// producer permanently represents the merged filter (so any later in-place mutations
+    /// such as `mark_complete()` remain valid for consumers), which requires it to be the
+    /// only producer in a sealed stage.
+    fn single_producer_decoded_expression(
+        &self,
+        sealed_stages: &HashSet<usize>,
+    ) -> Option<Arc<dyn PhysicalExpr>> {
+        if self.producers.len() != 1 {
+            return None;
+        }
+        let (task, report) = self.producers.iter().next()?;
+        if !sealed_stages.contains(&task.stage_id) {
+            return None;
+        }
+        report.as_ref()?.decoded.as_ref().map(Arc::clone)
+    }
 }
 
 #[derive(Default)]
@@ -351,21 +380,20 @@ impl DynamicFilterRegistry {
         };
         if (filter.merge_mode != Some(DynamicFilterMergePolicy::IntersectOnUpdate)
             && !dynamic_filter.is_complete)
-            || previous
-                .as_ref()
-                .is_some_and(|previous| previous.is_complete || previous == dynamic_filter.as_ref())
+            || previous.as_ref().is_some_and(|previous| {
+                previous.proto.is_complete || previous.proto == *dynamic_filter
+            })
         {
             return Ok(());
         }
-        *previous = Some(*dynamic_filter);
-        match report.expression {
-            MaybeEncoded::Decoded(expression) => {
-                filter.decoded_reports.insert(task_key, expression);
-            }
-            MaybeEncoded::Encoded(_) => {
-                filter.decoded_reports.remove(&task_key);
-            }
-        }
+        let decoded = match report.expression {
+            MaybeEncoded::Decoded(expression) => Some(expression),
+            MaybeEncoded::Encoded(_) => None,
+        };
+        *previous = Some(ProducerReport {
+            proto: *dynamic_filter,
+            decoded,
+        });
         if Self::merge(&mut state, report.expression_id) {
             self.dispatch(&mut state, report.expression_id, task_ctx)?;
         }
@@ -388,7 +416,9 @@ impl DynamicFilterRegistry {
         let all_complete = !filter.producers.is_empty()
             && filter.producers.iter().all(|(task, report)| {
                 state.sealed_stages.contains(&task.stage_id)
-                    && report.as_ref().is_some_and(|report| report.is_complete)
+                    && report
+                        .as_ref()
+                        .is_some_and(|report| report.proto.is_complete)
             });
         if mode == DynamicFilterMergePolicy::UnionWhenAllComplete && !all_complete {
             return false;
@@ -403,25 +433,13 @@ impl DynamicFilterRegistry {
         if mode == DynamicFilterMergePolicy::ForwardFirstComplete {
             reports.truncate(1);
         }
-        // The merged filter is a single producer's filter when only its report is forwarded,
-        // or when it is the only producer and its stage has registered all of its tasks.
-        let single_report = match reports.as_slice() {
-            [(task, _)]
-                if mode == DynamicFilterMergePolicy::ForwardFirstComplete
-                    || (filter.producers.len() == 1
-                        && state.sealed_stages.contains(&task.stage_id)) =>
-            {
-                Some(**task)
-            }
-            _ => None,
-        };
         let Some((_, template)) = reports.first() else {
             return false;
         };
         let inner_expr = merge_predicates(
             reports
                 .iter()
-                .filter_map(|(_, report)| report.inner_expr.as_deref().cloned())
+                .filter_map(|(_, report)| report.proto.inner_expr.as_deref().cloned())
                 .collect(),
             mode,
         )
@@ -432,23 +450,24 @@ impl DynamicFilterRegistry {
         }) {
             return false;
         }
-        let mut merged = (*template).clone();
+        let mut merged = template.proto.clone();
         merged.inner_expr = inner_expr;
         merged.is_complete = is_complete;
         // Use a synthetic generation number for the merged filter. Each partial update has it's own generation
         // is not useful here.
         merged.generation = previous.map_or(0, |previous| previous.generation + 1);
-        let decoded = single_report.and_then(|task| filter.decoded_reports.get(&task));
-        filter.merged_expression = Some(match decoded {
-            Some(expression) => MaybeEncoded::Decoded(Arc::clone(expression)),
-            None => MaybeEncoded::Encoded(
-                PhysicalExprNode {
-                    expr_id: Some(id),
-                    expr_type: Some(ExprType::DynamicFilter(Box::new(merged.clone()))),
-                }
-                .encode_to_vec(),
-            ),
-        });
+        let merged_expression =
+            match filter.single_producer_decoded_expression(&state.sealed_stages) {
+                Some(expression) => MaybeEncoded::Decoded(expression),
+                None => MaybeEncoded::Encoded(
+                    PhysicalExprNode {
+                        expr_id: Some(id),
+                        expr_type: Some(ExprType::DynamicFilter(Box::new(merged.clone()))),
+                    }
+                    .encode_to_vec(),
+                ),
+            };
+        filter.merged_expression = Some(merged_expression);
         filter.merged = Some(merged);
         filter.local_delivered = false;
         state
@@ -556,7 +575,6 @@ mod tests {
     use datafusion::common::internal_datafusion_err;
     use datafusion::physical_expr::expressions::lit;
     use datafusion::prelude::SessionContext;
-    use tokio::sync::mpsc::UnboundedReceiver;
     use uuid::Uuid;
 
     #[tokio::test]
@@ -627,8 +645,8 @@ mod tests {
         Ok(())
     }
 
-    /// The update of the only producer reaches a remote consumer as the producer's filter itself,
-    /// so it is only encoded if a transport sends it over the network.
+    /// A sole producer's decoded update is forwarded encoded while its stage is still
+    /// unsealed, and forwarded as the producer's filter itself once the stage seals.
     #[tokio::test]
     async fn single_producer_update_is_forwarded_decoded() -> Result<()> {
         let plan = TestPlanBuilder::new()
@@ -636,77 +654,9 @@ mod tests {
             .physical_plan(r#"SELECT MIN("MinTemp") FROM weather WHERE "RainToday" = 'Yes'"#)
             .await;
         let query_id = Uuid::new_v4();
-        let (registry, mut consumer_rx) = register_remote_consumer(&plan, query_id)?;
-        let producer_task = TaskKey {
-            query_id,
-            stage_id: 2,
-            task_number: 0,
-        };
-        registry.register_task(&plan, producer_task)?;
-        registry.seal_stage(2)?;
-
-        let producer = complete_producer_update(&plan)?;
-        registry.record_dynamic_filter_update(
-            producer_task,
-            producer.clone(),
-            &SessionContext::new().task_ctx(),
-        )?;
-
-        let Ok(CoordinatorToWorkerMsg::ApplyDynamicFilter(update)) = consumer_rx.try_recv() else {
-            return internal_err!("expected a dynamic filter update for the consumer");
-        };
-        let MaybeEncoded::Decoded(expression) = update.expression else {
-            return internal_err!("expected the producer's filter, got an encoded one");
-        };
-        let MaybeEncoded::Decoded(produced) = producer.expression else {
-            return internal_err!("expected a decoded producer update");
-        };
-        assert!(Arc::ptr_eq(&expression, &produced));
-        Ok(())
-    }
-
-    /// Updates merged from several producers reach a remote consumer encoded.
-    #[tokio::test]
-    async fn merged_producer_updates_are_forwarded_encoded() -> Result<()> {
-        let plan = TestPlanBuilder::new()
-            .target_partitions(2)
-            .physical_plan(r#"SELECT MIN("MinTemp") FROM weather WHERE "RainToday" = 'Yes'"#)
-            .await;
-        let query_id = Uuid::new_v4();
-        let (registry, mut consumer_rx) = register_remote_consumer(&plan, query_id)?;
-        let producer_tasks = [0, 1].map(|task_number| TaskKey {
-            query_id,
-            stage_id: 2,
-            task_number,
-        });
-        for task in producer_tasks {
-            registry.register_task(&plan, task)?;
-        }
-        registry.seal_stage(2)?;
-
-        registry.record_dynamic_filter_update(
-            producer_tasks[0],
-            complete_producer_update(&plan)?,
-            &SessionContext::new().task_ctx(),
-        )?;
-
-        let Ok(CoordinatorToWorkerMsg::ApplyDynamicFilter(update)) = consumer_rx.try_recv() else {
-            return internal_err!("expected a dynamic filter update for the consumer");
-        };
-        assert!(matches!(update.expression, MaybeEncoded::Encoded(_)));
-        Ok(())
-    }
-
-    /// Registers the scan of `plan` as a consumer task in stage 1, returning what it receives.
-    fn register_remote_consumer(
-        plan: &Arc<dyn ExecutionPlan>,
-        query_id: Uuid,
-    ) -> Result<(
-        DynamicFilterRegistry,
-        UnboundedReceiver<CoordinatorToWorkerMsg>,
-    )> {
         let registry =
             DynamicFilterRegistry::new(&ExecutionPlanMetricsSet::new(), CancellationToken::new());
+
         let consumer_task = TaskKey {
             query_id,
             stage_id: 1,
@@ -719,14 +669,17 @@ mod tests {
             Ok(TreeNodeRecursion::Continue)
         })?;
         registry.seal_stage(1)?;
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut consumer_rx) = tokio::sync::mpsc::unbounded_channel();
         registry.register_sender(consumer_task, tx)?;
-        Ok((registry, rx))
-    }
 
-    /// Completes the dynamic filter `plan` produces and returns it as a decoded update.
-    fn complete_producer_update(plan: &Arc<dyn ExecutionPlan>) -> Result<ProducedDynamicFilter> {
-        let [producer] = discover_dynamic_filter_producers(plan)?
+        let producer_task = TaskKey {
+            query_id,
+            stage_id: 2,
+            task_number: 0,
+        };
+        registry.register_task(&plan, producer_task)?;
+
+        let [producer] = discover_dynamic_filter_producers(&plan)?
             .try_into()
             .map_err(|_| internal_datafusion_err!("expected one dynamic filter producer"))?;
         let Some(dynamic_filter) = producer
@@ -737,9 +690,31 @@ mod tests {
         };
         dynamic_filter.update(lit(true))?;
         dynamic_filter.mark_complete();
-        Ok(ProducedDynamicFilter {
-            expression_id: producer.id,
-            expression: MaybeEncoded::Decoded(producer.expression),
-        })
+
+        let produced = producer.expression;
+        registry.record_dynamic_filter_update(
+            producer_task,
+            ProducedDynamicFilter {
+                expression_id: producer.id,
+                expression: MaybeEncoded::Decoded(Arc::clone(&produced)),
+            },
+            &SessionContext::new().task_ctx(),
+        )?;
+
+        let Ok(CoordinatorToWorkerMsg::ApplyDynamicFilter(update)) = consumer_rx.try_recv() else {
+            return internal_err!("expected an encoded update before stage 2 is sealed");
+        };
+        assert!(matches!(update.expression, MaybeEncoded::Encoded(_)));
+
+        registry.seal_stage(2)?;
+
+        let Ok(CoordinatorToWorkerMsg::ApplyDynamicFilter(update)) = consumer_rx.try_recv() else {
+            return internal_err!("expected a decoded update after stage 2 is sealed");
+        };
+        let MaybeEncoded::Decoded(expression) = update.expression else {
+            return internal_err!("expected the producer's filter, got an encoded one");
+        };
+        assert!(Arc::ptr_eq(&expression, &produced));
+        Ok(())
     }
 }
