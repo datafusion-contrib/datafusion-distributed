@@ -6,16 +6,15 @@ use crate::distributed_planner::{
     ProducerHead, calculate_cost, inject_network_boundaries,
 };
 use crate::execution_plans::SamplerExec;
-use crate::stage::{LocalStage, RemoteStage};
+use crate::stage::{LocalStage, RemoteStage, RemoteStageCoordinatorInfo};
 use crate::statistics::SamplingTopology;
 use crate::{
     BytesCounterMetric, NetworkBoundaryExt, NetworkCoalesceExec, RuntimeStatistics, Stage,
     TaskCountAnnotation,
 };
 use async_trait::async_trait;
-use dashmap::DashMap;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Result, exec_err, plan_err};
+use datafusion::common::{Result, plan_err};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, StatisticsArgs, StatisticsContext,
@@ -29,27 +28,46 @@ pub(super) async fn prepare_dynamic_plan(
     query_coordinator: &Arc<QueryCoordinator>,
     base_plan: &Arc<dyn ExecutionPlan>,
 ) -> Result<PreparedPlan> {
-    let plans_for_viz = PlanReconstructor::default();
-
     let head_stage = inject_network_boundaries(
         Arc::clone(base_plan),
-        DynamicPlanBuilder {
-            query_coordinator,
-            plans_for_viz: &plans_for_viz,
-        },
+        DynamicPlanBuilder { query_coordinator },
         query_coordinator.session_config(),
     )
     .await?;
 
+    let plan_for_viz =
+        Arc::clone(&head_stage).transform_down_with_task_count(1, |plan, task_count| {
+            let Some(nb) = plan.as_network_boundary() else {
+                return Ok(Transformed::no(plan));
+            };
+            let input_stage = nb.input_stage();
+            let Stage::Remote(RemoteStage {
+                coordinator_info: Some(coord_info),
+                ..
+            }) = input_stage
+            else {
+                return Ok(Transformed::no(plan));
+            };
+            let nb = nb.with_input_stage(Stage::Local(LocalStage {
+                query_id: input_stage.query_id(),
+                num: input_stage.num(),
+                plan: nb
+                    .producer_head(task_count)?
+                    .insert(Arc::clone(&coord_info.stage_plan))?,
+                tasks: input_stage.task_count(),
+                metrics_set: coord_info.metrics.clone_inner(),
+            }))?;
+            Ok(Transformed::yes(nb))
+        })?;
+
     Ok(PreparedPlan {
-        plan_for_viz: plans_for_viz.reconstruct(&head_stage)?,
+        plan_for_viz: plan_for_viz.data,
         head_stage,
     })
 }
 
 struct DynamicPlanBuilder<'a> {
     query_coordinator: &'a Arc<QueryCoordinator>,
-    plans_for_viz: &'a PlanReconstructor,
 }
 
 #[async_trait]
@@ -138,11 +156,8 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
         };
 
         // Capture the output partitioning of the (rescaled, sampler-wrapped) input plan
-        // before it's moved: the returned stage is remote and carries no plan to read it
-        // back from.
+        // before it's moved into the returned stage's coordinator info.
         let input_properties = Arc::clone(input_stage.plan.properties());
-        self.plans_for_viz
-            .insert(input_stage.num, input_stage.plan, metrics);
         Ok(NetworkBoundaryBuilderResult {
             consumer_task_count: match nb_type == TypeId::of::<NetworkCoalesceExec>() {
                 true => TaskCountAnnotation::exact(NonZeroUsize::MIN, 0.0),
@@ -159,65 +174,13 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
                 num: input_stage.num,
                 workers: worker_connection_result.per_task_worker_locations,
                 runtime_stats: Arc::new(runtime_stats),
+                coordinator_info: Some(RemoteStageCoordinatorInfo {
+                    stage_plan: input_stage.plan,
+                    metrics,
+                }),
             }),
             input_properties,
         })
-    }
-}
-
-/// Reconstructs the plan dynamically as stages get transitioned to Remote and get sent to the
-/// respective workers.
-///
-/// As the [prepare_dynamic_plan] function recurses and progressively sends the plan to workers, the
-/// original plan gets modified, and subplans belong to the different [Stage]s get lost as they get
-/// transitioned to [Stage::Remote].
-///
-/// This struct is in charge of tracking the [prepare_dynamic_plan] process and storing the final
-/// version of all the subplans so that it can be reconstructed into a fully blown plan for
-/// visualization purposes.
-#[derive(Default)]
-struct PlanReconstructor {
-    stage_map: DashMap<usize, (Arc<dyn ExecutionPlan>, ExecutionPlanMetricsSet)>,
-}
-
-impl PlanReconstructor {
-    fn insert(
-        &self,
-        stage: usize,
-        plan: Arc<dyn ExecutionPlan>,
-        metrics_set: ExecutionPlanMetricsSet,
-    ) {
-        self.stage_map.insert(stage, (plan, metrics_set));
-    }
-
-    fn reconstruct(&self, head_stage: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-        let head_stage = Arc::clone(head_stage);
-        let reconstructed = head_stage.transform_down_with_task_count(1, |plan, tc| {
-            let Some(nb) = plan.as_network_boundary() else {
-                return Ok(Transformed::no(plan));
-            };
-            let input_stage = nb.input_stage();
-            let Some((_, entry)) = self.stage_map.remove(&input_stage.num()) else {
-                return exec_err!(
-                    "Failed to retrieve plan for stage {} for visualization purposes",
-                    input_stage.num()
-                );
-            };
-            let (plan_for_viz, metrics_set) = entry;
-
-            let plan_for_viz = nb.producer_head(tc)?.insert(plan_for_viz)?;
-
-            let nb = nb.with_input_stage(Stage::Local(LocalStage {
-                query_id: input_stage.query_id(),
-                num: input_stage.num(),
-                plan: plan_for_viz,
-                tasks: input_stage.task_count(),
-                metrics_set: metrics_set.clone_inner(),
-            }))?;
-
-            Ok(Transformed::yes(nb))
-        })?;
-        Ok(reconstructed.data)
     }
 }
 
