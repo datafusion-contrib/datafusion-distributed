@@ -1,7 +1,7 @@
-use super::TASK_KEY_QUERY_ID_HEADER;
 use super::channel_resolver::BoxCloneSyncChannel;
 use super::errors::{map_flight_to_datafusion_error, map_status_to_datafusion_error};
 use super::generated::worker as pb;
+use super::{ARROW_BUFFER_ALIGNMENT, TASK_KEY_QUERY_ID_HEADER};
 use crate::common::{RetryOutcome, on_drop_stream, serialize_uuid};
 use crate::grpc::errors::tonic_status_to_datafusion_error;
 use crate::grpc::generated::worker::FlightAppMetadata;
@@ -34,6 +34,7 @@ use http::{Extensions, HeaderMap};
 use pin_project::{pin_project, pinned_drop};
 use prost::Message;
 use std::borrow::Cow;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -746,7 +747,8 @@ pub fn create_worker_client(channel: BoxCloneSyncChannel) -> Box<dyn WorkerChann
     Box::new(
         pb::worker_service_client::WorkerServiceClient::new(channel)
             .max_decoding_message_size(usize::MAX)
-            .max_encoding_message_size(usize::MAX),
+            .max_encoding_message_size(usize::MAX)
+            .decode_message_alignment(NonZeroUsize::new(ARROW_BUFFER_ALIGNMENT).unwrap()),
     )
 }
 

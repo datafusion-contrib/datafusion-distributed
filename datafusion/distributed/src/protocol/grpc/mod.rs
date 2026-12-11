@@ -6,6 +6,8 @@ mod spawn_select_all;
 mod worker_client;
 mod worker_service;
 
+const ARROW_BUFFER_ALIGNMENT: usize = 64;
+
 /// Set by the gRPC client on every `CoordinatorChannel` and `ExecuteTask` call to the query id of
 /// the [TaskKey](crate::TaskKey) the call names, as a hyphenated UUID, overwriting a passthrough
 /// header of the same name. A tower layer in front of a worker can authorize a call by its query
