@@ -87,26 +87,10 @@ let worker = Worker::from_session_builder(move |ctx: WorkerQueryContext| {
 
 ## Tonic settings
 
-Each partition a worker sends is read over its own gRPC call, and all calls to
-one worker share one HTTP/2 connection. A query can leave some of those calls
-unread while it waits for others: for example, a sort-preserving merge waits
-for the first batch of every input. Two HTTP/2 limits can then make the query
-hang:
-
-- Data that has arrived but has not been read counts against the connection's
-  flow-control window as well as the call's. If unread calls fill the
-  connection window, the call the query waits for cannot receive data.
-- If a server caps concurrent streams per connection, calls over the cap are
-  queued behind unread calls that never finish.
-
-A query that ends early or is cancelled resets all its calls at once. Past
-HTTP/2's limits on reset streams, the client or the server closes the shared
-connection, failing every other query on it, so these settings lift or raise
-those limits as well.
-
-`grpc::DefaultChannelResolver` already configures its channels. If you build
-your own Tonic channels or servers, apply the same settings with
-`grpc::EndpointExt` and `grpc::ServerExt`:
+`grpc::DefaultChannelResolver` configures Tonic's HTTP/2 settings automatically.
+If you build your own Tonic `Endpoint` or `Server`, call
+`with_distributed_datafusion_defaults()` from `grpc::EndpointExt` /
+`grpc::ServerExt` (and do not enable `http2_adaptive_window` afterward):
 
 ```rust
 use datafusion_distributed::grpc::{EndpointExt, ServerExt};
@@ -120,7 +104,3 @@ Server::builder()
     .serve(addr)
     .await?;
 ```
-
-`with_distributed_datafusion_defaults` disables `http2_adaptive_window`. Do not
-enable it after that call: it overrides the connection window these settings
-set.
