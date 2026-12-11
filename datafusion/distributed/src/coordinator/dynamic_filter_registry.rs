@@ -3,7 +3,8 @@ use crate::dynamic_filtering::{
     dynamic_filter_producer_schema,
 };
 use crate::{
-    ApplyDynamicFilter, CoordinatorToWorkerMsg, MaybeEncoded, ProducedDynamicFilter, TaskKey,
+    ApplyDynamicFilter, CoordinatorToWorkerMsg, MaybeEncoded, NetworkBoundaryExt,
+    ProducedDynamicFilter, TaskKey,
 };
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -59,6 +60,10 @@ pub(super) struct PlannedDynamicFilter {
     local_consumer: Option<Arc<DynamicFilterPhysicalExpr>>,
     /// Whether the latest [`Self::merged`] snapshot has been applied to [`Self::local_consumer`].
     local_delivered: bool,
+    /// Whether a coordinator-side (head-stage) producer owns this filter. Such a producer already
+    /// updates [`Self::local_consumer`] directly through the shared in-memory filter state, so
+    /// [`DynamicFilterRegistry::dispatch`] skips [`Self::local_consumer`] to avoid racing with it.
+    has_local_producer: bool,
 
     /// Populated upon task registration when a producer is found.
     ///
@@ -147,9 +152,31 @@ impl DynamicFilterRegistry {
         task_specialized_plan: &Arc<dyn ExecutionPlan>,
         task_key: TaskKey,
     ) -> Result<Vec<u64>> {
+        self.register_plan(task_specialized_plan, task_key, false)
+    }
+
+    /// Registers the coordinator's head-stage dynamic-filter producers, seals the head stage,
+    /// and returns the producer IDs that have remote worker consumers needing updates.
+    pub(crate) fn register_head_stage(
+        &self,
+        head_stage: &Arc<dyn ExecutionPlan>,
+        task_key: TaskKey,
+    ) -> Result<Vec<u64>> {
+        self.register_plan(head_stage, task_key, true)
+    }
+
+    fn register_plan(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+        task_key: TaskKey,
+        is_head_stage: bool,
+    ) -> Result<Vec<u64>> {
         let mut producers = vec![];
 
-        task_specialized_plan.apply(|node| {
+        plan.apply(|node| {
+            if node.is_network_boundary() {
+                return Ok(TreeNodeRecursion::Jump);
+            }
             // `CollectLeft` joins broadcast an equivalent build side to every producer task,
             // so we can forward the first completed dynamic filter.
             //
@@ -193,7 +220,11 @@ impl DynamicFilterRegistry {
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
-        let consumers = discover_dynamic_filter_consumers(task_specialized_plan)?;
+        let consumers = if is_head_stage {
+            vec![]
+        } else {
+            discover_dynamic_filter_consumers(plan)?
+        };
 
         let mut state = self.state.lock().expect("dynamic filter registry poisoned");
         let mut remote_producer_ids = vec![];
@@ -215,15 +246,21 @@ impl DynamicFilterRegistry {
                 Some(existing) => existing,
                 None => merge_mode,
             });
+            if is_head_stage {
+                filter.has_local_producer = true;
+            }
             filter.producers.entry(task_key).or_insert(None);
-            if filter.local_consumer.is_some()
-                || filter
-                    .consumer_tasks
-                    .iter()
-                    .any(|consumer| consumer.stage_id != task_key.stage_id)
-            {
+            let has_remote_worker_consumer = filter
+                .consumer_tasks
+                .iter()
+                .any(|consumer| consumer.stage_id != task_key.stage_id);
+            let needs_local_consumer_delivery = !is_head_stage && filter.local_consumer.is_some();
+            if has_remote_worker_consumer || needs_local_consumer_delivery {
                 remote_producer_ids.push(id);
             }
+        }
+        if is_head_stage {
+            state.sealed_stages.insert(task_key.stage_id);
         }
         for consumer in consumers {
             state
@@ -415,7 +452,8 @@ impl DynamicFilterRegistry {
                 "Dynamic filter {id} has a merged predicate but no producer schema"
             );
         };
-        if let Some(local_consumer) = &filter.local_consumer
+        if !filter.has_local_producer
+            && let Some(local_consumer) = &filter.local_consumer
             && !filter.local_delivered
         {
             apply_dynamic_filter_update(

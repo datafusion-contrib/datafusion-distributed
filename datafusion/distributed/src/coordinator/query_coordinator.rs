@@ -6,8 +6,8 @@ use crate::coordinator::Store;
 use crate::coordinator::latency_metric::LatencyMetric;
 use crate::coordinator::spawner::Spawner;
 use crate::dynamic_filtering::{
-    discover_dynamic_filter_consumers, is_local_dynamic_filtering_enabled,
-    is_remote_dynamic_filtering_enabled,
+    discover_dynamic_filter_consumers, discover_dynamic_filter_producers,
+    is_local_dynamic_filtering_enabled, is_remote_dynamic_filtering_enabled,
     maybe_roundtrip_plan_to_sever_in_memory_dynamic_filter_relationships,
 };
 use crate::events::{RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandlers};
@@ -18,7 +18,7 @@ use crate::work_unit_feed::{build_work_unit_batch_msg, set_work_unit_send_time};
 use crate::{
     CoordinatorToWorkerDialer, CoordinatorToWorkerMsg, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
     DistributedGetterExt, DistributedTaskContext, DistributedWorkUnitFeedContext, LoadInfo,
-    LocalWorkerContext, MaybeEncoded, NetworkBoundaryExt, SetPlanRequest,
+    LocalWorkerContext, MaybeEncoded, NetworkBoundaryExt, ProducedDynamicFilter, SetPlanRequest,
     TaskCompletedDynamicFilters, TaskKey, TaskMetrics, WorkUnitFeedDeclaration,
     WorkerToCoordinatorMsg, get_distributed_channel_resolver,
 };
@@ -29,6 +29,8 @@ use datafusion::common::{
     DataFusionError, HashSet, Result, exec_datafusion_err, internal_datafusion_err, internal_err,
 };
 use datafusion::execution::TaskContext;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_expr_common::metrics::{ExecutionPlanMetricsSet, Label, MetricBuilder};
 use datafusion::physical_plan::metrics::{Count, Gauge};
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -50,6 +52,10 @@ use uuid::Uuid;
 /// send fewer bigger [crate::WorkUnitMsg] batches over the wire, reducing the overhead of sending many
 /// small batches. See [StreamExt::ready_chunks] docs for more details about how chunking works.
 const WORK_UNIT_FEED_CHUNK_SIZE: usize = 256;
+
+/// Stage ID used for the coordinator's head stage in [`DynamicFilterRegistry`].
+/// All remote stages start at 1.
+const HEAD_STAGE_ID: usize = 0;
 
 /// Manages communication between coordinator and workers for a single query.
 ///
@@ -116,6 +122,71 @@ impl QueryCoordinator {
     /// Returns the [SessionConfig] for the current query.
     pub(super) fn session_config(&self) -> &SessionConfig {
         self.task_ctx.session_config()
+    }
+
+    /// Registers head-stage dynamic-filter producers and spawns coordinator-local watchers that
+    /// forward their updates into [`DynamicFilterRegistry`] for remote worker consumers.
+    pub(super) fn start_head_stage_dynamic_filters(
+        &self,
+        head_stage: &Arc<dyn ExecutionPlan>,
+    ) -> Result<()> {
+        if !is_remote_dynamic_filtering_enabled(self.task_ctx.session_config())? {
+            return Ok(());
+        }
+        let head_task_key = TaskKey {
+            query_id: Uuid::nil(),
+            stage_id: HEAD_STAGE_ID,
+            task_number: 0,
+        };
+        let remote_producer_ids: HashSet<_> = self
+            .dynamic_filter_registry
+            .register_head_stage(head_stage, head_task_key)?
+            .into_iter()
+            .collect();
+        if remote_producer_ids.is_empty() {
+            return Ok(());
+        }
+        let producers = discover_dynamic_filter_producers(head_stage)?
+            .into_iter()
+            .filter(|producer| remote_producer_ids.contains(&producer.id));
+        for producer in producers {
+            let dynamic_filter_registry = Arc::clone(&self.dynamic_filter_registry);
+            let task_ctx = Arc::clone(&self.task_ctx);
+            let query_finished = self.spawner.query_finished();
+            let expression_id = producer.id;
+            let expression = producer.expression;
+            self.spawner.spawn(async move {
+                let dynamic_filter = expression
+                    .downcast_ref::<DynamicFilterPhysicalExpr>()
+                    .expect("producer discovery returns DynamicFilterPhysicalExpr");
+                let mut last_generation = 1;
+                loop {
+                    let is_complete = dynamic_filter.is_complete();
+                    let current_generation = dynamic_filter.snapshot_generation();
+                    if is_complete || current_generation > last_generation {
+                        last_generation = current_generation;
+                        dynamic_filter_registry.record_dynamic_filter_update(
+                            head_task_key,
+                            ProducedDynamicFilter {
+                                expression_id,
+                                expression: MaybeEncoded::Decoded(Arc::clone(&expression)),
+                            },
+                            &task_ctx,
+                        )?;
+                        if is_complete {
+                            break;
+                        }
+                    }
+                    tokio::select! {
+                        _ = dynamic_filter.wait_update() => {}
+                        _ = dynamic_filter.wait_complete() => {}
+                        _ = query_finished.cancelled() => break,
+                    }
+                }
+                Ok(())
+            });
+        }
+        Ok(())
     }
 }
 
