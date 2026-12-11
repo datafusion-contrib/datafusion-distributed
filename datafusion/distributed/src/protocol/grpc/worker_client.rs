@@ -2,47 +2,41 @@ use super::TASK_KEY_QUERY_ID_HEADER;
 use super::channel_resolver::BoxCloneSyncChannel;
 use super::errors::{map_flight_to_datafusion_error, map_status_to_datafusion_error};
 use super::generated::worker as pb;
-use crate::common::{RetryOutcome, on_drop_stream, serialize_uuid};
+use crate::common::{RetryOutcome, serialize_uuid};
 use crate::grpc::errors::tonic_status_to_datafusion_error;
 use crate::grpc::generated::worker::FlightAppMetadata;
 use crate::metrics::metrics_set_proto_to_df;
 use crate::{
     BytesMetricExt, CoordinatorToWorkerMsg, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
-    DistributedConfig, ExecuteTaskRequest, FirstLatencyMetric, GetWorkerInfoRequest,
-    GetWorkerInfoResponse, LatencyMetricExt, LoadInfo, MaxLatencyMetric, MaybeEncoded,
-    MinLatencyMetric, P50LatencyMetric, P95LatencyMetric, ProducedDynamicFilter, ProducerHead,
-    SetPlanRequest, TaskCompletedDynamicFilters, TaskDynamicFilter, TaskKey, TaskMetrics,
-    WorkUnitBatch, WorkUnitFeedDeclaration, WorkUnitMsg, WorkerChannel, WorkerToCoordinatorMsg,
+    ExecuteTaskRequest, FirstLatencyMetric, GetWorkerInfoRequest, GetWorkerInfoResponse,
+    LatencyMetricExt, LoadInfo, MaxLatencyMetric, MaybeEncoded, MinLatencyMetric, P50LatencyMetric,
+    P95LatencyMetric, ProducedDynamicFilter, ProducerHead, SetPlanRequest,
+    TaskCompletedDynamicFilters, TaskDynamicFilter, TaskKey, TaskMetrics, WorkUnitBatch,
+    WorkUnitFeedDeclaration, WorkUnitMsg, WorkerChannel, WorkerToCoordinatorMsg,
 };
-use arrow_flight::FlightData;
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::error::FlightError;
 use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::instant::Instant;
-use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::physical_expr_common::metrics::{Count, Label, MetricBuilder, MetricValue, Time};
-use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, Gauge};
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_proto::protobuf;
 use futures::future::{Either, pending, ready};
 use futures::stream::{BoxStream, select};
-use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
+use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt};
 use http::{Extensions, HeaderMap};
 use pin_project::{pin_project, pinned_drop};
 use prost::Message;
 use std::borrow::Cow;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::Notify;
-use tokio::sync::mpsc::{UnboundedSender, channel};
-use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::mpsc::channel;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::{AsciiMetadataValue, MetadataMap};
 use tonic::{Code, Request, Status};
 
@@ -152,235 +146,82 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         metrics: ExecutionPlanMetricsSet,
         ctx: &Arc<TaskContext>,
     ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
-        let d_cfg = DistributedConfig::from_session_config(ctx.session_config())?;
-        let buffer_budget_bytes = d_cfg.worker_connection_buffer_budget_bytes;
-
-        // We are retaining record batches in memory until they are consumed, so we need to account
-        // for them in the memory pool.
-        let memory_reservation =
-            Arc::new(MemoryConsumer::new("WorkerConnection").register(ctx.memory_pool()));
-
-        // Track the maximum memory used to buffer received messages.
-        let mut curr_max_mem = 0;
-        let max_mem_used = Gauge::new();
-        MetricBuilder::new(&metrics).build(MetricValue::PeakMemoryUsage {
-            name: "max_mem_used".into(),
-            gauge: max_mem_used.clone(),
-        });
         // Track the total encoded size of all received messages.
         let bytes_transferred =
             BytesMetricExt::bytes_counter(MetricBuilder::new(&metrics), "bytes_transferred");
         let msg_count = MetricBuilder::new(&metrics).global_counter("msg_count");
         // Track end-to-end network latency distribution for messages that actually arrive.
-        let mut latency_metrics = NetworkLatencyMetrics::new(&metrics);
+        let latency_metrics = Arc::new(NetworkLatencyMetrics::new(&metrics));
         // Track the total CPU time spent in polling messages over the network + decoding them.
         let elapsed_compute = Time::new();
-        let elapsed_compute_clone = elapsed_compute.clone();
         MetricBuilder::new(&metrics).build(MetricValue::ElapsedCompute(elapsed_compute.clone()));
 
         let mut metadata = MetadataMap::from_headers(headers);
         set_task_key_headers(&mut metadata, &request.task_key);
-        let target_partition_range = request.target_partition_start..request.target_partition_end;
-        let request = pb::ExecuteTaskRequest {
-            task_key: Some(encode_task_key(request.task_key)),
-            target_partition_start: request.target_partition_start as u64,
-            target_partition_end: request.target_partition_end as u64,
-            producer_head: Some(encode_producer_head(request.producer_head, ctx)?),
-        };
+        let task_key = encode_task_key(request.task_key);
+        let producer_head = encode_producer_head(request.producer_head, ctx)?;
 
-        // The senders and receivers are unbounded queues used for multiplexing the record
-        // batches sent through the single gRPC stream into one stream per partition. They
-        // are unbounded to avoid head-of-line blocking: a single bounded queue could block
-        // the demux task and starve all sibling partitions even though they have capacity,
-        // which deadlocks queries with cross-partition dependencies.
-        // Total memory is bounded globally below via `mem_available_notify`.
-        let mut per_partition_tx = Vec::with_capacity(target_partition_range.len());
-        let mut per_partition_rx = Vec::with_capacity(target_partition_range.len());
-        for _partition in target_partition_range.clone() {
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<WorkerMsg>();
-            per_partition_tx.push(tx);
-            per_partition_rx.push(rx);
-        }
+        // Every partition is requested over its own gRPC call. HTTP/2 gives each call its own
+        // flow-control window, so a partition whose consumer is not reading (e.g. a merge waiting
+        // on a sibling's first batch) only stops its own stream instead of every partition of the
+        // task.
+        let streams = (request.target_partition_start..request.target_partition_end)
+            .map(|partition| {
+                let request = pb::ExecuteTaskRequest {
+                    task_key: Some(task_key.clone()),
+                    target_partition_start: partition as u64,
+                    target_partition_end: partition as u64 + 1,
+                    producer_head: Some(producer_head.clone()),
+                };
+                let request = Request::from_parts(metadata.clone(), Extensions::default(), request);
+                let mut client = self.clone();
+                let bytes_transferred = bytes_transferred.clone();
+                let msg_count = msg_count.clone();
+                let latency_metrics = Arc::clone(&latency_metrics);
 
-        let mem_available_notify = Arc::new(Notify::new());
-        let mem_available_notify_for_task = Arc::clone(&mem_available_notify);
-
-        let first_poll_notify = Arc::new(Notify::new());
-        let first_poll_notify_for_task = Arc::clone(&first_poll_notify);
-
-        // Cancellation token allows us to stop the background task promptly when all partition
-        // streams are dropped (e.g., when the query is cancelled).
-        let cancel_token = CancellationToken::new();
-        let cancel = cancel_token.clone();
-
-        let mut self_clone = self.clone();
-        let request_for_task = request.clone();
-        let metadata_for_task = metadata.clone();
-
-        // This task will pull data from all the partitions in `target_partition_range`, and will
-        // fan them out to the appropriate `per_partition_rx` based on the "partition" declared
-        // in each individual record batch flight metadata.
-        let task = SpawnedTask::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    // If all SendableRecordBatchStreams canceled before any poll, we need to
-                    // anyway trigger the task execution and cancel it immediately so that the
-                    // cancellation is propagated also in the remote worker. Otherwise, it might
-                    // hang forever waiting for someone to execute it.
-                    let _ = self_clone.execute_task(Request::from_parts(
-                        metadata_for_task,
-                        Extensions::default(),
-                        request_for_task,
-                    )).await;
-                    return
-                },
-                _ = first_poll_notify_for_task.notified() => {}
-            }
-
-            let request = Request::from_parts(
-                metadata_for_task,
-                Extensions::default(),
-                request_for_task,
-            );
-            let mut interleaved_stream = match self_clone.execute_task(request).await {
-                Ok(v) => v.into_inner(),
-                Err(err) => return fanout(&per_partition_tx, err),
-            };
-
-            loop {
-                // Backpressure gate. Per-partition channels are unbounded, so we cap
-                // total in-flight buffered bytes here by pausing the gRPC pull when
-                // consumers haven't drained enough. This propagates flow control all
-                // the way back to the worker. Abandoned queues must release their bytes
-                // and wake this gate so they cannot strand active sibling partitions.
-                // We always allow a message through when reservation == 0 to avoid
-                // livelock if a single message is larger than the budget.
-                while memory_reservation.size() >= buffer_budget_bytes {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return,
-                        _ = mem_available_notify_for_task.notified() => {}
-                    }
+                // The call is only issued when the stream is first polled, so a partition that is
+                // dropped unpolled (e.g. the probe side of a join with an empty build side) never
+                // makes the worker execute it.
+                let flight_data = async move {
+                    client
+                        .execute_task(request)
+                        .await
+                        .map(|response| response.into_inner())
                 }
-
-                // Check for cancellation while waiting for the next message.
-                let flight_data = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return,
-                    msg = interleaved_stream.next() => {
-                        match msg {
-                            Some(Ok(v)) => v,
-                            Some(Err(err)) => return fanout(&per_partition_tx, err),
-                            None => return, // Stream exhausted
-                        }
+                .try_flatten_stream()
+                .map(move |msg| {
+                    let flight_data = msg?;
+                    let msg_received_time = SystemTime::now();
+                    let flight_metadata =
+                        FlightAppMetadata::decode(flight_data.app_metadata.as_ref())
+                            .map_err(|err| Status::internal(err.to_string()))?;
+                    if flight_metadata.partition as usize != partition {
+                        return Err(Status::internal(format!(
+                            "Received partition {} in Flight metadata, but requested partition {partition}",
+                            flight_metadata.partition
+                        )));
                     }
-                };
-
-                // Earliest time at which the msg was received.
-                let msg_received_time = SystemTime::now();
-
-                let flight_metadata = match FlightAppMetadata::decode(flight_data.app_metadata.as_ref()) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        return fanout(&per_partition_tx, Status::internal(err.to_string()));
+                    let sent_time = UNIX_EPOCH
+                        + Duration::from_nanos(flight_metadata.created_timestamp_unix_nanos);
+                    if flight_metadata.created_timestamp_unix_nanos > 0
+                        && let Ok(delta) = msg_received_time.duration_since(sent_time)
+                    {
+                        latency_metrics.add_duration(delta);
                     }
-                };
-
-                // Update the running latency tracker.
-                let sent_time = UNIX_EPOCH + Duration::from_nanos(flight_metadata.created_timestamp_unix_nanos);
-                if flight_metadata.created_timestamp_unix_nanos > 0
-                    && let Ok(delta) = msg_received_time.duration_since(sent_time) {
-                    latency_metrics.add_duration(delta);
-                }
-
-                let partition = flight_metadata.partition as usize;
-                // the `per_partition_tx` variable is using a normal `Vec` for storing the
-                // channel transmitters, so we need to subtract the `target_partition_range.start`
-                // to the `partition` in order to offset it to the appropriate index.
-                let Some(sender_i) = partition.checked_sub(target_partition_range.start) else {
-                    let msg = format!(
-                        "Received partition {partition} in Flight metadata, but available partitions are {target_partition_range:?}"
-                    );
-                    return fanout(&per_partition_tx, Status::internal(msg));
-                };
-
-                let Some(o_tx) = per_partition_tx.get(sender_i) else {
-                    let msg = format!(
-                        "Received partition {partition} in Flight metadata, but available partitions are {target_partition_range:?}"
-                    );
-                    return fanout(&per_partition_tx, Status::internal(msg));
-                };
-
-                // We need to send the memory reservation in the same tuple as the actual message
-                // so that it gets dropped as soon as the message leaves the queue. Dropping the
-                // memory reservation means releasing the memory from the pool for that specific
-                // message
-                let size = flight_data.encoded_len();
-                memory_reservation.grow(size);
-
-                // Update memory related metrics.
-                msg_count.add(1);
-                bytes_transferred.add_bytes(size);
-                let curr_mem = memory_reservation.size();
-                if curr_mem > curr_max_mem {
-                    curr_max_mem = curr_mem;
-                    max_mem_used.set(curr_max_mem);
-                }
-
-                let reservation = FlightReservation {
-                    reservation: Arc::clone(&memory_reservation),
-                    size,
-                    notify: Arc::clone(&mem_available_notify_for_task),
-                };
-                if o_tx.send(Ok((flight_data, reservation))).is_err() {
-                    // The receiver for this partition was dropped (e.g. a hash join partition
-                    // completed early without consuming its probe side). Don't exit: other
-                    // partitions multiplexed over the same gRPC stream still need their data.
-                    // The rejected message releases its reservation when dropped.
-                    continue;
-                };
-            }
-        }.with_elapsed_compute(elapsed_compute));
-
-        let task = Arc::new(task);
-        let not_consumed_streams = Arc::new(AtomicUsize::new(per_partition_rx.len()));
-
-        let mut result = Vec::with_capacity(per_partition_rx.len());
-        for partition_receiver in per_partition_rx {
-            let task = Arc::clone(&task);
-            let cancel_token = cancel_token.clone();
-
-            let first_poll_notify = Arc::clone(&first_poll_notify);
-            let stream = async move {
-                first_poll_notify.notify_one();
-                UnboundedReceiverStream::new(partition_receiver)
-            }
-            .flatten_stream();
-
-            let stream = stream.map_err(|err| FlightError::Tonic(Box::new(err)));
-            let stream = stream.map_ok(move |(data, _reservation)| {
-                let _ = &task; // <- keep the task that polls data from the network alive.
-                data
-            });
-            let stream = FlightRecordBatchStream::new_from_flight_data(stream);
-            let stream = stream.map_err(map_flight_to_datafusion_error);
-            let stream = stream.with_elapsed_compute(elapsed_compute_clone.clone());
-
-            // When the stream is dropped, cancel the background task to ensure prompt cleanup.
-            let not_consumed_streams = Arc::clone(&not_consumed_streams);
-            result.push(
-                on_drop_stream(stream, move || {
-                    let remaining_streams = not_consumed_streams.fetch_sub(1, Ordering::SeqCst) - 1;
-                    if remaining_streams == 0 {
-                        cancel_token.cancel();
-                    }
+                    msg_count.add(1);
+                    bytes_transferred.add_bytes(flight_data.encoded_len());
+                    Ok(flight_data)
                 })
-                .boxed(),
-            );
-        }
+                .map_err(|err| FlightError::Tonic(Box::new(err)));
 
-        Ok(result)
+                FlightRecordBatchStream::new_from_flight_data(flight_data)
+                    .map_err(map_flight_to_datafusion_error)
+                    .with_elapsed_compute(elapsed_compute.clone())
+                    .boxed()
+            })
+            .collect();
+
+        Ok(streams)
     }
 
     async fn get_worker_info(
@@ -398,39 +239,22 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
     }
 }
 
-type WorkerMsg = Result<(FlightData, FlightReservation), Status>;
-
-/// Release queued bytes on consumption, receiver cancellation, or a failed send.
-/// Waking the shared reader is necessary even when no consumer polls this partition again.
-struct FlightReservation {
-    reservation: Arc<MemoryReservation>,
-    size: usize,
-    notify: Arc<Notify>,
-}
-
-impl Drop for FlightReservation {
-    fn drop(&mut self) {
-        self.reservation.shrink(self.size);
-        self.notify.notify_one();
-    }
-}
-
 struct NetworkLatencyMetrics {
     metrics: ExecutionPlanMetricsSet,
-    values: Option<NetworkLatencyMetricValues>,
+    values: OnceLock<NetworkLatencyMetricValues>,
 }
 
 impl NetworkLatencyMetrics {
     fn new(metrics: &ExecutionPlanMetricsSet) -> Self {
         Self {
             metrics: metrics.clone(),
-            values: None,
+            values: OnceLock::new(),
         }
     }
 
-    fn add_duration(&mut self, duration: Duration) {
+    fn add_duration(&self, duration: Duration) {
         self.values
-            .get_or_insert_with(|| NetworkLatencyMetricValues::new(&self.metrics))
+            .get_or_init(|| NetworkLatencyMetricValues::new(&self.metrics))
             .add_duration(duration);
     }
 }
@@ -677,12 +501,6 @@ fn missing(field: &'static str) -> DataFusionError {
     DataFusionError::Internal(format!("Missing field '{field}'"))
 }
 
-fn fanout(o_txs: &[UnboundedSender<WorkerMsg>], err: Status) {
-    for o_tx in o_txs {
-        let _ = o_tx.send(Err(err.clone()));
-    }
-}
-
 /// Creates a [`WorkerServiceClient`] with high default message size limits.
 ///
 /// This is a convenience function that wraps [`WorkerServiceClient::new`] and configures
@@ -701,6 +519,7 @@ fn fanout(o_txs: &[UnboundedSender<WorkerMsg>], err: Status) {
 /// # use tonic::transport::Channel;
 /// # use url::Url;
 /// # use datafusion_distributed::{ChannelResolver, WorkerChannel, grpc};
+/// # use datafusion_distributed::grpc::EndpointExt;
 ///
 /// struct MyResolver;
 ///
@@ -709,6 +528,7 @@ fn fanout(o_txs: &[UnboundedSender<WorkerMsg>], err: Status) {
 ///     async fn get_worker_client_for_url(&self, url: &Url) -> Result<Box<dyn WorkerChannel>> {
 ///         let channel = Channel::from_shared(url.to_string())
 ///             .map_err(|err| DataFusionError::External(Box::new(err)))?
+///             .with_distributed_datafusion_defaults()
 ///             .connect()
 ///             .await
 ///             .map_err(|err| DataFusionError::External(Box::new(err)))?;
@@ -750,22 +570,8 @@ pub fn create_worker_client(channel: BoxCloneSyncChannel) -> Box<dyn WorkerChann
     )
 }
 
-trait ElapsedComputeFutureExt: Future + Sized {
-    fn with_elapsed_compute(self, elapsed_compute: Time) -> ElapsedComputeFuture<Self>;
-}
-
 trait ElapsedComputeStreamExt: Stream + Sized {
     fn with_elapsed_compute(self, elapsed_compute: Time) -> ElapsedComputeStream<Self>;
-}
-
-impl<O, F: Future<Output = O>> ElapsedComputeFutureExt for F {
-    fn with_elapsed_compute(self, elapsed_compute: Time) -> ElapsedComputeFuture<Self> {
-        ElapsedComputeFuture {
-            inner: self,
-            curr: Duration::default(),
-            elapsed_compute,
-        }
-    }
 }
 
 impl<O, S: Stream<Item = O>> ElapsedComputeStreamExt for S {
@@ -817,47 +623,6 @@ impl<O, F: Stream<Item = O>> Stream for ElapsedComputeStream<F> {
         result
     }
 }
-
-#[pin_project(PinnedDrop)]
-struct ElapsedComputeFuture<T> {
-    #[pin]
-    inner: T,
-    curr: Duration,
-    elapsed_compute: Time,
-}
-
-/// Drop implementation that ensures that any accumulated time is properly dumped to the metric
-/// in case the future gets dropped before completion.
-#[pinned_drop]
-impl<T> PinnedDrop for ElapsedComputeFuture<T> {
-    fn drop(self: Pin<&mut Self>) {
-        if self.curr > Duration::default() {
-            let self_projected = self.project();
-            self_projected
-                .elapsed_compute
-                .add_duration(*self_projected.curr);
-        }
-    }
-}
-
-impl<O, F: Future<Output = O>> Future for ElapsedComputeFuture<F> {
-    type Output = O;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let self_projected = self.project();
-        let start = Instant::now();
-        let result = self_projected.inner.poll(cx);
-        *self_projected.curr += start.elapsed();
-        if result.is_ready() {
-            self_projected
-                .elapsed_compute
-                .add_duration(*self_projected.curr);
-            *self_projected.curr = Duration::default();
-        }
-        result
-    }
-}
-
 fn set_task_key_headers(metadata: &mut MetadataMap, task_key: &TaskKey) {
     let query_id = AsciiMetadataValue::try_from(task_key.query_id.to_string())
         .expect("a hyphenated UUID is a valid header value");
@@ -868,6 +633,8 @@ fn set_task_key_headers(metadata: &mut MetadataMap, task_key: &TaskKey) {
 mod tests {
     use super::super::worker_service::decode_producer_head;
     use super::*;
+    use crate::grpc::DefaultChannelResolver;
+    use crate::worker::test_utils::worker_handles::{TcpWorkerHandle, test_task_key_with_query};
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::catalog::memory::{DataSourceExec, MemorySourceConfig};
@@ -878,6 +645,52 @@ mod tests {
     use datafusion_proto::protobuf::PhysicalExprNode;
     use futures::StreamExt;
     use futures::stream::unfold;
+    use uuid::Uuid;
+
+    /// HTTP/2 counts data that arrived but was not read yet against the connection's window as
+    /// well as the stream's. Partitions that a merge polled once and then left unread must not
+    /// use up the connection window and starve a sibling partition from the same worker.
+    #[tokio::test]
+    async fn unread_partitions_do_not_starve_a_sibling() -> Result<()> {
+        // 1 MiB batches, so that each partition can fill hyper's default 2 MiB stream window, and
+        // four unread partitions can fill its default 5 MiB connection window.
+        let batch = RecordBatch::try_from_iter([(
+            "v",
+            Arc::new(Int64Array::from_iter_values(0..128 * 1024)) as _,
+        )])?;
+        let partitions = vec![vec![batch.clone(); 8]; 5];
+        let worker = TcpWorkerHandle::spawn(0, batch.schema(), partitions, None).await?;
+        let query_id = Uuid::new_v4();
+        worker.register_plan(query_id).await?;
+
+        let channel = DefaultChannelResolver::default()
+            .get_channel(&worker.url)
+            .await?;
+        let request = ExecuteTaskRequest {
+            task_key: test_task_key_with_query(query_id, 0),
+            target_partition_start: 0,
+            target_partition_end: 5,
+            producer_head: ProducerHead::None,
+        };
+        let ctx = SessionContext::new().task_ctx();
+        let mut streams = create_worker_client(channel)
+            .execute_task(HeaderMap::new(), request, Default::default(), &ctx)
+            .await?;
+        let last = streams.pop().unwrap();
+        let read = async move {
+            for unread in &mut streams {
+                unread.next().await.unwrap()?;
+            }
+            let batches = last.try_collect::<Vec<_>>().await?;
+            Ok::<_, DataFusionError>((streams, batches))
+        };
+        let (_unread, batches) = tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("unread partitions must not starve their sibling")?;
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 8 * 128 * 1024);
+        Ok(())
+    }
 
     /// The message must determine ordering even when the supplied plan has no
     /// existing RepartitionExec from which to infer that setting.
@@ -919,33 +732,6 @@ mod tests {
             assert_eq!(plan.output_ordering().is_some(), preserve_order);
         }
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn elapsed_compute_future() {
-        async fn cheap() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-
-        async fn expensive() {
-            let mut _count = 0f64;
-            for i in 0..100000 {
-                tokio::task::yield_now().await;
-                _count /= i as f64
-            }
-        }
-
-        let cheap_time = Time::new();
-        cheap().with_elapsed_compute(cheap_time.clone()).await;
-        println!("cheap future: {}", cheap_time.value());
-
-        let expensive_time = Time::new();
-        expensive()
-            .with_elapsed_compute(expensive_time.clone())
-            .await;
-        println!("expensive future: {}", expensive_time.value());
-
-        assert!(expensive_time.value() > cheap_time.value());
     }
 
     #[tokio::test]

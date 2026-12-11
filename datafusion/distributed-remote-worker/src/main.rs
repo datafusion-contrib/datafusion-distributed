@@ -14,6 +14,7 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::object_store::aws::AmazonS3Builder;
 use datafusion::physical_plan::execute_stream;
 use datafusion::prelude::SessionContext;
+use datafusion_distributed::grpc::ServerExt;
 use datafusion_distributed::test_utils::work_unit_file_scan::{
     WorkUnitFileScanCodec, WorkUnitFileScanConfig, work_unit_file_scan_desired_task_count,
     work_unit_file_scan_scale_up_leaf_node,
@@ -249,6 +250,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     );
     let dns_worker_resolver = Arc::new(DnsWorkerResolver::new(cmd.worker_dns_name));
     let grpc_server = Server::builder()
+        .with_distributed_datafusion_defaults()
         .add_service(worker.with_observability_service(dns_worker_resolver))
         .add_service(worker.into_worker_server())
         .serve(WORKER_ADDR.parse()?);

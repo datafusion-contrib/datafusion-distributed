@@ -1,5 +1,5 @@
 use crate::config_extension_ext::set_distributed_option_extension;
-use crate::grpc::BoxCloneSyncChannel;
+use crate::grpc::{BoxCloneSyncChannel, EndpointExt, ServerExt};
 use crate::worker::task_data::TaskDataMetrics;
 use crate::{DistributedConfig, DistributedExt, TaskData, TaskKey, Worker};
 use arrow_ipc::CompressionType;
@@ -53,6 +53,7 @@ impl MemoryWorkerHandle {
         let mut client = Some(client);
         let channel = Endpoint::try_from(format!("http://localhost:{task_index}"))
             .expect("Invalid dummy URL for building an endpoint. This should never happen")
+            .with_distributed_datafusion_defaults()
             .connect_with_connector_lazy(tower::service_fn(move |_| {
                 let client = client
                     .take()
@@ -64,6 +65,7 @@ impl MemoryWorkerHandle {
         #[allow(clippy::disallowed_methods)]
         tokio::spawn(async move {
             Server::builder()
+                .with_distributed_datafusion_defaults()
                 .add_service(server_worker.into_worker_server())
                 .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server)))
                 .await
@@ -141,6 +143,7 @@ impl TcpWorkerHandle {
         let task = tokio::spawn(async move {
             let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
             let _ = Server::builder()
+                .with_distributed_datafusion_defaults()
                 .add_service(server_worker.into_worker_server())
                 .serve_with_incoming(incoming)
                 .await;

@@ -3,6 +3,7 @@ mod errors;
 mod generated;
 mod observability;
 mod spawn_select_all;
+mod tonic_ext;
 mod worker_client;
 mod worker_service;
 
@@ -26,4 +27,5 @@ pub use observability::{
     ObservabilityServiceImpl, ObservabilityServiceServer, PingRequest, PingResponse, TaskProgress,
     TaskStatus, WorkerMetrics,
 };
+pub use tonic_ext::{EndpointExt, ServerExt};
 pub use worker_client::create_worker_client;

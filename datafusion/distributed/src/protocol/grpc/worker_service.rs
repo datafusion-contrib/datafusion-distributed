@@ -50,6 +50,7 @@ impl Worker {
     ///
     /// ```
     /// # use datafusion_distributed::Worker;
+    /// # use datafusion_distributed::grpc::ServerExt;
     /// # use tonic::transport::Server;
     /// # use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     /// # async fn f() {
@@ -58,6 +59,7 @@ impl Worker {
     /// let server = worker.into_worker_server();
     ///
     /// Server::builder()
+    ///     .with_distributed_datafusion_defaults()
     ///     .add_service(Worker::default().into_worker_server())
     ///     .serve(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080))
     ///     .await;

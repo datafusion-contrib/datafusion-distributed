@@ -84,3 +84,23 @@ let worker = Worker::from_session_builder(move |ctx: WorkerQueryContext| {
     }
 });
 ```
+
+## Tonic settings
+
+`grpc::DefaultChannelResolver` configures Tonic's HTTP/2 settings automatically.
+If you build your own Tonic `Endpoint` or `Server`, call
+`with_distributed_datafusion_defaults()` from `grpc::EndpointExt` /
+`grpc::ServerExt` (and do not enable `http2_adaptive_window` afterward):
+
+```rust
+use datafusion_distributed::grpc::{EndpointExt, ServerExt};
+
+let endpoint = Endpoint::from_shared(url.to_string())?
+    .with_distributed_datafusion_defaults();
+
+Server::builder()
+    .with_distributed_datafusion_defaults()
+    .add_service(worker.into_worker_server())
+    .serve(addr)
+    .await?;
+```

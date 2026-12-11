@@ -1,3 +1,4 @@
+use crate::protocol::grpc::tonic_ext::EndpointExt;
 use crate::protocol::grpc::worker_client::create_worker_client;
 use crate::{ChannelResolver, WorkerChannel};
 use async_trait::async_trait;
@@ -66,11 +67,13 @@ impl DefaultChannelResolver {
         let channel = self.cache.get_with_by_ref(url, move || {
             let url = url.to_string();
             async move {
-                let endpoint = Channel::from_shared(url.clone()).map_err(|err| {
-                    config_datafusion_err!(
-                        "Invalid URL '{url}' returned by WorkerResolver implementation: {err}"
-                    )
-                })?;
+                let endpoint = Channel::from_shared(url.clone())
+                    .map_err(|err| {
+                        config_datafusion_err!(
+                            "Invalid URL '{url}' returned by WorkerResolver implementation: {err}"
+                        )
+                    })?
+                    .with_distributed_datafusion_defaults();
                 let mut channel = endpoint.connect().await.map_err(|err| {
                     DataFusionError::Context(
                         format!("{err:?}"),
@@ -114,6 +117,7 @@ impl ChannelResolver for DefaultChannelResolver {
 mod tests {
     use super::*;
     use crate::Worker;
+    use crate::protocol::grpc::tonic_ext::ServerExt;
     use datafusion::common::assert_contains;
     use datafusion::common::runtime::SpawnedTask;
     use std::error::Error;
@@ -168,6 +172,7 @@ mod tests {
             let worker = Worker::default();
             let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
             if let Err(err) = Server::builder()
+                .with_distributed_datafusion_defaults()
                 .add_service(worker.into_worker_server())
                 .serve_with_incoming(incoming)
                 .await

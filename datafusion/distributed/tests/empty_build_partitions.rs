@@ -85,14 +85,12 @@ mod tests {
             options.optimizer.hash_join_single_partition_threshold = 0;
             options.optimizer.hash_join_single_partition_threshold_rows = 0;
         }
-        // Force shared-connection backpressure with a small generated dataset.
-        ctx.with_distributed_broadcast_joins(false)?
-            .with_distributed_worker_connection_buffer_budget_bytes(128)
+        ctx.with_distributed_broadcast_joins(false)
     }
 
     async fn register_tables(ctx: &SessionContext) -> Result<Vec<PathBuf>> {
         // Only one build partition contains a row. Other join partitions abandon
-        // their probes, which share a Flight connection with the matching partition.
+        // their probes, which are read from the same worker as the matching partition.
         let mut files = vec![];
         for (table, ids) in [("build_side", vec![0]), ("probe_side", (0..4096).collect())] {
             let batch = RecordBatch::try_from_iter([("id", Arc::new(Int32Array::from(ids)) as _)])?;

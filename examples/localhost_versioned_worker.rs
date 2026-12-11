@@ -1,4 +1,5 @@
 use datafusion_distributed::Worker;
+use datafusion_distributed::grpc::ServerExt;
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use structopt::StructOpt;
@@ -28,6 +29,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     Server::builder()
+        .with_distributed_datafusion_defaults()
         .add_service(worker.into_worker_server())
         .serve(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), args.port))
         .await?;

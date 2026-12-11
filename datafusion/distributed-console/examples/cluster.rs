@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use datafusion::error::DataFusionError;
+use datafusion_distributed::grpc::ServerExt;
 use datafusion_distributed::{Worker, WorkerResolver};
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -56,6 +57,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let worker = Worker::default();
 
             Server::builder()
+                .with_distributed_datafusion_defaults()
                 .add_service(worker.with_observability_service(resolver))
                 .add_service(worker.into_worker_server())
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))

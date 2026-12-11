@@ -16,12 +16,9 @@ mod tests {
 
     /// A global ORDER BY merges every sorted partition of a task, and those partitions share one
     /// worker connection. The merge needs a first batch from each partition before it emits
-    /// anything, so the connection must keep reading past its buffer budget when that batch is
-    /// queued behind data from a sibling partition the merge is not consuming yet. Once started,
-    /// the merge drains one partition at a time while the unread siblings keep sending, with more
-    /// data in flight than hyper's default HTTP/2 windows (2 MiB per stream, 5 MiB per
-    /// connection), and the data they send must not stop the partition being drained.
-    #[ignore = "deadlocks until #984 is fixed"]
+    /// anything, then drains one partition at a time while the unread siblings keep sending, with
+    /// more data in flight than hyper's default HTTP/2 windows (2 MiB per stream, 5 MiB per
+    /// connection). The data they send must not stop the partition being drained.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn order_by_merges_sorted_partitions_read_from_one_worker() -> Result<()> {
         /// 4 MiB of `Int64` per row group, above hyper's 2 MiB default HTTP/2 stream window.
@@ -36,12 +33,8 @@ mod tests {
             // buffer up to 14 MiB, well above hyper's 5 MiB default HTTP/2 connection window.
             options.optimizer.repartition_file_min_size = 0;
         }
-        let ctx = ctx
-            // Any single message exceeds this budget, so a connection buffers one message at a
-            // time.
-            .with_distributed_worker_connection_buffer_budget_bytes(128)?
-            // Uncompressed, so the bytes on the wire match the row group size.
-            .with_distributed_compression(None)?;
+        // Uncompressed, so the bytes on the wire match the row group size.
+        let ctx = ctx.with_distributed_compression(None)?;
 
         // Sixteen row groups of descending ids, each sorting into many output batches. The ids of
         // different row groups do not overlap, so the merge drains one partition at a time.
