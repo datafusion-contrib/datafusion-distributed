@@ -51,8 +51,9 @@ pub(super) struct PlannedDynamicFilter {
     pub(super) producers: HashMap<TaskKey, Option<PhysicalDynamicFilterNode>>,
     pub(super) consumer_tasks: HashSet<TaskKey>,
     /// Coordinator-side consumer (such as a [`crate::WorkUnitFeed`] provider) that executes on
-    /// the coordinator instead of on a worker task. All coordinator consumers for the same
-    /// expression ID share the same underlying filter state, so updating one updates all of them.
+    /// the coordinator instead of on a worker task. This consumer may have remote (worker) or
+    /// local (head-stage) producers; all coordinator consumers for the same expression ID share
+    /// the same underlying filter state, so updating one updates all of them.
     local_consumer: Option<Arc<DynamicFilterPhysicalExpr>>,
     /// Whether the latest [`Self::merged`] snapshot has been applied to [`Self::local_consumer`].
     local_delivered: bool,
