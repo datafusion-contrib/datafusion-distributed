@@ -1,10 +1,11 @@
-use crate::common::{TreeNodeExt, require_one_child, vec_cast};
+use crate::common::{
+    TreeNodeExt, array_slice_size, record_batch_slice_size, require_one_child, vec_cast,
+};
 use crate::{
     BytesCounterMetric, BytesMetricExt, GaugeMetricExt, LatencyMetricExt, LoadInfo, MaxGaugeMetric,
     MaxLatencyMetric, P50LatencyMetric,
 };
 use datafusion::arrow::array::Array;
-use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -460,7 +461,7 @@ impl RecordBatchPeek {
     }
 
     fn push(&mut self, batch: RecordBatch) {
-        let batch_size = record_batch_size(&batch);
+        let batch_size = record_batch_slice_size(&batch);
         if self.peek.is_empty() {
             let _ = self.first_batch_at.set(Instant::now());
         }
@@ -474,7 +475,7 @@ impl RecordBatchPeek {
         let mut result = vec![0; self.n_cols];
         for batch in self.peek.iter() {
             for (i, col) in batch.columns().iter().enumerate() {
-                result[i] += column_size(col)
+                result[i] += array_slice_size(col.as_ref());
             }
         }
         result
@@ -556,7 +557,8 @@ impl Stream for RecordBatchPeek {
         match self.as_mut().peek.pop_front() {
             None => Poll::Ready(None),
             Some(batch) => {
-                self.memory_reservation.shrink(record_batch_size(&batch));
+                self.memory_reservation
+                    .shrink(record_batch_slice_size(&batch));
                 Poll::Ready(Some(Ok(batch)))
             }
         }
@@ -565,14 +567,6 @@ impl Stream for RecordBatchPeek {
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.peek.len(), Some(self.peek.len()))
     }
-}
-
-fn column_size(arr: &ArrayRef) -> usize {
-    arr.to_data().get_slice_memory_size().unwrap_or(0)
-}
-
-fn record_batch_size(batch: &RecordBatch) -> usize {
-    batch.columns().iter().map(column_size).sum()
 }
 
 impl DisplayAs for SamplerExec {
