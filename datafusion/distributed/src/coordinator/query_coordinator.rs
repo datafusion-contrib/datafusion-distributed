@@ -3,6 +3,7 @@ use crate::common::{TreeNodeExt, now_ns, task_ctx_with_extension};
 use crate::config_extension_ext::get_config_extension_propagation_headers;
 use crate::coordinator::DynamicFilterRegistry;
 use crate::coordinator::Store;
+use crate::coordinator::dynamic_filter_registry::HEAD_TASK_KEY;
 use crate::coordinator::latency_metric::LatencyMetric;
 use crate::coordinator::spawner::Spawner;
 use crate::dynamic_filtering::{
@@ -52,10 +53,6 @@ use uuid::Uuid;
 /// send fewer bigger [crate::WorkUnitMsg] batches over the wire, reducing the overhead of sending many
 /// small batches. See [StreamExt::ready_chunks] docs for more details about how chunking works.
 const WORK_UNIT_FEED_CHUNK_SIZE: usize = 256;
-
-/// Stage ID used for the coordinator's head stage in [`DynamicFilterRegistry`].
-/// All remote stages start at 1.
-const HEAD_STAGE_ID: usize = 0;
 
 /// Manages communication between coordinator and workers for a single query.
 ///
@@ -133,14 +130,9 @@ impl QueryCoordinator {
         if !is_remote_dynamic_filtering_enabled(self.task_ctx.session_config())? {
             return Ok(());
         }
-        let head_task_key = TaskKey {
-            query_id: Uuid::nil(),
-            stage_id: HEAD_STAGE_ID,
-            task_number: 0,
-        };
         let remote_producer_ids: HashSet<_> = self
             .dynamic_filter_registry
-            .register_head_stage(head_stage, head_task_key)?
+            .register_head_stage(head_stage)?
             .into_iter()
             .collect();
         if remote_producer_ids.is_empty() {
@@ -166,7 +158,7 @@ impl QueryCoordinator {
                     if is_complete || current_generation > last_generation {
                         last_generation = current_generation;
                         dynamic_filter_registry.record_dynamic_filter_update(
-                            head_task_key,
+                            HEAD_TASK_KEY,
                             ProducedDynamicFilter {
                                 expression_id,
                                 expression: MaybeEncoded::Decoded(Arc::clone(&expression)),

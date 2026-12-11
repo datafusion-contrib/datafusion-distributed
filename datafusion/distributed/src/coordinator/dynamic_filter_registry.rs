@@ -25,6 +25,15 @@ use prost::Message;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+/// Task key used for the coordinator's head stage in [`DynamicFilterRegistry`].
+/// All remote stages start at stage ID 1.
+pub(super) const HEAD_TASK_KEY: TaskKey = TaskKey {
+    query_id: Uuid::nil(),
+    stage_id: 0,
+    task_number: 0,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DynamicFilterMergePolicy {
@@ -60,10 +69,6 @@ pub(super) struct PlannedDynamicFilter {
     local_consumer: Option<Arc<DynamicFilterPhysicalExpr>>,
     /// Whether the latest [`Self::merged`] snapshot has been applied to [`Self::local_consumer`].
     local_delivered: bool,
-    /// Whether a coordinator-side (head-stage) producer owns this filter. Such a producer already
-    /// updates [`Self::local_consumer`] directly through the shared in-memory filter state, so
-    /// [`DynamicFilterRegistry::dispatch`] skips [`Self::local_consumer`] to avoid racing with it.
-    has_local_producer: bool,
 
     /// Populated upon task registration when a producer is found.
     ///
@@ -152,7 +157,7 @@ impl DynamicFilterRegistry {
         task_specialized_plan: &Arc<dyn ExecutionPlan>,
         task_key: TaskKey,
     ) -> Result<Vec<u64>> {
-        self.register_plan(task_specialized_plan, task_key, false)
+        self.register_plan(task_specialized_plan, task_key)
     }
 
     /// Registers the coordinator's head-stage dynamic-filter producers, seals the head stage,
@@ -160,17 +165,12 @@ impl DynamicFilterRegistry {
     pub(crate) fn register_head_stage(
         &self,
         head_stage: &Arc<dyn ExecutionPlan>,
-        task_key: TaskKey,
     ) -> Result<Vec<u64>> {
-        self.register_plan(head_stage, task_key, true)
+        self.register_plan(head_stage, HEAD_TASK_KEY)
     }
 
-    fn register_plan(
-        &self,
-        plan: &Arc<dyn ExecutionPlan>,
-        task_key: TaskKey,
-        is_head_stage: bool,
-    ) -> Result<Vec<u64>> {
+    fn register_plan(&self, plan: &Arc<dyn ExecutionPlan>, task_key: TaskKey) -> Result<Vec<u64>> {
+        let is_head_stage = task_key == HEAD_TASK_KEY;
         let mut producers = vec![];
 
         plan.apply(|node| {
@@ -246,9 +246,6 @@ impl DynamicFilterRegistry {
                 Some(existing) => existing,
                 None => merge_mode,
             });
-            if is_head_stage {
-                filter.has_local_producer = true;
-            }
             filter.producers.entry(task_key).or_insert(None);
             let has_remote_worker_consumer = filter
                 .consumer_tasks
@@ -452,7 +449,8 @@ impl DynamicFilterRegistry {
                 "Dynamic filter {id} has a merged predicate but no producer schema"
             );
         };
-        if !filter.has_local_producer
+        // A head-stage producer already updates coordinator-side consumers directly in-memory.
+        if !filter.producers.contains_key(&HEAD_TASK_KEY)
             && let Some(local_consumer) = &filter.local_consumer
             && !filter.local_delivered
         {
