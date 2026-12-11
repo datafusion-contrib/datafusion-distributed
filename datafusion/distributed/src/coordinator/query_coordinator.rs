@@ -7,9 +7,10 @@ use crate::coordinator::dynamic_filter_registry::HEAD_TASK_KEY;
 use crate::coordinator::latency_metric::LatencyMetric;
 use crate::coordinator::spawner::Spawner;
 use crate::dynamic_filtering::{
-    discover_dynamic_filter_consumers, discover_dynamic_filter_producers,
-    is_local_dynamic_filtering_enabled, is_remote_dynamic_filtering_enabled,
+    discover_dynamic_filter_consumers, is_local_dynamic_filtering_enabled,
+    is_remote_dynamic_filtering_enabled,
     maybe_roundtrip_plan_to_sever_in_memory_dynamic_filter_relationships,
+    produced_dynamic_filter_streams,
 };
 use crate::events::{RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandlers};
 use crate::execution_plans::{ChildrenIsolatorUnionExec, DistributedLeafExec, SamplerExec};
@@ -19,7 +20,7 @@ use crate::work_unit_feed::{build_work_unit_batch_msg, set_work_unit_send_time};
 use crate::{
     CoordinatorToWorkerDialer, CoordinatorToWorkerMsg, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
     DistributedGetterExt, DistributedTaskContext, DistributedWorkUnitFeedContext, LoadInfo,
-    LocalWorkerContext, MaybeEncoded, NetworkBoundaryExt, ProducedDynamicFilter, SetPlanRequest,
+    LocalWorkerContext, MaybeEncoded, NetworkBoundaryExt, SetPlanRequest,
     TaskCompletedDynamicFilters, TaskKey, TaskMetrics, WorkUnitFeedDeclaration,
     WorkerToCoordinatorMsg, get_distributed_channel_resolver,
 };
@@ -30,8 +31,6 @@ use datafusion::common::{
     DataFusionError, HashSet, Result, exec_datafusion_err, internal_datafusion_err, internal_err,
 };
 use datafusion::execution::TaskContext;
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_expr_common::metrics::{ExecutionPlanMetricsSet, Label, MetricBuilder};
 use datafusion::physical_plan::metrics::{Count, Gauge};
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -130,54 +129,29 @@ impl QueryCoordinator {
         if !is_remote_dynamic_filtering_enabled(self.task_ctx.session_config())? {
             return Ok(());
         }
-        let remote_producer_ids: HashSet<_> = self
+        let remote_producer_ids = self
             .dynamic_filter_registry
-            .register_head_stage(head_stage)?
-            .into_iter()
-            .collect();
+            .register_head_stage(head_stage)?;
         if remote_producer_ids.is_empty() {
             return Ok(());
         }
-        let producers = discover_dynamic_filter_producers(head_stage)?
-            .into_iter()
-            .filter(|producer| remote_producer_ids.contains(&producer.id));
-        for producer in producers {
-            let dynamic_filter_registry = Arc::clone(&self.dynamic_filter_registry);
-            let task_ctx = Arc::clone(&self.task_ctx);
-            let query_finished = self.spawner.query_finished();
-            let expression_id = producer.id;
-            let expression = producer.expression;
-            self.spawner.spawn(async move {
-                let dynamic_filter = expression
-                    .downcast_ref::<DynamicFilterPhysicalExpr>()
-                    .expect("producer discovery returns DynamicFilterPhysicalExpr");
-                let mut last_generation = 1;
-                loop {
-                    let is_complete = dynamic_filter.is_complete();
-                    let current_generation = dynamic_filter.snapshot_generation();
-                    if is_complete || current_generation > last_generation {
-                        last_generation = current_generation;
-                        dynamic_filter_registry.record_dynamic_filter_update(
-                            HEAD_TASK_KEY,
-                            ProducedDynamicFilter {
-                                expression_id,
-                                expression: MaybeEncoded::Decoded(Arc::clone(&expression)),
-                            },
-                            &task_ctx,
-                        )?;
-                        if is_complete {
-                            break;
-                        }
-                    }
-                    tokio::select! {
-                        _ = dynamic_filter.wait_update() => {}
-                        _ = dynamic_filter.wait_complete() => {}
-                        _ = query_finished.cancelled() => break,
-                    }
-                }
-                Ok(())
-            });
-        }
+        let mut updates = produced_dynamic_filter_streams(
+            head_stage,
+            &remote_producer_ids,
+            self.spawner.query_finished(),
+        )?;
+        let dynamic_filter_registry = Arc::clone(&self.dynamic_filter_registry);
+        let task_ctx = Arc::clone(&self.task_ctx);
+        self.spawner.spawn(async move {
+            while let Some(filter) = updates.next().await {
+                dynamic_filter_registry.record_dynamic_filter_update(
+                    HEAD_TASK_KEY,
+                    filter,
+                    &task_ctx,
+                )?;
+            }
+            Ok(())
+        });
         Ok(())
     }
 }

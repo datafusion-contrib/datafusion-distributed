@@ -2,13 +2,18 @@ mod apply;
 mod discovery;
 mod display;
 
-use crate::DistributedConfig;
 use crate::codec::roundtrip_pb;
-use datafusion::common::Result;
+use crate::{DistributedConfig, MaybeEncoded, ProducedDynamicFilter};
+use datafusion::common::{HashSet, Result};
 use datafusion::execution::TaskContext;
 use datafusion::execution::config::SessionConfig;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
+use futures::StreamExt;
+use futures::stream::{BoxStream, select_all};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 pub(crate) use apply::apply_dynamic_filter_update;
 pub(crate) use discovery::*;
@@ -186,4 +191,60 @@ pub(crate) fn maybe_roundtrip_plan_to_sever_in_memory_dynamic_filter_relationshi
     } else {
         Ok(plan)
     }
+}
+
+/// Streams updates from every dynamic-filter producer in `plan` whose ID is in `producer_ids`
+/// until each producer completes or `cancel` fires.
+pub(crate) fn produced_dynamic_filter_streams(
+    plan: &Arc<dyn ExecutionPlan>,
+    producer_ids: &[u64],
+    cancel: CancellationToken,
+) -> Result<BoxStream<'static, ProducedDynamicFilter>> {
+    if producer_ids.is_empty() {
+        return Ok(futures::stream::empty().boxed());
+    }
+    let producer_ids: HashSet<u64> = producer_ids.iter().copied().collect();
+    let streams = discover_dynamic_filter_producers(plan)?
+        .into_iter()
+        .filter(|producer| producer_ids.contains(&producer.id))
+        .map(|producer| {
+            produced_dynamic_filter_stream(producer.id, producer.expression, cancel.clone())
+        });
+    Ok(select_all(streams).boxed())
+}
+
+fn produced_dynamic_filter_stream(
+    expression_id: u64,
+    expression: Arc<dyn PhysicalExpr>,
+    cancel: CancellationToken,
+) -> BoxStream<'static, ProducedDynamicFilter> {
+    futures::stream::unfold(Some((expression, cancel, 1u64)), move |state| async move {
+        let (expression, cancel, mut last_generation) = state?;
+        let dynamic_filter = expression
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .expect("producer discovery returns DynamicFilterPhysicalExpr");
+
+        loop {
+            let is_complete = dynamic_filter.is_complete();
+            let current_generation = dynamic_filter.snapshot_generation();
+            if is_complete || current_generation > last_generation {
+                last_generation = current_generation;
+                let update = ProducedDynamicFilter {
+                    expression_id,
+                    expression: MaybeEncoded::Decoded(Arc::clone(&expression)),
+                };
+                let next = (!is_complete).then_some((expression, cancel, last_generation));
+                return Some((update, next));
+            }
+
+            // `wait_update()` uses a Tokio watch channel, so multiple generations are natively
+            // deduped into just one update.
+            tokio::select! {
+                _ = dynamic_filter.wait_update() => {}
+                _ = dynamic_filter.wait_complete() => {}
+                _ = cancel.cancelled() => return None,
+            }
+        }
+    })
+    .boxed()
 }
