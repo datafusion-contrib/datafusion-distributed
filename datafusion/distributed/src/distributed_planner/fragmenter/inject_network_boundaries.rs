@@ -5,8 +5,8 @@ use crate::execution_plans::ChildrenIsolatorUnionExec;
 use crate::stage::LocalStage;
 use crate::worker_resolver::WorkerResolverExtension;
 use crate::{
-    BroadcastExec, DistributedConfig, NetworkBroadcastExec, NetworkCoalesceExec,
-    NetworkShuffleExec, Stage,
+    BroadcastExec, DistributedConfig, NetworkBoundaryExt, NetworkBroadcastExec,
+    NetworkCoalesceExec, NetworkShuffleExec, Stage,
 };
 use async_trait::async_trait;
 use datafusion::common::{HashMap, JoinType, Result, plan_err};
@@ -18,7 +18,8 @@ use datafusion::physical_plan::joins::{
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{
-    ChildrenPropertiesMode, ExecutionPlan, PlanProperties, ReplaceChildrenOptions,
+    ChildrenPropertiesMode, Distribution, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
+    ReplaceChildrenOptions,
 };
 use datafusion::prelude::SessionConfig;
 use std::any::TypeId;
@@ -236,6 +237,110 @@ fn plan_ptr_key(plan: &Arc<dyn ExecutionPlan>) -> usize {
     Arc::as_ptr(plan) as *const () as usize
 }
 
+/// Returns true when every leaf of `plan` within the current stage is a [NetworkBroadcastExec],
+/// meaning every task in this stage sees the complete, identical input on this edge.
+fn is_stage_broadcast_input(plan: &dyn ExecutionPlan) -> bool {
+    if plan.is::<NetworkBroadcastExec>() {
+        return true;
+    }
+    if plan.is_network_boundary() {
+        return false;
+    }
+    let children = plan.children();
+    !children.is_empty()
+        && children
+            .iter()
+            .all(|child| is_stage_broadcast_input(child.as_ref()))
+}
+
+fn triggers_network_coalesce(parent: &dyn ExecutionPlan) -> bool {
+    parent.is::<CoalescePartitionsExec>() || parent.is::<SortPreservingMergeExec>()
+}
+
+/// Returns true when every leaf of `plan` within the current stage is a [NetworkShuffleExec] or
+/// [NetworkBroadcastExec], with at least one [NetworkShuffleExec]. A 1-partition `Hash` only
+/// distributes keys across tasks when backed by a shuffle boundary whose upstream `RepartitionExec`
+/// scales with the consumer task count.
+fn is_stage_hash_shuffled_input(plan: &dyn ExecutionPlan) -> bool {
+    fn walk(plan: &dyn ExecutionPlan, saw_shuffle: &mut bool) -> bool {
+        if plan.is::<NetworkShuffleExec>() {
+            *saw_shuffle = true;
+            return true;
+        }
+        if plan.is::<NetworkBroadcastExec>() {
+            return true;
+        }
+        if plan.is_network_boundary() {
+            return false;
+        }
+        let children = plan.children();
+        !children.is_empty()
+            && children
+                .iter()
+                .all(|child| walk(child.as_ref(), saw_shuffle))
+    }
+    let mut saw_shuffle = false;
+    walk(plan, &mut saw_shuffle) && saw_shuffle
+}
+
+fn satisfies_key_distribution_across_tasks(
+    child: &dyn ExecutionPlan,
+    dist: &Distribution,
+    allow_subset: bool,
+) -> bool {
+    match child.output_partitioning() {
+        // When `partition_count() > 1`, local `EnforceDistribution` already verified key
+        // compatibility (including subset and monotonic-transform checks) without hitting
+        // the single-partition shortcut.
+        Partitioning::Hash(_, 2..) => true,
+        Partitioning::Range(range) => range.partition_count() > 1,
+        // A 1-partition Hash (from a `NetworkShuffleExec` with `target_partitions = 1`)
+        // only distributes keys across tasks if it is backed by a shuffle boundary and its
+        // hash keys actually satisfy `dist` rather than passing via the `partition_count() == 1`
+        // shortcut.
+        Partitioning::Hash(exprs, 1) => {
+            is_stage_hash_shuffled_input(child)
+                && Partitioning::Hash(exprs.clone(), 2)
+                    .satisfaction(dist, child.equivalence_properties(), allow_subset)
+                    .is_satisfied()
+        }
+        Partitioning::Hash(_, 0)
+        | Partitioning::RoundRobinBatch(_)
+        | Partitioning::UnknownPartitioning(_) => false,
+    }
+}
+
+/// Returns true when `plan` cannot safely be replicated across multiple tasks in the same stage:
+/// - a child requires `SinglePartition` without a broadcast boundary satisfying it across tasks,
+/// - a child requires `KeyPartitioned`/`HashPartitioned` without key-based partitioning across
+///   tasks (for example, when DataFusion's local `EnforceDistribution` skipped a shuffle because
+///   a leaf had 1 partition, yet scaling the leaf across workers would split keys without
+///   shuffling), or
+/// - `plan` absorbed a global `fetch()` on a single output partition (with no fetch-bearing
+///   coalesce/merge parent above it enforcing the global limit across tasks).
+fn requires_single_task(plan: &dyn ExecutionPlan, parent: Option<&dyn ExecutionPlan>) -> bool {
+    let parent_enforces_fetch =
+        parent.is_some_and(|p| triggers_network_coalesce(p) && p.fetch().is_some());
+    if plan.fetch().is_some()
+        && plan.output_partitioning().partition_count() <= 1
+        && !parent_enforces_fetch
+    {
+        return true;
+    }
+    let reqs = plan.input_distribution_requirements();
+    let allow_subset = !reqs.is_co_partitioned();
+    reqs.per_child_distributions()
+        .zip(plan.children())
+        .any(|(dist, child)| match dist {
+            Distribution::SinglePartition => !is_stage_broadcast_input(child.as_ref()),
+            #[allow(deprecated)]
+            Distribution::KeyPartitioned(_) | Distribution::HashPartitioned(_) => {
+                !satisfies_key_distribution_across_tasks(child.as_ref(), dist, allow_subset)
+            }
+            Distribution::UnspecifiedDistribution => false,
+        })
+}
+
 /// WARNING: every return statement in this function must funnel through
 /// [InjectNetworkBoundaryContext::plan_with_task_count]
 /// (or [InjectNetworkBoundaryContext::set_task_count] on the way through) so the returned node has
@@ -355,6 +460,9 @@ async fn _inject_network_boundaries(
         processed_children,
         ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
     )?;
+    if requires_single_task(plan.as_ref(), parent.map(Arc::as_ref)) {
+        task_count = task_count.merge(TaskCountAnnotation::exact(NonZeroUsize::MIN, 0.0))?;
+    }
     // Cap the reconciled task count by the configured max-per-stage budget.
     let max_tasks = nb_ctx.max_tasks()?;
     if let Some(min) = task_count.get_min()
@@ -409,7 +517,7 @@ async fn _inject_network_boundaries(
     // If the parent of the current node is either a `CoalescePartitionsExec` or a
     // `SortPreservingMergeExec`, a network boundary below it is necessary.
     else if let Some(parent) = parent
-        && (parent.is::<CoalescePartitionsExec>() || parent.is::<SortPreservingMergeExec>())
+        && triggers_network_coalesce(parent.as_ref())
     {
         let input_stage = LocalStage {
             query_id: nb_ctx.query_id,
@@ -500,10 +608,21 @@ mod tests {
     use crate::distributed_planner::normalize_collect_joins::normalize_collect_joins;
     use crate::test_utils::plans::{TestPlanBuilder, build_side_one_desired_task_count_handler};
     use crate::{DesiredTaskCountEvent, DesiredTaskCountEventResponse, assert_snapshot};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::catalog::memory::DataSourceExec;
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    use datafusion::common::{ScalarValue, SplitPoint};
     use datafusion::datasource::physical_plan::FileScanConfig;
+    use datafusion::execution::TaskContext;
     use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::{
+        EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr, RangePartitioning,
+    };
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+    use datafusion::physical_plan::{DisplayAs, DisplayFormatType, SendableRecordBatchStream};
+    use std::fmt;
     use std::num::NonZeroUsize;
     /* schema for the "weather" table
 
@@ -1376,6 +1495,208 @@ mod tests {
         ");
     }
 
+    #[tokio::test]
+    async fn test_single_partition_custom_node_caps_stage_to_one_task() {
+        let test_plan_builder = TestPlanBuilder::new()
+            .target_partitions(4)
+            .num_workers(4)
+            .distributed_planner(false)
+            .desired_task_count_handler(four_task_leaf_desired_task_count_handler);
+        let plan = Arc::new(
+            CustomExec::new(single_partition_leaf())
+                .with_distribution(Distribution::SinglePartition),
+        );
+        let annotated = annotate_physical_plan(test_plan_builder, plan).await;
+        assert_snapshot!(annotated, @r"
+        CustomExec: task_count=TaskCountAnnotation: soft=4.00, exact=1
+          EmptyExec: task_count=TaskCountAnnotation: soft=4.00, exact=1
+        ");
+    }
+
+    #[tokio::test]
+    async fn test_key_partitioned_unpartitioned_child_caps_stage_to_one_task() {
+        let test_plan_builder = TestPlanBuilder::new()
+            .target_partitions(4)
+            .num_workers(4)
+            .distributed_planner(false)
+            .desired_task_count_handler(four_task_leaf_desired_task_count_handler);
+        let key: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::new(Column::new("k", 0))];
+        let plan = Arc::new(
+            CustomExec::new(single_partition_leaf())
+                .with_distribution(Distribution::KeyPartitioned(key)),
+        );
+        let annotated = annotate_physical_plan(test_plan_builder, plan).await;
+        assert_snapshot!(annotated, @r"
+        CustomExec: task_count=TaskCountAnnotation: soft=4.00, exact=1
+          EmptyExec: task_count=TaskCountAnnotation: soft=4.00, exact=1
+        ");
+    }
+
+    #[tokio::test]
+    async fn test_key_partitioned_range_child_scales() {
+        let test_plan_builder = TestPlanBuilder::new()
+            .target_partitions(4)
+            .num_workers(4)
+            .distributed_planner(false)
+            .desired_task_count_handler(four_task_leaf_desired_task_count_handler);
+        let key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k", 0));
+        let range = RangePartitioning::try_new(
+            LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::clone(&key))]).unwrap(),
+            vec![SplitPoint::new(vec![ScalarValue::Int64(Some(10))])],
+        )
+        .unwrap();
+        let leaf: Arc<dyn ExecutionPlan> = Arc::new(PartitionedLeafExec::new(
+            two_column_schema(),
+            Partitioning::Range(range),
+        ));
+        let plan = Arc::new(
+            CustomExec::new(leaf).with_distribution(Distribution::KeyPartitioned(vec![key])),
+        );
+        let annotated = annotate_physical_plan(test_plan_builder, plan).await;
+        assert_snapshot!(annotated, @r"
+        CustomExec: task_count=TaskCountAnnotation: soft=4.00, exact=4
+          PartitionedLeafExec: task_count=TaskCountAnnotation: soft=4.00, exact=4
+        ");
+    }
+
+    #[tokio::test]
+    async fn test_key_partitioned_single_partition_range_child_caps_stage_to_one_task() {
+        let test_plan_builder = TestPlanBuilder::new()
+            .target_partitions(4)
+            .num_workers(4)
+            .distributed_planner(false)
+            .desired_task_count_handler(four_task_leaf_desired_task_count_handler);
+        let key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k", 0));
+        let range = RangePartitioning::try_new(
+            LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::clone(&key))]).unwrap(),
+            vec![],
+        )
+        .unwrap();
+        let leaf: Arc<dyn ExecutionPlan> = Arc::new(PartitionedLeafExec::new(
+            two_column_schema(),
+            Partitioning::Range(range),
+        ));
+        let plan = Arc::new(
+            CustomExec::new(leaf).with_distribution(Distribution::KeyPartitioned(vec![key])),
+        );
+        let annotated = annotate_physical_plan(test_plan_builder, plan).await;
+        assert_snapshot!(annotated, @r"
+        CustomExec: task_count=TaskCountAnnotation: soft=4.00, exact=1
+          PartitionedLeafExec: task_count=TaskCountAnnotation: soft=4.00, exact=1
+        ");
+    }
+
+    #[tokio::test]
+    async fn test_key_partitioned_matching_single_partition_shuffle_scales() {
+        let test_plan_builder = TestPlanBuilder::new()
+            .target_partitions(1)
+            .num_workers(4)
+            .distributed_planner(false)
+            .desired_task_count_handler(four_task_leaf_desired_task_count_handler);
+        let key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k", 0));
+        let shuffle = Arc::new(
+            RepartitionExec::try_new(
+                single_partition_leaf(),
+                Partitioning::Hash(vec![Arc::clone(&key)], 1),
+            )
+            .unwrap(),
+        );
+        let plan = Arc::new(
+            CustomExec::new(shuffle).with_distribution(Distribution::KeyPartitioned(vec![key])),
+        );
+        let annotated = annotate_physical_plan(test_plan_builder, plan).await;
+        assert_snapshot!(annotated, @r"
+        CustomExec: task_count=TaskCountAnnotation: soft=4.00, exact=4
+          NetworkShuffleExec: task_count=TaskCountAnnotation: soft=4.00, exact=4
+            RepartitionExec(Hash): task_count=TaskCountAnnotation: soft=4.00, exact=4
+              EmptyExec: task_count=TaskCountAnnotation: soft=4.00, exact=4
+        ");
+    }
+
+    #[tokio::test]
+    async fn test_key_partitioned_mismatched_single_partition_shuffle_caps_stage_to_one_task() {
+        let test_plan_builder = TestPlanBuilder::new()
+            .target_partitions(1)
+            .num_workers(4)
+            .distributed_planner(false)
+            .desired_task_count_handler(four_task_leaf_desired_task_count_handler);
+        let shuffle_key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k", 0));
+        let required_key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("v", 1));
+        let shuffle = Arc::new(
+            RepartitionExec::try_new(
+                single_partition_leaf(),
+                Partitioning::Hash(vec![shuffle_key], 1),
+            )
+            .unwrap(),
+        );
+        let plan = Arc::new(
+            CustomExec::new(shuffle)
+                .with_distribution(Distribution::KeyPartitioned(vec![required_key])),
+        );
+        let annotated = annotate_physical_plan(test_plan_builder, plan).await;
+        assert_snapshot!(annotated, @r"
+        CustomExec: task_count=TaskCountAnnotation: soft=4.00, exact=1
+          NetworkShuffleExec: task_count=TaskCountAnnotation: soft=4.00, exact=1
+            RepartitionExec(Hash): task_count=TaskCountAnnotation: soft=4.00, exact=4
+              EmptyExec: task_count=TaskCountAnnotation: soft=4.00, exact=4
+        ");
+    }
+
+    #[tokio::test]
+    async fn test_key_partitioned_unshuffled_single_partition_hash_leaf_caps_stage_to_one_task() {
+        let test_plan_builder = TestPlanBuilder::new()
+            .target_partitions(1)
+            .num_workers(4)
+            .distributed_planner(false)
+            .desired_task_count_handler(four_task_leaf_desired_task_count_handler);
+        let key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k", 0));
+        let leaf: Arc<dyn ExecutionPlan> = Arc::new(PartitionedLeafExec::new(
+            two_column_schema(),
+            Partitioning::Hash(vec![Arc::clone(&key)], 1),
+        ));
+        let plan = Arc::new(
+            CustomExec::new(leaf).with_distribution(Distribution::KeyPartitioned(vec![key])),
+        );
+        let annotated = annotate_physical_plan(test_plan_builder, plan).await;
+        assert_snapshot!(annotated, @r"
+        CustomExec: task_count=TaskCountAnnotation: soft=4.00, exact=1
+          PartitionedLeafExec: task_count=TaskCountAnnotation: soft=4.00, exact=1
+        ");
+    }
+
+    #[tokio::test]
+    async fn test_absorbed_fetch_on_single_partition_caps_stage_to_one_task() {
+        let test_plan_builder = TestPlanBuilder::new()
+            .target_partitions(4)
+            .num_workers(4)
+            .distributed_planner(false)
+            .desired_task_count_handler(four_task_leaf_desired_task_count_handler);
+        let plan = Arc::new(CustomExec::new(single_partition_leaf()).with_fetch(5));
+        let annotated = annotate_physical_plan(test_plan_builder, plan).await;
+        assert_snapshot!(annotated, @r"
+        CustomExec: task_count=TaskCountAnnotation: soft=4.00, exact=1
+          EmptyExec: task_count=TaskCountAnnotation: soft=4.00, exact=1
+        ");
+    }
+
+    #[tokio::test]
+    async fn test_fetch_under_fetch_bearing_coalesce_scales_child_stage() {
+        let test_plan_builder = TestPlanBuilder::new()
+            .target_partitions(4)
+            .num_workers(4)
+            .distributed_planner(false)
+            .desired_task_count_handler(four_task_leaf_desired_task_count_handler);
+        let inner = Arc::new(CustomExec::new(single_partition_leaf()).with_fetch(5));
+        let plan = Arc::new(CoalescePartitionsExec::new(inner).with_fetch(Some(5)));
+        let annotated = annotate_physical_plan(test_plan_builder, plan).await;
+        assert_snapshot!(annotated, @r"
+        CoalescePartitionsExec: task_count=TaskCountAnnotation: soft=4.00, exact=1
+          NetworkCoalesceExec: task_count=TaskCountAnnotation: soft=4.00, exact=1
+            CustomExec: task_count=TaskCountAnnotation: soft=4.00, exact=4
+              EmptyExec: task_count=TaskCountAnnotation: soft=4.00, exact=4
+        ");
+    }
+
     fn repartition_max_one_desired_task_count_handler(
         ev: DesiredTaskCountEvent,
     ) -> Option<Result<DesiredTaskCountEventResponse>> {
@@ -1401,6 +1722,15 @@ mod tests {
             .then(|| Ok(DesiredTaskCountEventResponse::soft(0.0)))
     }
 
+    fn four_task_leaf_desired_task_count_handler(
+        ev: DesiredTaskCountEvent,
+    ) -> Option<Result<DesiredTaskCountEventResponse>> {
+        ev.plan
+            .children()
+            .is_empty()
+            .then(|| Ok(DesiredTaskCountEventResponse::soft(4.0)))
+    }
+
     fn broadcast_build_coalesce_max_desired_task_count_handler(
         ev: DesiredTaskCountEvent,
     ) -> Option<Result<DesiredTaskCountEventResponse>> {
@@ -1422,10 +1752,23 @@ mod tests {
             .expect("failed to insert broadcasts");
         let plan = insert_children_isolator_unions(plan, session_config.options())
             .expect("failed to insert children isolator unions");
+        annotate_plan(&session_config, plan).await
+    }
+
+    async fn annotate_physical_plan(
+        test_plan_builder: TestPlanBuilder,
+        plan: Arc<dyn ExecutionPlan>,
+    ) -> String {
+        let test_plan = test_plan_builder.build().await;
+        let session_config = test_plan.get_ctx().copied_config();
+        annotate_plan(&session_config, plan).await
+    }
+
+    async fn annotate_plan(session_config: &SessionConfig, plan: Arc<dyn ExecutionPlan>) -> String {
         let network_boundaries_ctx = InjectNetworkBoundaryContext {
-            cfg: &session_config,
+            cfg: session_config,
             d_cfg: DistributedConfig::from_config_options(session_config.options()).unwrap(),
-            worker_resolver: WorkerResolverExtension::from_session_config(&session_config),
+            worker_resolver: WorkerResolverExtension::from_session_config(session_config),
             task_counts: &Mutex::new(HashMap::new()),
             query_id: Uuid::new_v4(),
             stage_id: &AtomicUsize::new(1),
@@ -1473,5 +1816,159 @@ mod tests {
             result += &debug_annotated(child, indent + 1, ctx);
         }
         result
+    }
+
+    fn two_column_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]))
+    }
+
+    fn single_partition_leaf() -> Arc<dyn ExecutionPlan> {
+        Arc::new(EmptyExec::new(two_column_schema()))
+    }
+
+    #[derive(Debug)]
+    struct PartitionedLeafExec {
+        props: Arc<PlanProperties>,
+    }
+
+    impl PartitionedLeafExec {
+        fn new(schema: Arc<Schema>, partitioning: Partitioning) -> Self {
+            Self {
+                props: Arc::new(PlanProperties::new(
+                    EquivalenceProperties::new(schema),
+                    partitioning,
+                    EmissionType::Incremental,
+                    Boundedness::Bounded,
+                )),
+            }
+        }
+    }
+
+    impl DisplayAs for PartitionedLeafExec {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("PartitionedLeafExec")
+        }
+    }
+
+    impl ExecutionPlan for PartitionedLeafExec {
+        fn name(&self) -> &str {
+            "PartitionedLeafExec"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.props
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            unimplemented!()
+        }
+    }
+
+    #[derive(Debug)]
+    struct CustomExec {
+        input: Arc<dyn ExecutionPlan>,
+        required: Distribution,
+        fetch: Option<usize>,
+        props: Arc<PlanProperties>,
+    }
+
+    impl CustomExec {
+        fn new(input: Arc<dyn ExecutionPlan>) -> Self {
+            let props = Arc::clone(input.properties());
+            Self {
+                input,
+                required: Distribution::UnspecifiedDistribution,
+                fetch: None,
+                props,
+            }
+        }
+
+        fn with_distribution(mut self, required: Distribution) -> Self {
+            self.required = required;
+            self
+        }
+
+        fn with_fetch(mut self, fetch: usize) -> Self {
+            self.fetch = Some(fetch);
+            self
+        }
+    }
+
+    impl DisplayAs for CustomExec {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("CustomExec")
+        }
+    }
+
+    impl ExecutionPlan for CustomExec {
+        fn name(&self) -> &str {
+            "CustomExec"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.props
+        }
+
+        fn required_input_distribution(&self) -> Vec<Distribution> {
+            vec![self.required.clone()]
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![&self.input]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            let mut next =
+                Self::new(Arc::clone(&children[0])).with_distribution(self.required.clone());
+            next.fetch = self.fetch;
+            Ok(Arc::new(next))
+        }
+
+        fn fetch(&self) -> Option<usize> {
+            self.fetch
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            unimplemented!()
+        }
     }
 }
