@@ -28,7 +28,7 @@ pub struct PendingNetworkBoundaryExec {
     plan: Arc<dyn ExecutionPlan>,
 
     result: Shared<BoxFuture<'static, SharedResult<NetworkBoundaryBuilderResult>>>,
-    _task: Option<Arc<SpawnedTask<()>>>,
+    _task: Option<SpawnedTask<()>>,
 }
 
 pub(crate) struct PendingNetworkBoundaryContext {
@@ -81,10 +81,10 @@ impl PendingNetworkBoundaryExec {
                 }
                 .boxed()
                 .shared(),
-                _task: Some(Arc::new(SpawnedTask::spawn(async move {
+                _task: Some(SpawnedTask::spawn(async move {
                     let nb_result = future.await;
                     let _ = tx.send(nb_result.map_err(Arc::new));
-                }))),
+                })),
             }
         }
     }
