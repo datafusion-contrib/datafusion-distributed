@@ -522,7 +522,7 @@ impl DynamicFilterRegistry {
         {
             apply_dynamic_filter_update(
                 local_consumer,
-                &MaybeEncoded::Encoded(expression.clone()),
+                expression,
                 producer_schema.as_ref(),
                 task_ctx,
             )?;
@@ -662,6 +662,7 @@ mod tests {
             .physical_plan(r#"SELECT MIN("MinTemp") FROM weather WHERE "RainToday" = 'Yes'"#)
             .await;
         let query_id = Uuid::new_v4();
+        let task_ctx = SessionContext::new().task_ctx();
         let registry =
             DynamicFilterRegistry::new(&ExecutionPlanMetricsSet::new(), CancellationToken::new());
 
@@ -676,9 +677,9 @@ mod tests {
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
-        registry.seal_stage(1)?;
+        registry.seal_stage(1, &task_ctx)?;
         let (tx, mut consumer_rx) = tokio::sync::mpsc::unbounded_channel();
-        registry.register_sender(consumer_task, tx)?;
+        registry.register_sender(consumer_task, tx, &task_ctx)?;
 
         let producer_task = TaskKey {
             query_id,
@@ -706,7 +707,7 @@ mod tests {
                 expression_id: producer.id,
                 expression: MaybeEncoded::Decoded(Arc::clone(&produced)),
             },
-            &SessionContext::new().task_ctx(),
+            &task_ctx,
         )?;
 
         let Ok(CoordinatorToWorkerMsg::ApplyDynamicFilter(update)) = consumer_rx.try_recv() else {
@@ -714,7 +715,7 @@ mod tests {
         };
         assert!(matches!(update.expression, MaybeEncoded::Encoded(_)));
 
-        registry.seal_stage(2)?;
+        registry.seal_stage(2, &task_ctx)?;
 
         let Ok(CoordinatorToWorkerMsg::ApplyDynamicFilter(update)) = consumer_rx.try_recv() else {
             return internal_err!("expected a decoded update after stage 2 is sealed");
