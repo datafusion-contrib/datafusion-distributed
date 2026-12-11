@@ -267,3 +267,8 @@ the runtime `Statistics` exposed by the network boundary to the stage above. If
 every sampled partition has reached end-of-stream, the sample is treated as
 100% complete. If the driver leaves do not provide a row-count estimate, AQE
 falls back to a default completion estimate.
+
+When every partition of the stage reported after reaching end-of-stream, the
+samplers hold the stage's whole output, so its row count and byte sizes are
+marked `Exact` instead of `Inexact`. That needs every partition to report, as
+it does with `dynamic_bytes_ready_sample_percentage` set to `1.0`.

@@ -210,8 +210,10 @@ fn multiply_stats(stats: &Statistics, f: f32) -> Statistics {
 
 fn multiply_precision(p: Precision<usize>, f: f32) -> Precision<usize> {
     match p {
-        Precision::Exact(v) => Precision::Exact((v as f32 * f) as usize),
-        Precision::Inexact(v) => Precision::Inexact((v as f32 * f) as usize),
+        // Every partition of an empty stage is empty, but any other even share of an exact total
+        // only estimates what one partition holds.
+        Precision::Exact(0) => Precision::Exact(0),
+        Precision::Exact(v) | Precision::Inexact(v) => Precision::Inexact((v as f32 * f) as usize),
         Precision::Absent => Precision::Absent,
     }
 }
@@ -1099,6 +1101,17 @@ mod tests {
         let hashed: Arc<dyn ExecutionPlan> =
             Arc::new(RepartitionExec::try_new(mock, Partitioning::Hash(vec![expr], 8)).unwrap());
         assert_eq!(format_tasks_for_stage(3, &hashed), "tasks=3, partitions=8");
+    }
+
+    #[test]
+    fn partition_share_of_an_exact_total_is_estimated_unless_the_stage_is_empty() {
+        let total = |rows| Statistics::new_unknown(&single_column_schema()).with_num_rows(rows);
+        // 4 partitions hold 60 rows between them, but not necessarily 15 each.
+        let share = multiply_stats(&total(Precision::Exact(60)), 0.25);
+        assert_eq!(share.num_rows, Precision::Inexact(15));
+        // Every partition of an empty stage is empty.
+        let share = multiply_stats(&total(Precision::Exact(0)), 0.25);
+        assert_eq!(share.num_rows, Precision::Exact(0));
     }
 
     #[test]
