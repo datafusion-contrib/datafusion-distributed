@@ -1,10 +1,10 @@
 use crate::{
     DesiredTaskCountEvent, DesiredTaskCountEventResponse, DistributedTaskContext,
-    DistributedWorkUnitFeedContext, ScaleUpLeafNodeEvent, ScaleUpLeafNodeEventResponse,
-    WorkUnitFeed, WorkUnitFeedProto, WorkUnitFeedProvider,
+    ScaleUpLeafNodeEvent, ScaleUpLeafNodeEventResponse, WorkUnitFeed, WorkUnitFeedProto,
+    WorkUnitFeedProvider,
 };
 use async_trait::async_trait;
-use datafusion::arrow::array::{Array, AsArray, Int64Array, StringArray};
+use datafusion::arrow::array::{Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::{Session, TableFunctionImpl};
@@ -43,10 +43,6 @@ use std::time::Duration;
 pub struct RowGeneratorWorkUnit {
     #[prost(uint64, tag = "1")]
     n_rows: u64,
-    #[prost(bool, tag = "2")]
-    filtered: bool,
-    #[prost(string, repeated, tag = "3")]
-    letters: Vec<String>,
 }
 
 /// A scripted operation that the [`RowGeneratorFeedProvider`] performs on the
@@ -60,8 +56,7 @@ pub struct RowGeneratorWorkUnit {
 /// - `wait(MS)` — sleep for MS milliseconds before the next op.
 /// - `err(MSG)` — yield a [`DataFusionError::Execution`] with the given
 ///   message and terminate the stream.
-/// - `wait_df(MS)` — wait up to MS milliseconds for pushed-down dynamic filters to complete,
-///   then prune subsequent `rows(N)` outputs using those filters on the coordinator.
+/// - `wait_df(MS)` — wait up to MS milliseconds for pushed-down dynamic filters to complete.
 #[derive(Debug, Clone)]
 pub enum WorkUnitOp {
     Rows(u64),
@@ -127,9 +122,6 @@ fn parse_op(s: &str) -> Result<WorkUnitOp> {
 pub struct RowGeneratorFeedProvider {
     per_partition_ops: Vec<Vec<WorkUnitOp>>,
     task_count: usize,
-    tag: String,
-    projection: Option<Vec<usize>>,
-    schema: SchemaRef,
     dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -139,22 +131,9 @@ impl RowGeneratorFeedProvider {
         Self {
             per_partition_ops,
             task_count,
-            tag: String::new(),
-            projection: None,
-            schema: row_generator_schema(),
             dynamic_filters: vec![],
             metrics: ExecutionPlanMetricsSet::new(),
         }
-    }
-
-    fn with_output(mut self, tag: String, projection: Option<Vec<usize>>) -> Self {
-        self.schema = match &projection {
-            Some(indices) => Arc::new(row_generator_schema().project(indices).unwrap()),
-            None => row_generator_schema(),
-        };
-        self.tag = tag;
-        self.projection = projection;
-        self
     }
 
     fn has_wait_dynamic_filter(&self) -> bool {
@@ -168,14 +147,7 @@ impl RowGeneratorFeedProvider {
 struct FeedStreamState {
     iter: std::vec::IntoIter<WorkUnitOp>,
     counter: Count,
-    pruned_rows: Option<Count>,
-    tag: String,
-    task_index: i64,
-    partition_idx: i64,
-    projection: Option<Vec<usize>>,
-    schema: SchemaRef,
     dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
-    filter_rows: bool,
     done: bool,
 }
 
@@ -185,19 +157,10 @@ impl WorkUnitFeedProvider for RowGeneratorFeedProvider {
     fn feed(
         &self,
         partition: usize,
-        ctx: Arc<TaskContext>,
+        _ctx: Arc<TaskContext>,
     ) -> Result<BoxStream<'static, Result<Self::WorkUnit>>> {
         let counter: Count =
             MetricBuilder::new(&self.metrics).counter("work_units_sent", partition);
-        let pruned_rows = self.has_wait_dynamic_filter().then(|| {
-            MetricBuilder::new(&self.metrics).counter("rows_pruned_by_dynamic_filter", partition)
-        });
-        let fan_out_tasks = DistributedWorkUnitFeedContext::from_ctx(&ctx)
-            .fan_out_tasks
-            .max(1);
-        let partitions_per_task = (self.per_partition_ops.len() / fan_out_tasks).max(1);
-        let task_index = (partition / partitions_per_task) as i64;
-        let partition_idx = (partition % partitions_per_task) as i64;
         let ops = self
             .per_partition_ops
             .get(partition)
@@ -206,14 +169,7 @@ impl WorkUnitFeedProvider for RowGeneratorFeedProvider {
         let state = FeedStreamState {
             iter: ops.into_iter(),
             counter,
-            pruned_rows,
-            tag: self.tag.clone(),
-            task_index,
-            partition_idx,
-            projection: self.projection.clone(),
-            schema: Arc::clone(&self.schema),
             dynamic_filters: self.dynamic_filters.clone(),
-            filter_rows: false,
             done: false,
         };
         let stream = futures::stream::unfold(state, |mut state| async move {
@@ -224,42 +180,8 @@ impl WorkUnitFeedProvider for RowGeneratorFeedProvider {
                 let op = state.iter.next()?;
                 match op {
                     WorkUnitOp::Rows(n) => {
-                        if state.filter_rows {
-                            let candidate_letters: Vec<&str> =
-                                (0..n as usize).map(|idx| ABC[idx % ABC.len()]).collect();
-                            let filtered_letters = match filter_letters_by_dynamic_filters(
-                                &state.tag,
-                                state.task_index,
-                                state.partition_idx,
-                                &candidate_letters,
-                                state.projection.as_deref(),
-                                &state.schema,
-                                &state.dynamic_filters,
-                            ) {
-                                Ok(letters) => letters,
-                                Err(err) => {
-                                    state.done = true;
-                                    return Some((Err(err), state));
-                                }
-                            };
-                            if let Some(pruned_rows) = &state.pruned_rows {
-                                pruned_rows.add(candidate_letters.len() - filtered_letters.len());
-                            }
-                            state.counter.add(1);
-                            let work_unit = RowGeneratorWorkUnit {
-                                n_rows: filtered_letters.len() as u64,
-                                filtered: true,
-                                letters: filtered_letters,
-                            };
-                            return Some((Ok(work_unit), state));
-                        }
                         state.counter.add(1);
-                        let work_unit = RowGeneratorWorkUnit {
-                            n_rows: n,
-                            filtered: false,
-                            letters: vec![],
-                        };
-                        return Some((Ok(work_unit), state));
+                        return Some((Ok(RowGeneratorWorkUnit { n_rows: n }), state));
                     }
                     WorkUnitOp::Wait(d) => {
                         tokio::time::sleep(d).await;
@@ -297,7 +219,6 @@ impl WorkUnitFeedProvider for RowGeneratorFeedProvider {
                                 ));
                             }
                         }
-                        state.filter_rows = true;
                         continue;
                     }
                 }
@@ -305,64 +226,6 @@ impl WorkUnitFeedProvider for RowGeneratorFeedProvider {
         });
         Ok(stream.boxed())
     }
-}
-
-fn filter_letters_by_dynamic_filters(
-    tag: &str,
-    task_index: i64,
-    partition_idx: i64,
-    candidate_letters: &[&str],
-    projection: Option<&[usize]>,
-    schema: &SchemaRef,
-    dynamic_filters: &[Arc<dyn PhysicalExpr>],
-) -> Result<Vec<String>> {
-    let batch = build_row_generator_batch(
-        tag,
-        task_index,
-        partition_idx,
-        candidate_letters,
-        projection,
-        schema,
-    )?;
-    let mut keep = vec![true; candidate_letters.len()];
-    for expr in dynamic_filters {
-        let evaluated = expr.evaluate(&batch)?.into_array(candidate_letters.len())?;
-        let mask = evaluated.as_boolean();
-        for (idx, keep_slot) in keep.iter_mut().enumerate() {
-            *keep_slot &= !mask.is_null(idx) && mask.value(idx);
-        }
-    }
-    Ok(candidate_letters
-        .iter()
-        .zip(keep)
-        .filter(|(_, matched)| *matched)
-        .map(|(letter, _)| (*letter).to_string())
-        .collect())
-}
-
-fn build_row_generator_batch(
-    tag: &str,
-    task_index: i64,
-    partition_idx: i64,
-    letters: &[&str],
-    projection: Option<&[usize]>,
-    schema: &SchemaRef,
-) -> Result<RecordBatch> {
-    let n_rows = letters.len();
-    let all_columns: Vec<Arc<dyn Array>> = vec![
-        Arc::new(StringArray::from(vec![tag; n_rows])),
-        Arc::new(Int64Array::from(vec![task_index; n_rows])),
-        Arc::new(Int64Array::from(vec![partition_idx; n_rows])),
-        Arc::new(StringArray::from(letters.to_vec())),
-    ];
-    let columns = match projection {
-        Some(indices) => indices
-            .iter()
-            .map(|&idx| Arc::clone(&all_columns[idx]))
-            .collect(),
-        None => all_columns,
-    };
-    Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
 
 /// Leaf execution plan that holds a [`WorkUnitFeed`] directly. During execution, it pulls
@@ -505,10 +368,10 @@ impl TableProvider for TestWorkUnitFeedTableProvider {
             })
             .sum();
         Ok(Arc::new(RowGeneratorExec::new(
-            WorkUnitFeed::new(
-                RowGeneratorFeedProvider::new(self.task_count, self.partition_ops.clone())
-                    .with_output(self.tag.clone(), projection.map(<[usize]>::to_vec)),
-            ),
+            WorkUnitFeed::new(RowGeneratorFeedProvider::new(
+                self.task_count,
+                self.partition_ops.clone(),
+            )),
             self.tag.clone(),
             self.partition_ops.len(),
             projection.map(<[usize]>::to_vec),
@@ -601,43 +464,41 @@ impl ExecutionPlan for RowGeneratorExec {
         child_pushdown_result: ChildPushdownResult,
         _config: &ConfigOptions,
     ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
-        let Some(provider) = self.feed.inner() else {
-            return Ok(FilterPushdownPropagation::if_all(child_pushdown_result));
-        };
-        if !provider.has_wait_dynamic_filter() {
+        if !self
+            .feed
+            .inner()
+            .is_some_and(RowGeneratorFeedProvider::has_wait_dynamic_filter)
+        {
             return Ok(FilterPushdownPropagation::if_all(child_pushdown_result));
         }
-        let mut pushed_down = Vec::with_capacity(child_pushdown_result.parent_filters.len());
-        let mut accepted = vec![];
-        for parent_filter in child_pushdown_result.parent_filters {
-            if parent_filter
-                .filter
-                .downcast_ref::<DynamicFilterPhysicalExpr>()
-                .is_some()
-            {
-                accepted.push(parent_filter.filter);
-                pushed_down.push(PushedDown::Yes);
-            } else {
-                pushed_down.push(PushedDown::No);
-            }
-        }
-        let updated_node = if accepted.is_empty() {
-            None
-        } else {
-            let mut new_self = self.clone();
-            let existing = &mut new_self.feed.try_inner_mut()?.dynamic_filters;
-            for filter in accepted {
-                if !existing
-                    .iter()
-                    .any(|current| current.expression_id() == filter.expression_id())
+        let mut new_self = self.clone();
+        let existing = &mut new_self.feed.try_inner_mut()?.dynamic_filters;
+        let initial_len = existing.len();
+        let filters = child_pushdown_result
+            .parent_filters
+            .into_iter()
+            .map(|parent| {
+                if parent
+                    .filter
+                    .downcast_ref::<DynamicFilterPhysicalExpr>()
+                    .is_some()
                 {
-                    existing.push(filter);
+                    if !existing
+                        .iter()
+                        .any(|cur| cur.expression_id() == parent.filter.expression_id())
+                    {
+                        existing.push(parent.filter);
+                    }
+                    PushedDown::Yes
+                } else {
+                    PushedDown::No
                 }
-            }
-            Some(Arc::new(new_self) as Arc<dyn ExecutionPlan>)
-        };
+            })
+            .collect();
+        let updated_node =
+            (existing.len() > initial_len).then(|| Arc::new(new_self) as Arc<dyn ExecutionPlan>);
         Ok(FilterPushdownPropagation {
-            filters: pushed_down,
+            filters,
             updated_node,
         })
     }
@@ -665,21 +526,25 @@ impl ExecutionPlan for RowGeneratorExec {
 
         let stream = work_unit_feed.map(move |msg_result| {
             let msg = msg_result?;
-            let letters: Vec<&str> = if msg.filtered {
-                msg.letters.iter().map(String::as_str).collect()
-            } else {
-                (0..msg.n_rows as usize)
-                    .map(|idx| ABC[idx % ABC.len()])
-                    .collect()
+            let n_rows = msg.n_rows as usize;
+            // Build all columns, then select only the projected ones.
+            let all_columns: Vec<Arc<dyn datafusion::arrow::array::Array>> = vec![
+                Arc::new(StringArray::from(vec![tag.as_str(); n_rows])),
+                Arc::new(Int64Array::from(vec![task_index; n_rows])),
+                Arc::new(Int64Array::from(vec![partition_idx; n_rows])),
+                Arc::new(StringArray::from(
+                    (0..n_rows).map(|i| ABC[i % ABC.len()]).collect::<Vec<_>>(),
+                )),
+            ];
+            let columns = match &projection {
+                Some(indices) => indices
+                    .iter()
+                    .map(|&i| Arc::clone(&all_columns[i]))
+                    .collect(),
+                None => all_columns,
             };
-            build_row_generator_batch(
-                &tag,
-                task_index,
-                partition_idx,
-                &letters,
-                projection.as_deref(),
-                &schema,
-            )
+            let batch = RecordBatch::try_new(Arc::clone(&schema), columns)?;
+            Ok(batch)
         });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(

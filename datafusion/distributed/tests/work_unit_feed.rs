@@ -1,8 +1,12 @@
 #[cfg(all(feature = "integration", test))]
 mod tests {
+    use datafusion::arrow::array::{AsArray, StringArray};
+    use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::arrow::util::pretty::pretty_format_batches;
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::error::DataFusionError;
     use datafusion::execution::SessionState;
+    use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
     use datafusion::physical_plan::execute_stream;
     use datafusion_distributed::test_utils::localhost::start_localhost_context;
     use datafusion_distributed::test_utils::metrics::node_metrics;
@@ -908,9 +912,31 @@ mod tests {
             .await?;
         let results = pretty_format_batches(&batches)?.to_string();
 
-        let pruned_rows =
-            node_metrics::<RowGeneratorExec>(&plan, "rows_pruned_by_dynamic_filter", 1);
-        assert_eq!(pruned_rows, 6);
+        let mut observed_filters = vec![];
+        plan.apply(|node| {
+            if node.downcast_ref::<RowGeneratorExec>().is_some() {
+                node.apply_expressions(&mut |expr| {
+                    if let Some(dynamic_filter) = expr.downcast_ref::<DynamicFilterPhysicalExpr>() {
+                        assert!(dynamic_filter.is_complete());
+                        let sample = RecordBatch::try_new(
+                            node.schema(),
+                            vec![
+                                Arc::new(StringArray::from(vec!["probe", "probe", "probe"])),
+                                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+                            ],
+                        )?;
+                        let evaluated =
+                            dynamic_filter.current()?.evaluate(&sample)?.into_array(3)?;
+                        let matched: Vec<bool> =
+                            evaluated.as_boolean().iter().map(Option::unwrap).collect();
+                        observed_filters.push(matched);
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(observed_filters, vec![vec![true, true, false]]);
 
         let updates_received =
             node_metrics::<DistributedExec>(&plan, "dynamic_filter_updates_received", 0);
