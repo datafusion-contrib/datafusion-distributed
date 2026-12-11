@@ -3,12 +3,14 @@ use crate::common::{TreeNodeExt, now_ns, task_ctx_with_extension};
 use crate::config_extension_ext::get_config_extension_propagation_headers;
 use crate::coordinator::DynamicFilterRegistry;
 use crate::coordinator::Store;
+use crate::coordinator::dynamic_filter_registry::HEAD_TASK_KEY;
 use crate::coordinator::latency_metric::LatencyMetric;
 use crate::coordinator::spawner::Spawner;
 use crate::dynamic_filtering::{
     discover_dynamic_filter_consumers, is_local_dynamic_filtering_enabled,
     is_remote_dynamic_filtering_enabled,
     maybe_roundtrip_plan_to_sever_in_memory_dynamic_filter_relationships,
+    produced_dynamic_filter_streams,
 };
 use crate::events::{RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandlers};
 use crate::execution_plans::{ChildrenIsolatorUnionExec, DistributedLeafExec, SamplerExec};
@@ -116,6 +118,41 @@ impl QueryCoordinator {
     /// Returns the [SessionConfig] for the current query.
     pub(super) fn session_config(&self) -> &SessionConfig {
         self.task_ctx.session_config()
+    }
+
+    /// Registers head-stage dynamic-filter producers and spawns coordinator-local watchers that
+    /// forward their updates into [`DynamicFilterRegistry`] for remote worker consumers.
+    pub(super) fn start_head_stage_dynamic_filters(
+        &self,
+        head_stage: &Arc<dyn ExecutionPlan>,
+    ) -> Result<()> {
+        if !is_remote_dynamic_filtering_enabled(self.task_ctx.session_config())? {
+            return Ok(());
+        }
+        let remote_producer_ids = self
+            .dynamic_filter_registry
+            .register_head_stage(head_stage)?;
+        if remote_producer_ids.is_empty() {
+            return Ok(());
+        }
+        let mut updates = produced_dynamic_filter_streams(
+            head_stage,
+            &remote_producer_ids,
+            self.spawner.query_finished(),
+        )?;
+        let dynamic_filter_registry = Arc::clone(&self.dynamic_filter_registry);
+        let task_ctx = Arc::clone(&self.task_ctx);
+        self.spawner.spawn(async move {
+            while let Some(filter) = updates.next().await {
+                dynamic_filter_registry.record_dynamic_filter_update(
+                    HEAD_TASK_KEY,
+                    filter,
+                    &task_ctx,
+                )?;
+            }
+            Ok(())
+        });
+        Ok(())
     }
 }
 

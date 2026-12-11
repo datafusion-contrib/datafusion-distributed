@@ -265,6 +265,7 @@ impl ExecutionPlan for DistributedExec {
             prepared_plan.set(prepared).map_err(|_| {
                 internal_datafusion_err!("DistributedExec was already prepared for execution")
             })?;
+            query_coordinator.start_head_stage_dynamic_filters(&head_stage)?;
             let mut stream = head_stage.execute(partition, context)?;
             // Send a failure through the channel too, behind the batches already
             // waiting there. Returned from this task instead, it could reach the
