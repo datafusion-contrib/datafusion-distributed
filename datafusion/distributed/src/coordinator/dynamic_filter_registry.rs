@@ -1,4 +1,7 @@
-use crate::dynamic_filtering::{discover_dynamic_filter_consumers, dynamic_filter_producer_schema};
+use crate::dynamic_filtering::{
+    DiscoveredDynamicFilter, apply_dynamic_filter_update, discover_dynamic_filter_consumers,
+    dynamic_filter_producer_schema,
+};
 use crate::{
     ApplyDynamicFilter, CoordinatorToWorkerMsg, MaybeEncoded, ProducedDynamicFilter, TaskKey,
 };
@@ -47,6 +50,15 @@ pub(super) struct PlannedDynamicFilter {
     /// Registered producers and their latest accepted snapshots, if any.
     pub(super) producers: HashMap<TaskKey, Option<PhysicalDynamicFilterNode>>,
     pub(super) consumer_tasks: HashSet<TaskKey>,
+    /// Coordinator-side consumer (such as a [`crate::WorkUnitFeed`] provider) that executes on
+    /// the coordinator instead of on a worker task. This consumer may have remote (worker) or
+    /// local (head-stage) producers. Note that this does not track head-stage consumers, which
+    /// automatically receive updates from head-stage producers via shared memory. All coordinator
+    /// consumers for the same expression ID share the same underlying filter state, so updating
+    /// one updates all of them.
+    local_consumer: Option<Arc<DynamicFilterPhysicalExpr>>,
+    /// Whether the latest [`Self::merged`] snapshot has been applied to [`Self::local_consumer`].
+    local_delivered: bool,
 
     /// Populated upon task registration when a producer is found.
     ///
@@ -101,11 +113,35 @@ impl DynamicFilterRegistry {
         self.dynamic_filter_updates_received.add(1);
     }
 
+    /// Registers coordinator-side dynamic-filter consumers (such as [`crate::WorkUnitFeed`]
+    /// providers) so remote producer updates are merged and applied to them in-process.
+    pub(crate) fn register_local_consumers(
+        &self,
+        consumers: Vec<DiscoveredDynamicFilter>,
+        task_ctx: &TaskContext,
+    ) -> Result<()> {
+        let mut state = self.state.lock().expect("dynamic filter registry poisoned");
+        let mut ids = Vec::with_capacity(consumers.len());
+        for consumer in consumers {
+            let filter = state.filters.entry(consumer.id).or_default();
+            if filter.local_consumer.is_none() {
+                filter.local_consumer = Some(consumer.expression);
+                filter.local_delivered = false;
+                ids.push(consumer.id);
+            }
+        }
+        for id in ids {
+            self.dispatch(&mut state, id, task_ctx)?;
+        }
+        Ok(())
+    }
+
     /// Registers a task's dynamic filters and returns the producer IDs to stream to the coordinator.
     ///
     /// Input stages are registered before their consumers' stages in both planning modes, so
     /// remote filter consumers below this task have already been registered. Consumers in the
-    /// same stage receive task-local updates and do not require coordinator delivery.
+    /// same stage receive task-local updates and do not require coordinator delivery unless a
+    /// coordinator-side consumer (such as a [`crate::WorkUnitFeed`]) also depends on the filter.
     pub(crate) fn register_task(
         &self,
         task_specialized_plan: &Arc<dyn ExecutionPlan>,
@@ -180,10 +216,11 @@ impl DynamicFilterRegistry {
                 None => merge_mode,
             });
             filter.producers.entry(task_key).or_insert(None);
-            if filter
-                .consumer_tasks
-                .iter()
-                .any(|consumer| consumer.stage_id != task_key.stage_id)
+            if filter.local_consumer.is_some()
+                || filter
+                    .consumer_tasks
+                    .iter()
+                    .any(|consumer| consumer.stage_id != task_key.stage_id)
             {
                 remote_producer_ids.push(id);
             }
@@ -205,25 +242,26 @@ impl DynamicFilterRegistry {
         &self,
         task_key: TaskKey,
         sender: UnboundedSender<CoordinatorToWorkerMsg>,
+        task_ctx: &TaskContext,
     ) -> Result<()> {
         let mut state = self.state.lock().expect("dynamic filter registry poisoned");
         state.task_senders.insert(task_key, sender);
         state.delivered.retain(|(_, task)| *task != task_key);
         let ids = state.filters.keys().copied().collect::<Vec<_>>();
         for id in ids {
-            self.dispatch(&mut state, id)?;
+            self.dispatch(&mut state, id, task_ctx)?;
         }
         Ok(())
     }
 
     /// Mark that a stage has registered all of its tasks.
-    pub(crate) fn seal_stage(&self, stage_id: usize) -> Result<()> {
+    pub(crate) fn seal_stage(&self, stage_id: usize, task_ctx: &TaskContext) -> Result<()> {
         let mut state = self.state.lock().expect("dynamic filter registry poisoned");
         state.sealed_stages.insert(stage_id);
         let ids = state.filters.keys().copied().collect::<Vec<_>>();
         for id in ids {
             if Self::merge(&mut state, id) {
-                self.dispatch(&mut state, id)?;
+                self.dispatch(&mut state, id, task_ctx)?;
             }
         }
         Ok(())
@@ -281,7 +319,7 @@ impl DynamicFilterRegistry {
         }
         *previous = Some(*dynamic_filter);
         if Self::merge(&mut state, report.expression_id) {
-            self.dispatch(&mut state, report.expression_id)?;
+            self.dispatch(&mut state, report.expression_id, task_ctx)?;
         }
         Ok(())
     }
@@ -348,6 +386,7 @@ impl DynamicFilterRegistry {
             .encode_to_vec(),
         );
         filter.merged = Some(merged);
+        filter.local_delivered = false;
         state
             .delivered
             .retain(|(expression_id, _)| *expression_id != id);
@@ -356,11 +395,16 @@ impl DynamicFilterRegistry {
 
     // Merge and enqueue under the same lock so successive snapshots cannot overtake each other.
     // Unbounded channel sends do not wait for the network or the receiving worker.
-    fn dispatch(&self, state: &mut DynamicFilterRegistryState, id: u64) -> Result<()> {
+    fn dispatch(
+        &self,
+        state: &mut DynamicFilterRegistryState,
+        id: u64,
+        task_ctx: &TaskContext,
+    ) -> Result<()> {
         if self.query_finished.is_cancelled() {
             return Ok(());
         }
-        let Some(filter) = state.filters.get(&id) else {
+        let Some(filter) = state.filters.get_mut(&id) else {
             return Ok(());
         };
         let Some(expression) = &filter.merged_bytes else {
@@ -371,6 +415,17 @@ impl DynamicFilterRegistry {
                 "Dynamic filter {id} has a merged predicate but no producer schema"
             );
         };
+        if let Some(local_consumer) = &filter.local_consumer
+            && !filter.local_delivered
+        {
+            apply_dynamic_filter_update(
+                local_consumer,
+                &MaybeEncoded::Encoded(expression.clone()),
+                producer_schema.as_ref(),
+                task_ctx,
+            )?;
+            filter.local_delivered = true;
+        }
         for &task_key in &filter.consumer_tasks {
             // A task-local consumer is already updated directly by its producer.
             if filter.producers.contains_key(&task_key) || state.delivered.contains(&(id, task_key))

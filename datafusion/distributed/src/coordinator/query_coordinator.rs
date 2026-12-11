@@ -6,7 +6,8 @@ use crate::coordinator::Store;
 use crate::coordinator::latency_metric::LatencyMetric;
 use crate::coordinator::spawner::Spawner;
 use crate::dynamic_filtering::{
-    is_local_dynamic_filtering_enabled, is_remote_dynamic_filtering_enabled,
+    discover_dynamic_filter_consumers, is_local_dynamic_filtering_enabled,
+    is_remote_dynamic_filtering_enabled,
     maybe_roundtrip_plan_to_sever_in_memory_dynamic_filter_relationships,
 };
 use crate::events::{RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandlers};
@@ -17,8 +18,9 @@ use crate::work_unit_feed::{build_work_unit_batch_msg, set_work_unit_send_time};
 use crate::{
     CoordinatorToWorkerDialer, CoordinatorToWorkerMsg, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
     DistributedGetterExt, DistributedTaskContext, DistributedWorkUnitFeedContext, LoadInfo,
-    LocalWorkerContext, MaybeEncoded, SetPlanRequest, TaskCompletedDynamicFilters, TaskKey,
-    TaskMetrics, WorkUnitFeedDeclaration, WorkerToCoordinatorMsg, get_distributed_channel_resolver,
+    LocalWorkerContext, MaybeEncoded, NetworkBoundaryExt, SetPlanRequest,
+    TaskCompletedDynamicFilters, TaskKey, TaskMetrics, WorkUnitFeedDeclaration,
+    WorkerToCoordinatorMsg, get_distributed_channel_resolver,
 };
 use async_trait::async_trait;
 use datafusion::common::instant::Instant;
@@ -150,6 +152,8 @@ impl<'a> StageCoordinator<'a> {
     /// - The URLs of the workers to which a successful connection was established.
     /// - The incoming worker->coordinator [LoadInfo] stream for each established connection.
     pub(super) async fn connect_to_workers(&self) -> Result<WorkerConnectionResult> {
+        self.register_work_unit_feed_dynamic_filters()?;
+
         let mut worker_url_rxs = Vec::with_capacity(self.task_count);
         let mut per_task_load_info_streams = Vec::with_capacity(self.task_count);
         for task_i in 0..self.task_count {
@@ -170,12 +174,45 @@ impl<'a> StageCoordinator<'a> {
             });
         let per_task_worker_locations = try_join_all(worker_url_futs).await?;
 
-        self.dynamic_filter_registry.seal_stage(self.stage_id)?;
+        self.dynamic_filter_registry
+            .seal_stage(self.stage_id, self.task_ctx)?;
 
         Ok(WorkerConnectionResult {
             per_task_worker_locations,
             per_task_load_info_streams,
         })
+    }
+
+    /// Registers coordinator-side dynamic-filter consumers on any [`crate::WorkUnitFeed`] nodes in
+    /// this stage before task plans are serialized and sent to workers.
+    ///
+    /// Work-unit feeds execute on the coordinator rather than on workers, and their codecs may
+    /// drop dynamic filters when converting the feed to remote mode. Registering them at stage
+    /// setup ensures both same-stage and upstream remote producers stream updates back to the
+    /// coordinator for these feeds.
+    fn register_work_unit_feed_dynamic_filters(&self) -> Result<()> {
+        let session_config = self.task_ctx.session_config();
+        if !is_remote_dynamic_filtering_enabled(session_config)? {
+            return Ok(());
+        }
+        let Some(wuf_registry) = session_config.get_extension::<WorkUnitFeedRegistry>() else {
+            return Ok(());
+        };
+        let mut local_consumers = vec![];
+        self.plan.apply(|node| {
+            if node.is_network_boundary() {
+                return Ok(TreeNodeRecursion::Jump);
+            }
+            if wuf_registry.get_work_unit_feed(node).is_some() {
+                local_consumers.extend(discover_dynamic_filter_consumers(node)?);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if !local_consumers.is_empty() {
+            self.dynamic_filter_registry
+                .register_local_consumers(local_consumers, self.task_ctx)?;
+        }
+        Ok(())
     }
 
     /// Spawns a task that sends a plan to a specific worker and sets up the bidirectional stream.
@@ -279,8 +316,11 @@ impl<'a> StageCoordinator<'a> {
                 };
                 let response = response?;
                 let coordinator_to_worker_tx = dialer.coordinator_to_worker_tx()?;
-                dynamic_filter_registry
-                    .register_sender(task_key, coordinator_to_worker_tx.clone())?;
+                dynamic_filter_registry.register_sender(
+                    task_key,
+                    coordinator_to_worker_tx.clone(),
+                    &task_ctx,
+                )?;
 
                 metrics.plan_send_latency.record(&start);
                 metrics.record_worker(&response.url);

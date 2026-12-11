@@ -10,17 +10,26 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::{Session, TableFunctionImpl};
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Result, ScalarValue, Statistics, internal_err, plan_err};
+use datafusion::common::{
+    Result, ScalarValue, Statistics, exec_err, internal_err, plan_datafusion_err, plan_err,
+};
+use datafusion::config::ConfigOptions;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::DataFusionError;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Expr;
+use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_expr_common::metrics::MetricsSet;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
+};
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, apply_expression_roots,
+};
 use datafusion_proto::physical_plan::{PhysicalExtensionCodec, PhysicalProtoConverterExtension};
 use datafusion_proto::protobuf::proto_error;
 use futures::StreamExt;
@@ -47,11 +56,13 @@ pub struct RowGeneratorWorkUnit {
 /// - `wait(MS)` — sleep for MS milliseconds before the next op.
 /// - `err(MSG)` — yield a [`DataFusionError::Execution`] with the given
 ///   message and terminate the stream.
+/// - `wait_df(MS)` — wait up to MS milliseconds for pushed-down dynamic filters to complete.
 #[derive(Debug, Clone)]
 pub enum WorkUnitOp {
     Rows(u64),
     Wait(Duration),
     Err(String),
+    WaitDynamicFilter(Duration),
 }
 
 impl Display for WorkUnitOp {
@@ -60,6 +71,7 @@ impl Display for WorkUnitOp {
             WorkUnitOp::Rows(n) => write!(f, "rows({n})"),
             WorkUnitOp::Wait(d) => write!(f, "wait({})", d.as_millis()),
             WorkUnitOp::Err(msg) => write!(f, "err({msg})"),
+            WorkUnitOp::WaitDynamicFilter(timeout) => write!(f, "wait_df({})", timeout.as_millis()),
         }
     }
 }
@@ -94,6 +106,14 @@ fn parse_op(s: &str) -> Result<WorkUnitOp> {
             Ok(WorkUnitOp::Wait(Duration::from_millis(n)))
         }
         "err" => Ok(WorkUnitOp::Err(arg.to_string())),
+        "wait_df" => {
+            let timeout_ms: u64 = arg
+                .parse()
+                .map_err(|err| plan_datafusion_err!("invalid wait_df arg in {s:?}: {err}"))?;
+            Ok(WorkUnitOp::WaitDynamicFilter(Duration::from_millis(
+                timeout_ms,
+            )))
+        }
         other => plan_err!("unknown op {other:?} in {s:?}"),
     }
 }
@@ -102,6 +122,7 @@ fn parse_op(s: &str) -> Result<WorkUnitOp> {
 pub struct RowGeneratorFeedProvider {
     per_partition_ops: Vec<Vec<WorkUnitOp>>,
     task_count: usize,
+    dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -110,14 +131,23 @@ impl RowGeneratorFeedProvider {
         Self {
             per_partition_ops,
             task_count,
+            dynamic_filters: vec![],
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    fn has_wait_dynamic_filter(&self) -> bool {
+        self.per_partition_ops
+            .iter()
+            .flatten()
+            .any(|op| matches!(op, WorkUnitOp::WaitDynamicFilter(_)))
     }
 }
 
 struct FeedStreamState {
     iter: std::vec::IntoIter<WorkUnitOp>,
     counter: Count,
+    dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
     done: bool,
 }
 
@@ -139,6 +169,7 @@ impl WorkUnitFeedProvider for RowGeneratorFeedProvider {
         let state = FeedStreamState {
             iter: ops.into_iter(),
             counter,
+            dynamic_filters: self.dynamic_filters.clone(),
             done: false,
         };
         let stream = futures::stream::unfold(state, |mut state| async move {
@@ -159,6 +190,36 @@ impl WorkUnitFeedProvider for RowGeneratorFeedProvider {
                     WorkUnitOp::Err(msg) => {
                         state.done = true;
                         return Some((Err(DataFusionError::Execution(msg)), state));
+                    }
+                    WorkUnitOp::WaitDynamicFilter(timeout) => {
+                        if state.dynamic_filters.is_empty() {
+                            state.done = true;
+                            return Some((
+                                exec_err!("wait_df expected at least one dynamic filter"),
+                                state,
+                            ));
+                        }
+                        for expr in &state.dynamic_filters {
+                            let Some(dynamic_filter) =
+                                expr.downcast_ref::<DynamicFilterPhysicalExpr>()
+                            else {
+                                continue;
+                            };
+                            if tokio::time::timeout(timeout, dynamic_filter.wait_complete())
+                                .await
+                                .is_err()
+                            {
+                                state.done = true;
+                                return Some((
+                                    exec_err!(
+                                        "timed out waiting for dynamic filter after {}ms",
+                                        timeout.as_millis()
+                                    ),
+                                    state,
+                                ));
+                            }
+                        }
+                        continue;
                     }
                 }
             }
@@ -389,9 +450,57 @@ impl ExecutionPlan for RowGeneratorExec {
 
     fn apply_expressions(
         &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
+        let Some(provider) = self.feed.inner() else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        apply_expression_roots(&provider.dynamic_filters, f)
+    }
+
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        _config: &ConfigOptions,
+    ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        if !self
+            .feed
+            .inner()
+            .is_some_and(RowGeneratorFeedProvider::has_wait_dynamic_filter)
+        {
+            return Ok(FilterPushdownPropagation::if_all(child_pushdown_result));
+        }
+        let mut new_self = self.clone();
+        let existing = &mut new_self.feed.try_inner_mut()?.dynamic_filters;
+        let initial_len = existing.len();
+        let filters = child_pushdown_result
+            .parent_filters
+            .into_iter()
+            .map(|parent| {
+                if parent
+                    .filter
+                    .downcast_ref::<DynamicFilterPhysicalExpr>()
+                    .is_some()
+                {
+                    if !existing
+                        .iter()
+                        .any(|cur| cur.expression_id() == parent.filter.expression_id())
+                    {
+                        existing.push(parent.filter);
+                    }
+                    PushedDown::Yes
+                } else {
+                    PushedDown::No
+                }
+            })
+            .collect();
+        let updated_node =
+            (existing.len() > initial_len).then(|| Arc::new(new_self) as Arc<dyn ExecutionPlan>);
+        Ok(FilterPushdownPropagation {
+            filters,
+            updated_node,
+        })
     }
 
     fn with_new_children(
