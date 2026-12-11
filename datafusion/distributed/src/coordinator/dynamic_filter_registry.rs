@@ -97,35 +97,6 @@ pub(super) struct PlannedDynamicFilter {
     merged_expression: Option<MaybeEncoded<Arc<dyn PhysicalExpr>>>,
 }
 
-impl PlannedDynamicFilter {
-    /// Returns a single producer's decoded expression when it can be forwarded directly
-    /// without encoding.
-    ///
-    /// Forwarding a producer's live `Arc<dyn PhysicalExpr>` is safe only when that one
-    /// producer permanently represents the merged filter (so any later in-place mutations
-    /// such as `mark_complete()` remain valid for consumers): either `ForwardFirstComplete`
-    /// selected it, or it is the sole producer in a sealed stage.
-    fn single_producer_decoded_expression(
-        &self,
-        reports: &[(&TaskKey, &ProducerReport)],
-        sealed_stages: &HashSet<usize>,
-    ) -> Option<Arc<dyn PhysicalExpr>> {
-        let [(task, report)] = reports else {
-            return None;
-        };
-        if self.merge_mode == Some(DynamicFilterMergePolicy::ForwardFirstComplete) {
-            return report.decoded.as_ref().map(Arc::clone);
-        }
-        if self.producers.len() != 1 {
-            return None;
-        }
-        if !sealed_stages.contains(&task.stage_id) {
-            return None;
-        }
-        report.decoded.as_ref().map(Arc::clone)
-    }
-}
-
 #[derive(Default)]
 pub(super) struct DynamicFilterRegistryState {
     pub(super) filters: HashMap<u64, PlannedDynamicFilter>,
@@ -426,9 +397,6 @@ impl DynamicFilterRegistry {
                         .as_ref()
                         .is_some_and(|report| report.proto.is_complete)
             });
-        if mode == DynamicFilterMergePolicy::UnionWhenAllComplete && !all_complete {
-            return false;
-        }
 
         let mut reports: Vec<_> = filter
             .producers
@@ -436,21 +404,66 @@ impl DynamicFilterRegistry {
             .filter_map(|(task, report)| report.as_ref().map(|report| (task, report)))
             .collect();
         reports.sort_unstable_by_key(|(key, _)| (key.stage_id, key.task_number));
-        if mode == DynamicFilterMergePolicy::ForwardFirstComplete {
-            reports.truncate(1);
-        }
-        let Some((_, template)) = reports.first() else {
-            return false;
+
+        // Forwarding a producer's live `Arc<dyn PhysicalExpr>` is safe only when that one
+        // producer permanently represents the merged filter (so any later in-place mutations
+        // such as `mark_complete()` remain valid for consumers).
+        let (template, inner_expr, is_complete, decoded) = match mode {
+            DynamicFilterMergePolicy::ForwardFirstComplete => {
+                let Some((_, report)) = reports.first() else {
+                    return false;
+                };
+                let inner_expr = report.proto.inner_expr.clone();
+                (*report, inner_expr, true, report.decoded.clone())
+            }
+            DynamicFilterMergePolicy::UnionWhenAllComplete => {
+                if !all_complete {
+                    return false;
+                }
+                let Some((_, template)) = reports.first() else {
+                    return false;
+                };
+                let inner_expr = merge_predicates(
+                    reports
+                        .iter()
+                        .filter_map(|(_, report)| report.proto.inner_expr.as_deref().cloned())
+                        .collect(),
+                    "Or",
+                )
+                .map(Box::new);
+                // `all_complete` guarantees every producer's stage is sealed and has reported,
+                // so a single report here means a single producer overall.
+                let decoded = match reports.as_slice() {
+                    [(_, report)] => report.decoded.as_ref().map(Arc::clone),
+                    _ => None,
+                };
+                (*template, inner_expr, true, decoded)
+            }
+            DynamicFilterMergePolicy::IntersectOnUpdate => {
+                let Some((_, template)) = reports.first() else {
+                    return false;
+                };
+                let inner_expr = merge_predicates(
+                    reports
+                        .iter()
+                        .filter_map(|(_, report)| report.proto.inner_expr.as_deref().cloned())
+                        .collect(),
+                    "And",
+                )
+                .map(Box::new);
+                let decoded = match reports.as_slice() {
+                    [(task, report)]
+                        if filter.producers.len() == 1
+                            && state.sealed_stages.contains(&task.stage_id) =>
+                    {
+                        report.decoded.clone()
+                    }
+                    _ => None,
+                };
+                (*template, inner_expr, all_complete, decoded)
+            }
         };
-        let inner_expr = merge_predicates(
-            reports
-                .iter()
-                .filter_map(|(_, report)| report.proto.inner_expr.as_deref().cloned())
-                .collect(),
-            mode,
-        )
-        .map(Box::new);
-        let is_complete = mode == DynamicFilterMergePolicy::ForwardFirstComplete || all_complete;
+
         if previous.is_some_and(|previous| {
             previous.inner_expr == inner_expr && previous.is_complete == is_complete
         }) {
@@ -462,18 +475,16 @@ impl DynamicFilterRegistry {
         // Use a synthetic generation number for the merged filter. Each partial update has it's own generation
         // is not useful here.
         merged.generation = previous.map_or(0, |previous| previous.generation + 1);
-        let merged_expression =
-            match filter.single_producer_decoded_expression(&reports, &state.sealed_stages) {
-                Some(expression) => MaybeEncoded::Decoded(expression),
-                None => MaybeEncoded::Encoded(
-                    PhysicalExprNode {
-                        expr_id: Some(id),
-                        expr_type: Some(ExprType::DynamicFilter(Box::new(merged.clone()))),
-                    }
-                    .encode_to_vec(),
-                ),
-            };
-        filter.merged_expression = Some(merged_expression);
+        filter.merged_expression = Some(match decoded {
+            Some(expression) => MaybeEncoded::Decoded(expression),
+            None => MaybeEncoded::Encoded(
+                PhysicalExprNode {
+                    expr_id: Some(id),
+                    expr_type: Some(ExprType::DynamicFilter(Box::new(merged.clone()))),
+                }
+                .encode_to_vec(),
+            ),
+        });
         filter.merged = Some(merged);
         filter.local_delivered = false;
         state
@@ -546,12 +557,8 @@ impl DynamicFilterRegistry {
     }
 }
 
-/// Merges [`PhysicalExprNode`] together. Merge behavior (ex. AND vs OR) is determined
-/// by the provided [`DynamicFilterMergePolicy`].
-fn merge_predicates(
-    mut predicates: Vec<PhysicalExprNode>,
-    mode: DynamicFilterMergePolicy,
-) -> Option<PhysicalExprNode> {
+/// Merges [`PhysicalExprNode`] predicates together using the given binary operator (e.g. `"And"` or `"Or"`).
+fn merge_predicates(mut predicates: Vec<PhysicalExprNode>, op: &str) -> Option<PhysicalExprNode> {
     match predicates.len() {
         0 => None,
         1 => predicates.pop(),
@@ -560,12 +567,7 @@ fn merge_predicates(
             expr_type: Some(ExprType::BinaryExpr(Box::new(PhysicalBinaryExprNode {
                 l: None,
                 r: None,
-                op: if mode == DynamicFilterMergePolicy::IntersectOnUpdate {
-                    "And"
-                } else {
-                    "Or"
-                }
-                .to_owned(),
+                op: op.to_owned(),
                 operands: predicates,
                 fail_on_overflow: false,
             }))),
