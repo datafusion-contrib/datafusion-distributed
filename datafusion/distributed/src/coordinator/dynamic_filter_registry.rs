@@ -98,25 +98,31 @@ pub(super) struct PlannedDynamicFilter {
 }
 
 impl PlannedDynamicFilter {
-    /// Returns the sole producer's decoded expression when it can be forwarded directly
+    /// Returns a single producer's decoded expression when it can be forwarded directly
     /// without encoding.
     ///
     /// Forwarding a producer's live `Arc<dyn PhysicalExpr>` is safe only when that one
     /// producer permanently represents the merged filter (so any later in-place mutations
-    /// such as `mark_complete()` remain valid for consumers), which requires it to be the
-    /// only producer in a sealed stage.
+    /// such as `mark_complete()` remain valid for consumers): either `ForwardFirstComplete`
+    /// selected it, or it is the sole producer in a sealed stage.
     fn single_producer_decoded_expression(
         &self,
+        reports: &[(&TaskKey, &ProducerReport)],
         sealed_stages: &HashSet<usize>,
     ) -> Option<Arc<dyn PhysicalExpr>> {
+        let [(task, report)] = reports else {
+            return None;
+        };
+        if self.merge_mode == Some(DynamicFilterMergePolicy::ForwardFirstComplete) {
+            return report.decoded.as_ref().map(Arc::clone);
+        }
         if self.producers.len() != 1 {
             return None;
         }
-        let (task, report) = self.producers.iter().next()?;
         if !sealed_stages.contains(&task.stage_id) {
             return None;
         }
-        report.as_ref()?.decoded.as_ref().map(Arc::clone)
+        report.decoded.as_ref().map(Arc::clone)
     }
 }
 
@@ -457,7 +463,7 @@ impl DynamicFilterRegistry {
         // is not useful here.
         merged.generation = previous.map_or(0, |previous| previous.generation + 1);
         let merged_expression =
-            match filter.single_producer_decoded_expression(&state.sealed_stages) {
+            match filter.single_producer_decoded_expression(&reports, &state.sealed_stages) {
                 Some(expression) => MaybeEncoded::Decoded(expression),
                 None => MaybeEncoded::Encoded(
                     PhysicalExprNode {
