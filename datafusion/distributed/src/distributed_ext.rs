@@ -523,7 +523,8 @@ pub trait DistributedExt: Sized {
 
     /// Sets the maximum tasks that will be assigned for each stage.
     ///
-    /// If not specified, the number of workers returned by the provided [WorkerResolver] is taken.
+    /// If not specified, the number of workers returned by the provided [WorkerResolver] is taken,
+    /// or with no [WorkerResolver], there is no limit.
     fn with_distributed_max_tasks_per_stage(
         self,
         max_tasks_per_stage: usize,

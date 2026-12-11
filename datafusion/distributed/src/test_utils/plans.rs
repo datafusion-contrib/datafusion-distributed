@@ -188,6 +188,11 @@ impl TestPlanBuilder {
         self
     }
 
+    pub fn without_workers(mut self) -> Self {
+        self.num_workers = None;
+        self
+    }
+
     pub fn distributed_planner(mut self, enabled: bool) -> Self {
         self.distributed_planner = enabled;
         self

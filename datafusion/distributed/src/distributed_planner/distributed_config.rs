@@ -55,7 +55,8 @@ extensions_options! {
         /// Set to 0 (the default) to apply no override and inherit `datafusion.execution.batch_size`.
         pub shuffle_batch_size: usize, default = 0
         /// Maximum tasks that will be assigned per stage during distributed planning.
-        /// If set to 0, this value is the number of workers returned by the provided `WorkerResolver`.
+        /// If set to 0, this value is the number of workers returned by the provided `WorkerResolver`,
+        /// or with no `WorkerResolver`, there is no limit.
         /// It defaults to 0.
         pub max_tasks_per_stage: usize, default = 0
         /// Fan-out threshold for choosing between Direct and TwoPhase shuffle modes. In Direct mode
