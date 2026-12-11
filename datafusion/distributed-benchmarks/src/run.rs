@@ -45,7 +45,6 @@ use datafusion_distributed::{
     rewrite_distributed_plan_with_metrics,
 };
 use serde_yaml_ng::{Mapping, Value};
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -241,19 +240,19 @@ impl RunOpt {
         eprintln!("Config: {config_entries:?}");
         let mut benchmark_run = BenchmarkRun::new(self.dataset.clone(), local_workers.ports.len());
 
-        let dataset_queries = queries_for_dataset(dataset_suite)?;
+        let dataset_queries: Vec<_> = queries_for_dataset(dataset_suite)?
+            .into_iter()
+            .filter(|(id, _)| self.queries.is_empty() || self.queries.contains(id))
+            .collect();
 
-        let mut bench_queries = BTreeMap::new();
-        for (id, _) in &dataset_queries {
-            bench_queries.insert(
-                id,
-                BenchResult {
-                    id: id.to_string(),
-                    dataset: self.dataset.clone(),
-                    iterations: vec![],
-                },
-            );
-        }
+        let mut bench_queries: Vec<BenchResult> = dataset_queries
+            .iter()
+            .map(|(id, _)| BenchResult {
+                id: id.clone(),
+                dataset: self.dataset.clone(),
+                iterations: vec![],
+            })
+            .collect();
 
         let mut iterations = 5; // Default to 5 iterations.
         if self.debug {
@@ -264,26 +263,15 @@ impl RunOpt {
         }
 
         for i in 0..iterations {
-            for (id, sql) in &dataset_queries {
-                if !self.queries.is_empty() && !self.queries.contains(&id.to_string()) {
-                    continue;
-                }
-                let query_run = self.benchmark_query(&id, i, &sql, &ctx).await;
+            for ((id, sql), bench_query) in dataset_queries.iter().zip(bench_queries.iter_mut()) {
+                let query_run = self.benchmark_query(id, i, sql, &ctx).await;
                 if let Err(e) = &query_run {
                     eprintln!("{id} failed: {e:?}");
                 }
-                bench_queries
-                    .get_mut(id)
-                    .unwrap()
-                    .iterations
-                    .push(query_run?);
+                bench_query.iterations.push(query_run?);
             }
         }
-        for bench_query in bench_queries.into_values() {
-            if !bench_query.iterations.is_empty() {
-                benchmark_run.results.push(bench_query);
-            }
-        }
+        benchmark_run.results = bench_queries;
 
         benchmark_run.compare_with_previous()?;
         benchmark_run.store()?;
