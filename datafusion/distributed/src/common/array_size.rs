@@ -1,13 +1,13 @@
 use datafusion::arrow::array::cast::AsArray;
 use datafusion::arrow::array::{
     Array, GenericByteViewArray, GenericListArray, GenericListViewArray, OffsetSizeTrait,
-    RecordBatch,
+    RecordBatch, RunArray,
 };
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes::{
-    ByteViewType, DataType, Int16Type, Int32Type, Int64Type, UnionMode,
+    ByteViewType, DataType, Int16Type, Int32Type, Int64Type, RunEndIndexType, UnionMode,
 };
-use std::mem::{size_of, size_of_val};
+use std::mem::size_of;
 
 /// Returns the logical byte size of a [RecordBatch]'s slices, excluding unused backing-buffer
 /// capacity.
@@ -73,15 +73,12 @@ pub(crate) fn array_slice_size(array: &dyn Array) -> usize {
                 .sum();
             type_ids + offsets + children
         }
-        DataType::RunEndEncoded(run_ends, _) => {
-            let run_ends_size = match run_ends.data_type() {
-                DataType::Int16 => size_of_val(array.as_run::<Int16Type>().run_ends().values()),
-                DataType::Int32 => size_of_val(array.as_run::<Int32Type>().run_ends().values()),
-                DataType::Int64 => size_of_val(array.as_run::<Int64Type>().run_ends().values()),
-                _ => 0,
-            };
-            run_ends_size + array_slice_size(array.as_any_ree().values().as_ref())
-        }
+        DataType::RunEndEncoded(run_ends, _) => match run_ends.data_type() {
+            DataType::Int16 => run_slice_size(array.as_run::<Int16Type>()),
+            DataType::Int32 => run_slice_size(array.as_run::<Int32Type>()),
+            DataType::Int64 => run_slice_size(array.as_run::<Int64Type>()),
+            _ => 0,
+        },
         _ => array.to_data().get_slice_memory_size().unwrap_or(0),
     }
 }
@@ -103,9 +100,17 @@ fn list_slice_size<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> usize {
 }
 
 fn list_view_slice_size<O: OffsetSizeTrait>(list: &GenericListViewArray<O>) -> usize {
-    list.len() * 2 * size_of::<O>()
-        + null_bitmap_size(list)
-        + array_slice_size(list.values().as_ref())
+    let values_size: usize = list
+        .iter()
+        .flatten()
+        .map(|slice| array_slice_size(slice.as_ref()))
+        .sum();
+    list.len() * 2 * size_of::<O>() + null_bitmap_size(list) + values_size
+}
+
+fn run_slice_size<R: RunEndIndexType>(array: &RunArray<R>) -> usize {
+    let values = array.values_slice();
+    values.len() * size_of::<R::Native>() + array_slice_size(values.as_ref())
 }
 
 fn offset_sliced_size<O: OffsetSizeTrait>(
@@ -217,17 +222,19 @@ mod tests {
     }
 
     #[test]
-    fn list_view_with_sliced_views() {
+    fn sliced_list_view_with_views() {
         let list = ListViewArray::new(
             Arc::new(Field::new("item", DataType::Utf8View, false)),
-            ScalarBuffer::from(vec![0i32, 2]),
-            ScalarBuffer::from(vec![2i32, 2]),
-            Arc::new(string_views(1000, 100).slice(0, 4)),
+            ScalarBuffer::from_iter((0..500).map(|i| i * 2)),
+            ScalarBuffer::from_iter(std::iter::repeat_n(2i32, 500)),
+            Arc::new(string_views(1000, 100)),
             None,
         );
+        let slice = list.slice(10, 2);
 
-        // 2 i32 offsets + 2 i32 sizes + 4 views.
-        assert_eq!(array_slice_size(&list), 2 * 4 + 2 * 4 + 4 * (16 + 100));
+        // 2 i32 offsets + 2 i32 sizes + 4 referenced views (2 rows * 2 items).
+        assert_eq!(array_slice_size(&slice), 2 * 4 + 2 * 4 + 4 * (16 + 100));
+        assert_eq!(array_slice_size(&list.slice(10, 0)), 0);
     }
 
     #[test]
@@ -307,13 +314,17 @@ mod tests {
     }
 
     #[test]
-    fn run_end_encoded_with_sliced_view_values() {
-        let run_ends = Int32Array::from(vec![2, 5, 8, 10]);
-        let values = string_views(1000, 100).slice(0, 4);
+    fn sliced_run_end_encoded_with_views() {
+        let run_ends = Int32Array::from_iter_values((1..=500).map(|i| i * 2));
+        let values = string_views(500, 100);
         let ree = RunArray::try_new(&run_ends, &values).unwrap();
+        // Logical indices 5..9 span runs [4..6), [6..8), [8..10) -> 3 physical runs.
+        let slice = ree.slice(5, 4);
 
-        // 4 i32 run ends + 4 view values.
-        assert_eq!(array_slice_size(&ree), 4 * 4 + 4 * (16 + 100));
+        // 3 i32 run ends + 3 referenced view values.
+        assert_eq!(array_slice_size(&slice), 3 * 4 + 3 * (16 + 100));
+        // Empty slice references no runs or values.
+        assert_eq!(array_slice_size(&ree.slice(5, 0)), 0);
     }
 
     #[test]
