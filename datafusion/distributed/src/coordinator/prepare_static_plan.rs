@@ -39,7 +39,7 @@ pub(super) async fn prepare_static_plan(
             stage.task_count(),
         );
 
-        let worker_connection_result = stage_coordinator.connect_to_workers().await?;
+        let worker_connection_result = stage_coordinator.connect_to_workers()?;
 
         Ok(Transformed::yes(nb.with_input_stage(Stage::Remote(
             RemoteStage {

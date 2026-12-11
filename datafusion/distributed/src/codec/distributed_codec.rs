@@ -95,7 +95,7 @@ impl PhysicalExtensionCodec for DistributedCodec {
                     let Ok(url) = Url::parse(&url_str) else {
                         return Err(proto_error("Invalid URL in task"));
                     };
-                    worker_urls.push(url);
+                    worker_urls.push(url.into());
                 }
                 Ok(Stage::Remote(RemoteStage {
                     query_id: deserialize_uuid(proto.query_id.as_ref())?,
@@ -296,8 +296,8 @@ impl PhysicalExtensionCodec for DistributedCodec {
         buf: &mut Vec<u8>,
         proto_converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<()> {
-        fn encode_stage_proto(stage: &Stage) -> StageProto {
-            match stage {
+        fn encode_stage_proto(stage: &Stage) -> Result<StageProto> {
+            Ok(match stage {
                 Stage::Local(local) => StageProto {
                     query_id: serialize_uuid(&local.query_id).into(),
                     num: local.num as u64,
@@ -307,7 +307,7 @@ impl PhysicalExtensionCodec for DistributedCodec {
                     let mut tasks = Vec::with_capacity(remote.workers.len());
                     for worker in &remote.workers {
                         tasks.push(ExecutionTaskProto {
-                            url_str: Some(worker.to_string()),
+                            url_str: Some(worker.ready_url()?.to_string()),
                         })
                     }
                     StageProto {
@@ -316,7 +316,7 @@ impl PhysicalExtensionCodec for DistributedCodec {
                         tasks,
                     }
                 }
-            }
+            })
         }
 
         if let Some(node) = node.downcast_ref::<NetworkShuffleExec>() {
@@ -339,7 +339,7 @@ impl PhysicalExtensionCodec for DistributedCodec {
                     self,
                     proto_converter,
                 )?),
-                input_stage: Some(encode_stage_proto(node.input_stage())),
+                input_stage: Some(encode_stage_proto(node.input_stage())?),
                 equivalence_classes: serialize_equivalence_group(
                     node.properties().equivalence_properties(),
                     self,
@@ -363,7 +363,7 @@ impl PhysicalExtensionCodec for DistributedCodec {
                     self,
                     proto_converter,
                 )?),
-                input_stage: Some(encode_stage_proto(node.input_stage())),
+                input_stage: Some(encode_stage_proto(node.input_stage())?),
                 equivalence_classes: serialize_equivalence_group(
                     node.properties().equivalence_properties(),
                     self,
@@ -384,7 +384,7 @@ impl PhysicalExtensionCodec for DistributedCodec {
                     self,
                     proto_converter,
                 )?),
-                input_stage: Some(encode_stage_proto(node.input_stage())),
+                input_stage: Some(encode_stage_proto(node.input_stage())?),
                 equivalence_classes: serialize_equivalence_group(
                     node.properties().equivalence_properties(),
                     self,
