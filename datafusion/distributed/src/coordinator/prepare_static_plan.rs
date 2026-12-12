@@ -1,7 +1,7 @@
 use crate::common::TreeNodeExt;
 use crate::coordinator::distributed::PreparedPlan;
 use crate::coordinator::query_coordinator::QueryCoordinator;
-use crate::stage::RemoteStage;
+use crate::stage::{RemoteStage, RemoteStageCoordinatorInfo};
 use crate::{NetworkBoundaryExt, RuntimeStatistics, Stage};
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Result, exec_err};
@@ -47,6 +47,9 @@ pub(super) async fn prepare_static_plan(
                 num: stage.num(),
                 workers: worker_connection_result.per_task_worker_locations,
                 runtime_stats: Arc::new(RuntimeStatistics::default()),
+                coordinator_info: Some(RemoteStageCoordinatorInfo::from_plan(Arc::clone(
+                    stage_plan,
+                ))),
             },
         ))?))
     });

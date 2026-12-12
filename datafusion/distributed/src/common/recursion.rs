@@ -1117,6 +1117,7 @@ mod tests {
                 num: 0,
                 workers: vec![],
                 runtime_stats: Arc::new(RuntimeStatistics::default()),
+                coordinator_info: None,
             }))
             .unwrap()
     }
