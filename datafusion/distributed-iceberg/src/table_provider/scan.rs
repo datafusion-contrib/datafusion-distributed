@@ -7,7 +7,6 @@ use crate::table_provider::column_statistics::{
 };
 use crate::{EagerIcebergDataSource, IcebergConfig, IcebergWorkUnitFeed, LazyIcebergDataSource};
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::common::stats::Precision;
 use datafusion::common::{Result, config_err, exec_err};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
@@ -120,14 +119,8 @@ pub(crate) async fn plan_scan(
         if let Some((_, fields)) = &stats_fields
             && let Some(snapshot) = &table_snapshot
         {
-            let column_stats =
+            statistics.column_statistics =
                 selected_column_statistics(&table, snapshot, fields, planned.tasks());
-            if let Some(bytes) = column_stats.iter().try_fold(0_usize, |total, column| {
-                total.checked_add(*column.byte_size.get_value()?)
-            }) {
-                statistics.total_byte_size = Precision::Inexact(bytes);
-            }
-            statistics.column_statistics = column_stats;
         }
         let partitions = assign_files(planned.tasks().iter(), 1, partitioning.partition_count())?
             .pop()
