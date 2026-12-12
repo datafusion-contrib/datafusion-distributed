@@ -174,21 +174,12 @@ impl RemainderReplanner for NoopRemainderReplanner {
 
 /// Decides which inputs the walk of [fragmentation_loop] leaves for a later walk.
 pub(crate) trait FragmentationControlFlow: Send + Sync {
-    /// Whether the input of `parent` at `index` is left as it is in this walk, to be walked again
-    /// once the stages pending below its earlier siblings are built.
-    ///
-    /// Only asked once an earlier sibling has left pending stages in the current walk: an input
-    /// with nothing pending before it is always walked, so that every walk makes progress.
-    ///
-    /// `parent` is the node as it was before this walk. In `inputs`, the ones before `index` are
-    /// already walked, while the one at `index` and the later ones are still the original inputs.
-    fn defers_input(
+    fn walk_children<'a>(
         &self,
-        parent: &Arc<dyn ExecutionPlan>,
-        inputs: &[Arc<dyn ExecutionPlan>],
-        index: usize,
+        parent: &'a Arc<dyn ExecutionPlan>,
+        walk_child: &mut dyn FnMut(&'a Arc<dyn ExecutionPlan>) -> Result<FragmentationResult>,
         cfg: &SessionConfig,
-    ) -> Result<bool>;
+    ) -> Result<Vec<FragmentationResult>>;
 }
 
 /// Walks every input right away, for planning without remainder replanning, where nothing could
@@ -196,14 +187,13 @@ pub(crate) trait FragmentationControlFlow: Send + Sync {
 pub(crate) struct NoopFragmentationControlFlow;
 
 impl FragmentationControlFlow for NoopFragmentationControlFlow {
-    fn defers_input(
+    fn walk_children<'a>(
         &self,
-        _: &Arc<dyn ExecutionPlan>,
-        _: &[Arc<dyn ExecutionPlan>],
-        _: usize,
+        parent: &'a Arc<dyn ExecutionPlan>,
+        walk_child: &mut dyn FnMut(&'a Arc<dyn ExecutionPlan>) -> Result<FragmentationResult>,
         _: &SessionConfig,
-    ) -> Result<bool> {
-        Ok(false)
+    ) -> Result<Vec<FragmentationResult>> {
+        parent.children().into_iter().map(walk_child).collect()
     }
 }
 
@@ -217,7 +207,7 @@ pub(crate) struct FragmentationContext<'a> {
     max_tasks: usize,
 }
 
-struct FragmentationResult {
+pub(crate) struct FragmentationResult {
     plan: Arc<dyn ExecutionPlan>,
     transformed: bool,
     pending_stages: Vec<Arc<PendingNetworkBoundaryExec>>,
@@ -235,8 +225,12 @@ impl FragmentationResult {
         }
     }
 
-    fn not_transformed(plan: Arc<dyn ExecutionPlan>) -> Self {
+    pub(crate) fn not_transformed(plan: Arc<dyn ExecutionPlan>) -> Self {
         Self::new(plan, false)
+    }
+
+    pub(crate) fn has_pending_stages(&self) -> bool {
+        !self.pending_stages.is_empty()
     }
 
     fn transformed(plan: Arc<dyn ExecutionPlan>) -> Self {
@@ -303,20 +297,18 @@ fn fragmentation_pass(
 
     let broadcast_joins_enabled = nb_ctx.d_cfg.broadcast_joins;
 
-    let mut processed_children = plan.children().into_iter().cloned().collect::<Vec<_>>();
+    let cfg = nb_ctx.cfg;
+    let mut processed_children = Vec::with_capacity(plan.children().len());
     let mut any_children_transformed = false;
     let mut pending_stages = vec![];
-    for (i, child) in plan.children().into_iter().enumerate() {
-        if !pending_stages.is_empty()
-            && control_flow.defers_input(&plan, &processed_children, i, nb_ctx.cfg)?
-        {
-            // Left as it is for a later walk, see [FragmentationControlFlow].
-            continue;
-        }
-        let result = fragmentation_pass(Arc::clone(child), Some(&plan), control_flow, nb_ctx)?;
+    for result in control_flow.walk_children(
+        &plan,
+        &mut |child| fragmentation_pass(Arc::clone(child), Some(&plan), control_flow, nb_ctx),
+        cfg,
+    )? {
         any_children_transformed |= result.transformed;
         pending_stages.extend(result.pending_stages);
-        processed_children[i] = result.plan;
+        processed_children.push(result.plan);
     }
 
     if any_children_transformed {

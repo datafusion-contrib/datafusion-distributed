@@ -17,7 +17,7 @@ pub(crate) use cost_model::calculate_cost;
 pub use distributed_config::DistributedConfig;
 pub use distributed_query_planner::create_distributed_plan;
 pub(crate) use fragmenter::{
-    AnnotationHashMap, FragmentationControlFlow, NetworkBoundaryBuilder,
+    AnnotationHashMap, FragmentationControlFlow, FragmentationResult, NetworkBoundaryBuilder,
     NetworkBoundaryBuilderResult, NoopFragmentationControlFlow, NoopRemainderReplanner,
     PendingNetworkBoundaryContext, PendingNetworkBoundaryExec, RemainderReplanner,
     fragmentation_loop, max_tasks, seal_task_counts,

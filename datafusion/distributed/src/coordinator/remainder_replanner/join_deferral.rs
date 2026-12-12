@@ -1,5 +1,6 @@
 use crate::distributed_planner::{
-    FragmentationControlFlow, PendingNetworkBoundaryExec, is_left_broadcast_safe,
+    FragmentationControlFlow, FragmentationResult, PendingNetworkBoundaryExec,
+    is_left_broadcast_safe,
 };
 use crate::{BroadcastExec, DistributedConfig, NetworkBoundaryExt};
 use datafusion::common::Result;
@@ -49,22 +50,32 @@ use std::sync::Arc;
 pub(crate) struct JoinDeferralControlFlow;
 
 impl FragmentationControlFlow for JoinDeferralControlFlow {
-    fn defers_input(
+    fn walk_children<'a>(
         &self,
-        parent: &Arc<dyn ExecutionPlan>,
-        _: &[Arc<dyn ExecutionPlan>],
-        index: usize,
+        parent: &'a Arc<dyn ExecutionPlan>,
+        walk_child: &mut dyn FnMut(&'a Arc<dyn ExecutionPlan>) -> Result<FragmentationResult>,
         cfg: &SessionConfig,
-    ) -> Result<bool> {
-        // The probe side is the second input of a HashJoinExec.
-        Ok(index == 1 && defers_probe_side(parent, cfg)?)
+    ) -> Result<Vec<FragmentationResult>> {
+        let Some(join) = parent.downcast_ref::<HashJoinExec>() else {
+            return parent.children().into_iter().map(walk_child).collect();
+        };
+
+        let build_side = walk_child(join.left())?;
+
+        // If the build side still has pending stages, there's a chance that once they resolve
+        // we realize that we are good with having this join be a broadcast, in which case we are
+        // good to omit a shuffle on the probe side, so we prefer to defer it.
+        let probe_side = if build_side.has_pending_stages() && defers_probe_side(join, cfg)? {
+            FragmentationResult::not_transformed(Arc::clone(join.right()))
+        } else {
+            walk_child(join.right())?
+        };
+
+        Ok(vec![build_side, probe_side])
     }
 }
 
-fn defers_probe_side(plan: &Arc<dyn ExecutionPlan>, cfg: &SessionConfig) -> Result<bool> {
-    let Some(join) = plan.downcast_ref::<HashJoinExec>() else {
-        return Ok(false);
-    };
+fn defers_probe_side(join: &HashJoinExec, cfg: &SessionConfig) -> Result<bool> {
     let Some(probe) = join
         .right()
         .downcast_ref::<RepartitionExec>()
@@ -74,19 +85,17 @@ fn defers_probe_side(plan: &Arc<dyn ExecutionPlan>, cfg: &SessionConfig) -> Resu
     };
     let d_cfg = DistributedConfig::from_session_config(cfg)?;
     Ok(cfg.options().optimizer.join_reordering
-        && can_become_broadcast(plan, d_cfg)
+        && can_go_from_partitioned_to_broadcast(join, d_cfg)
         && !has_irreducible_stage(probe.input(), d_cfg))
 }
 
 /// Whether the remainder replanner can turn `plan` into a broadcast join, which drops the hash
 /// repartitions of its inputs.
-fn can_become_broadcast(plan: &Arc<dyn ExecutionPlan>, d_cfg: &DistributedConfig) -> bool {
-    plan.downcast_ref::<HashJoinExec>().is_some_and(|join| {
-        d_cfg.broadcast_joins
-            && join.mode == PartitionMode::Partitioned
-            && !join.null_aware
-            && is_left_broadcast_safe(join.join_type())
-    })
+fn can_go_from_partitioned_to_broadcast(join: &HashJoinExec, d_cfg: &DistributedConfig) -> bool {
+    d_cfg.broadcast_joins
+        && join.mode == PartitionMode::Partitioned
+        && !join.null_aware
+        && is_left_broadcast_safe(join.join_type())
 }
 
 /// Whether `plan` holds a stage boundary that stays a stage whatever joins become broadcasts: a
@@ -104,7 +113,9 @@ fn has_irreducible_stage(plan: &Arc<dyn ExecutionPlan>, d_cfg: &DistributedConfi
     {
         return true;
     }
-    let is_join_input_parent = can_become_broadcast(plan, d_cfg);
+    let is_join_input_parent = plan
+        .downcast_ref::<HashJoinExec>()
+        .is_some_and(|join| can_go_from_partitioned_to_broadcast(join, d_cfg));
     plan.children().into_iter().any(|child| {
         let is_hash_repartition = child
             .downcast_ref::<RepartitionExec>()

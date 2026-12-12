@@ -7,8 +7,8 @@ mod seal_task_counts;
 
 pub(crate) use annotation_hash_map::AnnotationHashMap;
 pub(crate) use fragmentation_loop::{
-    FragmentationControlFlow, NoopFragmentationControlFlow, NoopRemainderReplanner,
-    RemainderReplanner, fragmentation_loop, max_tasks,
+    FragmentationControlFlow, FragmentationResult, NoopFragmentationControlFlow,
+    NoopRemainderReplanner, RemainderReplanner, fragmentation_loop, max_tasks,
 };
 pub use network_boundary::{NetworkBoundary, NetworkBoundaryExt, ProducerHead};
 pub use pending_network_boundary::PendingNetworkBoundaryExec;
