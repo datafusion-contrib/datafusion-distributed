@@ -15,7 +15,6 @@ mod tests {
         DistributedExt, assert_snapshot, display_plan_ascii,
     };
     use futures::TryStreamExt;
-    use insta::allow_duplicates;
     use std::error::Error;
     use std::num::NonZeroUsize;
     use std::sync::Arc;
@@ -391,7 +390,7 @@ mod tests {
 
         // Render after execution so the dynamic variant shows the stages it actually ran.
         let distributed_plan_str = display_plan_ascii(distributed_plan.as_ref(), false);
-        allow_duplicates! {
+        if !dynamic_task_count {
             assert_snapshot!(distributed_plan_str, @"
             ┌───── DistributedExec
             │ SortPreservingMergeExec: [v@0 ASC NULLS LAST]
@@ -413,6 +412,33 @@ mod tests {
               │     SortExec: expr=[Rainfall@0 ASC NULLS LAST], preserve_partitioning=[true]
               │       DistributedLeafExec:
               │         t0: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000000.parquet:<int>..<int>, /testdata/weather/result-000001.parquet:<int>..<int>, /testdata/weather/result-000002.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[Rainfall], file_type=parquet, sort_order_for_reorder=[Rainfall@0 ASC NULLS LAST]
+              └──────────────────────────────────────────────────
+            ");
+        } else {
+            // The stage is read through a NetworkCoalesceExec, so it only gets a sampler to
+            // start right away.
+            assert_snapshot!(distributed_plan_str, @r"
+            ┌───── DistributedExec
+            │ SortPreservingMergeExec: [v@0 ASC NULLS LAST]
+            │   [Stage 1] => NetworkCoalesceExec: output_partitions=27, input_tasks=3
+            └──────────────────────────────────────────────────
+              ┌───── Stage 1 ── tasks=3, partitions=27
+              │ SamplerExec: partitions=9
+              │   DistributedUnionExec: t0:[c0, c1(2/3), c2] t1:[c1(0/3)] t2:[c1(1/3)]
+              │     ProjectionExec: expr=[MinTemp@0 as v]
+              │       SortExec: expr=[MinTemp@0 ASC NULLS LAST], preserve_partitioning=[true]
+              │         DistributedLeafExec:
+              │           t0: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000000.parquet:<int>..<int>, /testdata/weather/result-000001.parquet:<int>..<int>, /testdata/weather/result-000002.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[MinTemp], file_type=parquet, sort_order_for_reorder=[MinTemp@0 ASC NULLS LAST]
+              │     ProjectionExec: expr=[MaxTemp@0 as v]
+              │       SortExec: expr=[MaxTemp@0 ASC NULLS LAST], preserve_partitioning=[true]
+              │         DistributedLeafExec:
+              │           t0: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000000.parquet:<int>..<int>, /testdata/weather/result-000001.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[MaxTemp], file_type=parquet, sort_order_for_reorder=[MaxTemp@0 ASC NULLS LAST]
+              │           t1: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000001.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[MaxTemp], file_type=parquet, sort_order_for_reorder=[MaxTemp@0 ASC NULLS LAST]
+              │           t2: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000001.parquet:<int>..<int>, /testdata/weather/result-000002.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[MaxTemp], file_type=parquet, sort_order_for_reorder=[MaxTemp@0 ASC NULLS LAST]
+              │     ProjectionExec: expr=[Rainfall@0 as v]
+              │       SortExec: expr=[Rainfall@0 ASC NULLS LAST], preserve_partitioning=[true]
+              │         DistributedLeafExec:
+              │           t0: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000000.parquet:<int>..<int>, /testdata/weather/result-000001.parquet:<int>..<int>, /testdata/weather/result-000002.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[Rainfall], file_type=parquet, sort_order_for_reorder=[Rainfall@0 ASC NULLS LAST]
               └──────────────────────────────────────────────────
             ");
         }

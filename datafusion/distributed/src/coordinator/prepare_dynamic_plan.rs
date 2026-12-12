@@ -1,10 +1,15 @@
 use crate::common::TreeNodeExt;
 use crate::coordinator::distributed::PreparedPlan;
 use crate::coordinator::query_coordinator::QueryCoordinator;
+use crate::coordinator::remainder_replanner::{DynamicRemainderReplanner, JoinDeferralControlFlow};
 use crate::distributed_planner::{
     AnnotationHashMap, NetworkBoundaryBuilder, NetworkBoundaryBuilderResult,
-    PendingNetworkBoundaryContext, ProducerHead, calculate_cost, fragmentation_loop, max_tasks,
-    seal_task_counts,
+    NoopFragmentationControlFlow, NoopRemainderReplanner, PendingNetworkBoundaryContext,
+    ProducerHead, calculate_cost, fragmentation_loop, max_tasks, seal_task_counts,
+};
+use crate::dynamic_filtering::{
+    discover_dynamic_filter_consumers, discover_dynamic_filter_producers,
+    is_remote_dynamic_filtering_enabled,
 };
 use crate::execution_plans::SamplerExec;
 use crate::stage::{LocalStage, RemoteStage, RemoteStageCoordinatorInfo};
@@ -15,11 +20,12 @@ use crate::{
 };
 use async_trait::async_trait;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Result, plan_err};
+use datafusion::common::{HashSet, Result, plan_err};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, StatisticsArgs, StatisticsContext,
 };
+use datafusion::prelude::SessionConfig;
 use futures::future::try_join_all;
 use std::any::TypeId;
 use std::num::NonZeroUsize;
@@ -29,14 +35,34 @@ pub(super) async fn prepare_dynamic_plan(
     query_coordinator: &Arc<QueryCoordinator>,
     base_plan: &Arc<dyn ExecutionPlan>,
 ) -> Result<PreparedPlan> {
-    let head_stage = fragmentation_loop(
-        Arc::clone(base_plan),
-        DynamicPlanBuilder {
-            query_coordinator: Arc::clone(query_coordinator),
-        },
-        query_coordinator.session_config(),
-    )
-    .await?;
+    let d_cfg = DistributedConfig::from_session_config(query_coordinator.session_config())?;
+
+    let dynamic_plan_builder = DynamicPlanBuilder {
+        query_coordinator: Arc::clone(query_coordinator),
+    };
+
+    let head_stage = match d_cfg.dynamic_plan_remainder_replanning {
+        true => {
+            fragmentation_loop(
+                Arc::clone(base_plan),
+                DynamicRemainderReplanner::new(&query_coordinator.metrics),
+                JoinDeferralControlFlow,
+                dynamic_plan_builder,
+                query_coordinator.session_config(),
+            )
+            .await?
+        }
+        false => {
+            fragmentation_loop(
+                Arc::clone(base_plan),
+                NoopRemainderReplanner,
+                NoopFragmentationControlFlow,
+                dynamic_plan_builder,
+                query_coordinator.session_config(),
+            )
+            .await?
+        }
+    };
 
     let plan_for_viz =
         Arc::clone(&head_stage).transform_down_with_task_count(1, |plan, task_count| {
@@ -92,7 +118,8 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder {
         // - DataSourceExec (or natural leaf nodes) contain stats pulled directly from their
         //   data source, like parquet files.
         // - Network boundaries contain statistics collected from runtime information, gathered
-        //   by the SamplerExec injected by this same function.
+        //   by the SamplerExec injected by this same function, or estimated from the plan of
+        //   their stage if it's not sampled.
         let cost = calculate_cost(&ctx.plan)?;
         metrics.register(BytesCounterMetric::new_metric(
             "cpu_cost",
@@ -124,9 +151,17 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder {
             seal_task_counts(ctx.plan, task_count, &mut annotations, &ctx.session_config)?;
         let plan = transformed.data;
 
-        // In order to infer the compute the cost of the stage above this one, here a sampler
-        // is injected to gather runtime statistics.
-        let plan = ProducerHead::insert_sampler(plan)?;
+        // In order to infer the compute cost of the stage above this one, here a sampler is
+        // injected to gather runtime statistics. Sampling runs the stage right away, before
+        // the stage above is planned, so a stage reading dynamic filters produced above it is
+        // not sampled, as it would read its input before those filters exist. It runs once the
+        // stage above pulls from it, and that stage is planned with its estimated statistics.
+        let no_dyn_filters = !consumes_remote_dynamic_filters(&plan, &ctx.session_config)?;
+        let is_coalesced_stage = ctx.nb_type == TypeId::of::<NetworkCoalesceExec>();
+        let (plan, sampler_injected) = match no_dyn_filters {
+            true => (ProducerHead::insert_sampler(plan)?, true),
+            false => (plan, false),
+        };
 
         let task_count = task_count.as_usize();
 
@@ -138,7 +173,7 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder {
 
         let mut runtime_stats = RuntimeStatistics::default();
 
-        if ctx.nb_type != TypeId::of::<NetworkCoalesceExec>() {
+        if sampler_injected && !is_coalesced_stage {
             runtime_stats.start_sampling(
                 futures::stream::select_all(worker_connection_result.per_task_load_info_streams),
                 SamplingTopology {
@@ -155,8 +190,15 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder {
             )?
         };
 
-        // Capture the output partitioning of the (rescaled, sampler-wrapped) input plan
-        // before it's moved into the returned stage's coordinator info.
+        // The replanner decides the joins reading from this stage as soon as the stage is handed
+        // back, using its statistics. Holding it back until they are sampled makes those decisions
+        // use runtime statistics instead of estimates.
+        if d_cfg.dynamic_plan_remainder_replanning {
+            runtime_stats.resolved().await?;
+        }
+
+        // Capture the output partitioning of the rescaled input plan, wrapped in a sampler if the
+        // stage is sampled, before the plan is moved into the returned stage's coordinator info.
         let input_properties = Arc::clone(plan.properties());
         Ok(NetworkBoundaryBuilderResult {
             consumer_task_count: match ctx.nb_type == TypeId::of::<NetworkCoalesceExec>() {
@@ -216,7 +258,7 @@ fn find_sampler(plan: &Arc<dyn ExecutionPlan>) -> Option<&SamplerExec> {
     sampler
 }
 
-pub(crate) async fn all_remote_stages_below_sampled(plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
+async fn all_remote_stages_below_sampled(plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
     let mut futures = vec![];
     let _ = plan.apply(|plan| {
         let Some(nb) = plan.as_network_boundary() else {
@@ -225,13 +267,28 @@ pub(crate) async fn all_remote_stages_below_sampled(plan: &Arc<dyn ExecutionPlan
         let Stage::Remote(remote) = nb.input_stage() else {
             return Ok(TreeNodeRecursion::Continue);
         };
-        // Coalesce stages are never sampled, so their statistics never resolve.
-        if plan.is::<NetworkCoalesceExec>() {
-            return Ok(TreeNodeRecursion::Continue);
-        }
         futures.push(remote.runtime_stats.resolved());
         Ok(TreeNodeRecursion::Continue)
     });
     try_join_all(futures).await?;
     Ok(())
+}
+
+/// Whether `plan` reads dynamic filters produced outside of it, which only reach it from a
+/// producer in a stage above, through the coordinator.
+fn consumes_remote_dynamic_filters(
+    plan: &Arc<dyn ExecutionPlan>,
+    session_config: &SessionConfig,
+) -> Result<bool> {
+    if !is_remote_dynamic_filtering_enabled(session_config)? {
+        return Ok(false);
+    }
+    let produced: HashSet<_> = discover_dynamic_filter_producers(plan)?
+        .into_iter()
+        .map(|producer| producer.id)
+        .collect();
+    // A complete filter gets no more updates, like the one a swapped join dropped.
+    Ok(discover_dynamic_filter_consumers(plan)?
+        .iter()
+        .any(|consumer| !produced.contains(&consumer.id) && !consumer.expression.is_complete()))
 }

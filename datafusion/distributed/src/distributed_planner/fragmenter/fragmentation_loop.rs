@@ -33,7 +33,7 @@ use uuid::Uuid;
 /// and leaves scaled up for their task count, the returned plan has the same shape as the input.
 ///
 /// Task counts are recorded in an [AnnotationHashMap] keyed by node pointer, not in the plan
-/// itself. Task counts pre-assigned by user-defined handlers are recorded before the first walk.
+/// itself. Task counts pre-assigned by user-defined handlers are recorded before each walk.
 ///
 /// # The loop
 ///
@@ -104,8 +104,15 @@ use uuid::Uuid;
 /// Builders that finish on their first poll, like the cardinality-based one used for static
 /// planning, have their pending node swapped right away within the same walk, so static planning
 /// delimits every stage in a single walk.
+///
+/// # Replanning the remainder
+///
+/// Every time stages finish building, the `remainder_replanner` gets a chance to reshape the part
+/// of the plan that was not delimited into a stage yet, before the next walk goes over it.
 pub(crate) async fn fragmentation_loop(
     mut plan: Arc<dyn ExecutionPlan>,
+    remainder_replanner: impl RemainderReplanner,
+    control_flow: impl FragmentationControlFlow,
     nb_builder: impl NetworkBoundaryBuilder + Send + Sync + 'static,
     session_cfg: &SessionConfig,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -122,7 +129,7 @@ pub(crate) async fn fragmentation_loop(
     loop {
         apply_desired_task_count_handlers(&plan, &mut ctx.annotations, session_cfg).await?;
 
-        let result = fragmentation_pass(plan, None, &mut ctx)?;
+        let result = fragmentation_pass(plan, None, &control_flow, &mut ctx)?;
         plan = result.plan;
         if result.pending_stages.is_empty() {
             return Ok(plan);
@@ -132,6 +139,61 @@ pub(crate) async fn fragmentation_loop(
         futures::future::select_all(futures).await;
 
         plan = pending_nb_resolution_pass(plan, &mut ctx.annotations)?.plan;
+
+        plan = remainder_replanner.replan(plan, &mut ctx.annotations, ctx.cfg)?;
+    }
+}
+
+/// Reshapes the part of the plan that was not delimited into stages yet, every time
+/// [fragmentation_loop] finishes waiting for stages to build.
+pub(crate) trait RemainderReplanner: Send + Sync {
+    /// Returns the replanned `plan`. Implementations must keep `annotations` up to date for any
+    /// network boundary they replace.
+    fn replan(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        annotations: &mut AnnotationHashMap<TaskCountAnnotation>,
+        cfg: &SessionConfig,
+    ) -> Result<Arc<dyn ExecutionPlan>>;
+}
+
+/// Leaves the remainder as it is, for planning without remainder replanning, where there is no
+/// runtime information to replan with.
+pub(crate) struct NoopRemainderReplanner;
+
+impl RemainderReplanner for NoopRemainderReplanner {
+    fn replan(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _: &mut AnnotationHashMap<TaskCountAnnotation>,
+        _: &SessionConfig,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(plan)
+    }
+}
+
+/// Decides which inputs the walk of [fragmentation_loop] leaves for a later walk.
+pub(crate) trait FragmentationControlFlow: Send + Sync {
+    fn walk_children<'a>(
+        &self,
+        parent: &'a Arc<dyn ExecutionPlan>,
+        walk_child: &mut dyn FnMut(&'a Arc<dyn ExecutionPlan>) -> Result<FragmentationResult>,
+        cfg: &SessionConfig,
+    ) -> Result<Vec<FragmentationResult>>;
+}
+
+/// Walks every input right away, for planning without remainder replanning, where nothing could
+/// benefit from walking an input later.
+pub(crate) struct NoopFragmentationControlFlow;
+
+impl FragmentationControlFlow for NoopFragmentationControlFlow {
+    fn walk_children<'a>(
+        &self,
+        parent: &'a Arc<dyn ExecutionPlan>,
+        walk_child: &mut dyn FnMut(&'a Arc<dyn ExecutionPlan>) -> Result<FragmentationResult>,
+        _: &SessionConfig,
+    ) -> Result<Vec<FragmentationResult>> {
+        parent.children().into_iter().map(walk_child).collect()
     }
 }
 
@@ -145,7 +207,7 @@ pub(crate) struct FragmentationContext<'a> {
     max_tasks: usize,
 }
 
-struct FragmentationResult {
+pub(crate) struct FragmentationResult {
     plan: Arc<dyn ExecutionPlan>,
     transformed: bool,
     pending_stages: Vec<Arc<PendingNetworkBoundaryExec>>,
@@ -163,8 +225,12 @@ impl FragmentationResult {
         }
     }
 
-    fn not_transformed(plan: Arc<dyn ExecutionPlan>) -> Self {
+    pub(crate) fn not_transformed(plan: Arc<dyn ExecutionPlan>) -> Self {
         Self::new(plan, false)
+    }
+
+    pub(crate) fn has_pending_stages(&self) -> bool {
+        !self.pending_stages.is_empty()
     }
 
     fn transformed(plan: Arc<dyn ExecutionPlan>) -> Self {
@@ -222,6 +288,7 @@ impl FragmentationResult {
 fn fragmentation_pass(
     mut plan: Arc<dyn ExecutionPlan>,
     parent: Option<&Arc<dyn ExecutionPlan>>,
+    control_flow: &dyn FragmentationControlFlow,
     nb_ctx: &mut FragmentationContext<'_>,
 ) -> Result<FragmentationResult> {
     if plan.is_network_boundary() || plan.is::<PendingNetworkBoundaryExec>() {
@@ -230,11 +297,15 @@ fn fragmentation_pass(
 
     let broadcast_joins_enabled = nb_ctx.d_cfg.broadcast_joins;
 
+    let cfg = nb_ctx.cfg;
     let mut processed_children = Vec::with_capacity(plan.children().len());
     let mut any_children_transformed = false;
     let mut pending_stages = vec![];
-    for child in plan.children() {
-        let result = fragmentation_pass(Arc::clone(child), Some(&plan), nb_ctx)?;
+    for result in control_flow.walk_children(
+        &plan,
+        &mut |child| fragmentation_pass(Arc::clone(child), Some(&plan), control_flow, nb_ctx),
+        cfg,
+    )? {
         any_children_transformed |= result.transformed;
         pending_stages.extend(result.pending_stages);
         processed_children.push(result.plan);
@@ -1530,7 +1601,13 @@ mod tests {
             .await
             .expect("failed to assign user defined task counts");
 
-            let result = fragmentation_pass(plan, None, &mut network_boundaries_ctx).unwrap();
+            let result = fragmentation_pass(
+                plan,
+                None,
+                &NoopFragmentationControlFlow,
+                &mut network_boundaries_ctx,
+            )
+            .unwrap();
             plan = result.plan;
             if result.pending_stages.is_empty() {
                 return debug_annotated(&plan, 0, &network_boundaries_ctx);
