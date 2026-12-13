@@ -51,12 +51,6 @@ pub(super) fn swap_joins(
                     // Given that it can swap, is it worth it based on stats?
                     && should_swap(join.left(), join.right(), d_cfg)?;
 
-            // If we want to swap this join, and it has a dynamic filter, we need to drop it.
-            let no_filter_join = (should_swap && !join.dynamic_expressions_produced().is_empty())
-                .then(|| without_dynamic_filter(join))
-                .transpose()?;
-            let join = no_filter_join.as_ref().unwrap_or(join);
-
             // The build side is the left input, which after a swap is the current right input.
             let (candidate_build, candidate_probe, join_type_after_swap) = match should_swap {
                 true => (join.right(), join.left(), join.join_type().swap()),
@@ -75,6 +69,21 @@ pub(super) fn swap_joins(
                 //   Partitioned.
                 false => !should_swap && join.partition_mode() == &PartitionMode::CollectLeft,
             };
+
+            // Do not demote a CollectLeft join to Partitioned if doing so would introduce a new
+            // RepartitionExec (shuffle stage) that wasn't in the plan before.
+            if join.partition_mode() == &PartitionMode::CollectLeft
+                && !should_broadcast
+                && !can_demote_without_new_shuffle(join)
+            {
+                return Ok(Transformed::no(plan));
+            }
+
+            // If we want to swap this join, and it has a dynamic filter, we need to drop it.
+            let no_filter_join = (should_swap && !join.dynamic_expressions_produced().is_empty())
+                .then(|| without_dynamic_filter(join))
+                .transpose()?;
+            let join = no_filter_join.as_ref().unwrap_or(join);
 
             match (join.partition_mode(), should_swap, should_broadcast) {
                 (PartitionMode::Partitioned, /*swap*/ true, /*broadcast*/ true) => {
@@ -153,6 +162,16 @@ fn without_dynamic_filter(join: &HashJoinExec) -> Result<HashJoinExec> {
 
 fn is_join(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.is::<HashJoinExec>() || plan.is::<NestedLoopJoinExec>() || plan.is::<CrossJoinExec>()
+}
+
+/// Whether a `CollectLeft` join can be switched to `Partitioned` without introducing a new
+/// `RepartitionExec` (and thus a new shuffle stage) on either input.
+fn can_demote_without_new_shuffle(join: &HashJoinExec) -> bool {
+    let (_, left) = Arc::clone(join.left()).split_head::<CoalescePartitionsExec>();
+    let left_is_stage = left.is::<NetworkBroadcastExec>();
+    let right_is_stage =
+        join.right().is::<NetworkShuffleExec>() || join.right().is::<NetworkBroadcastExec>();
+    left_is_stage && right_is_stage
 }
 
 /// Strips the hash [RepartitionExec] heading a join input that is not a stage yet. That input
@@ -1103,85 +1122,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dynamic_join_reordering_broadcast_becomes_partitioned_and_swaps() -> Result<()> {
-        // `b`'s filter is estimated from column statistics, while `a`'s `abs(...)` filter is opaque
-        // and gets a default selectivity. At runtime, `a` keeps 33 rows and `b` keeps 218.
-        let query = r#"
-        SELECT a."MinTemp", b."MaxTemp"
-        FROM (SELECT * FROM weather WHERE abs("Rainfall") > 5) a
-        JOIN (SELECT * FROM weather WHERE "MinTemp" > 5) b
-          ON a."RainToday" = b."RainToday"
-        ORDER BY a."MinTemp", b."MaxTemp"
-        "#;
-
-        // Statically, `b` is estimated below the row threshold, so it is broadcast and `a` is
-        // probed in the join's stage.
-        let (non_dynamic, physical_plan_ascii) = TestPlanBuilder::default()
-            .dynamic_filters(false)
-            .broadcast_joins(true)
-            .hash_join_single_partition_threshold(50)
-            .hash_join_single_partition_threshold_rows(50)
-            .executed_plan_as_string(query)
-            .await;
-        assert_snapshot!(physical_plan_ascii, @r"
-        SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
-          [Stage 2] => NetworkCoalesceExec: output_partitions=12, input_tasks=3
-            SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@2, MaxTemp@0]
-                CoalescePartitionsExec
-                  [Stage 1] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=12, input_tasks=3
-                    BroadcastExec: input_partitions=4, consumer_tasks=3, output_partitions=12
-                      FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
-                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                          DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
-                FilterExec: abs(Rainfall@1) > 5, projection=[MinTemp@0, RainToday@2]
-                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                    DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) > 5
-        ");
-
-        // At runtime, `b` turns out bigger than `a`'s estimate, which is itself above the row
-        // threshold, so the join swaps into a partitioned join: `a` becomes the hash shuffled build
-        // side and `b`'s already dispatched stage is read as a hash shuffle on the probe side.
-        // Once sampled, `a` is still smaller than `b` but above the byte threshold, so the join
-        // stays swapped and partitioned.
-        let (dynamic, physical_plan_ascii) = TestPlanBuilder::default()
-            .dynamic_filters(false)
-            .broadcast_joins(true)
-            .hash_join_single_partition_threshold(50)
-            .hash_join_single_partition_threshold_rows(50)
-            .distributed_dynamic_broadcast_join_threshold_bytes(50)
-            .distributed_dynamic_task_count(true)
-            .distributed_dynamic_bytes_ready_sample_percentage(1.0)
-            .distributed_dynamic_plan_remainder_replanning(true)
-            .executed_plan_as_string(query)
-            .await;
-        assert_snapshot!(physical_plan_ascii, @r"
-        SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
-          [Stage 3] => NetworkCoalesceExec: output_partitions=4, input_tasks=1
-            SamplerExec: partitions=4
-              SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@0, MaxTemp@2]
-                  [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                    RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
-                      SamplerExec: partitions=4
-                        FilterExec: abs(Rainfall@1) > 5, projection=[MinTemp@0, RainToday@2]
-                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) > 5
-                  [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                    RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
-                      SamplerExec: partitions=4
-                        FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
-                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
-        ");
-
-        assert_eq!(non_dynamic, dynamic);
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn dynamic_join_reordering_broadcast_becomes_partitioned_without_swap() -> Result<()> {
+    async fn dynamic_join_reordering_keeps_broadcast_when_demoting_would_add_shuffle() -> Result<()>
+    {
         // `b`'s filter is estimated from column statistics, while `a` is a full scan with exact
         // statistics. At runtime, `a` keeps all 366 rows and `b` keeps 218.
         let query = r#"
@@ -1215,9 +1157,9 @@ mod tests {
                 DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
         ");
 
-        // At runtime, `b` turns out above the byte threshold but still smaller than `a`, so the join
-        // keeps its input order and becomes partitioned: `b`'s already dispatched broadcast stage is
-        // read as a hash shuffle, and `a` is hash shuffled on the same keys.
+        // At runtime, `b` turns out above the broadcast byte threshold, but `a` is an inline scan
+        // (not a stage). Demoting to a partitioned join would introduce a new hash shuffle stage
+        // for `a`, so the join stays CollectLeft.
         let (dynamic, physical_plan_ascii) = TestPlanBuilder::default()
             .dynamic_filters(false)
             .broadcast_joins(true)
@@ -1229,20 +1171,18 @@ mod tests {
             .await;
         assert_snapshot!(physical_plan_ascii, @r"
         SortPreservingMergeExec: [MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST]
-          [Stage 3] => NetworkCoalesceExec: output_partitions=4, input_tasks=1
-            SamplerExec: partitions=4
+          [Stage 2] => NetworkCoalesceExec: output_partitions=9, input_tasks=3
+            SamplerExec: partitions=3
               SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@2, MaxTemp@0]
-                  [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                    RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
-                      SamplerExec: partitions=4
-                        FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
-                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
-                  [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                    RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=3
-                      SamplerExec: partitions=3
-                        DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@2, MaxTemp@0]
+                  CoalescePartitionsExec
+                    [Stage 1] => NetworkBroadcastExec: partitions_per_consumer=4, stage_partitions=12, input_tasks=3
+                      BroadcastExec: input_partitions=4, consumer_tasks=3, output_partitions=12
+                        SamplerExec: partitions=4
+                          FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
+                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                              DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
+                  DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, RainToday], file_type=parquet
         ");
 
         assert_eq!(non_dynamic, dynamic);
@@ -1702,12 +1642,13 @@ mod tests {
     #[tokio::test]
     async fn dynamic_join_reordering_rehashes_round_robin_shuffle_without_an_extra_stage()
     -> Result<()> {
-        // `b`'s filter is estimated from column statistics, while `a`'s `abs(...)` filter is opaque
-        // and gets a default selectivity. At runtime, `a` keeps all 366 rows and `b` keeps 218.
+        // `b`'s filter is estimated from column statistics, while `a`'s opaque `abs(...)` filter
+        // gets a small static estimate (< 1/3 of `b`'s runtime size). At runtime, `a` keeps all
+        // 366 rows and `b` keeps ~235.
         let query = r#"
         SELECT a."MinTemp", b."MaxTemp"
         FROM (SELECT * FROM weather WHERE abs("Rainfall") >= 0) a
-        JOIN (SELECT * FROM weather WHERE "MinTemp" > 5) b
+        JOIN (SELECT * FROM weather WHERE "MinTemp" > 4) b
           ON a."RainToday" = b."RainToday"
         ORDER BY a."MinTemp", b."MaxTemp"
         "#;
@@ -1720,11 +1661,11 @@ mod tests {
             .executed_plan_as_string(query)
             .await;
 
-        // At runtime, `b`'s sampled size is first compared against `a`'s static estimate, so the
-        // join swaps: `b`'s broadcast stage is read as a round-robin shuffle and `a` is moved into
-        // its own broadcast stage. Once `a` is sampled it turns out bigger than `b`, and `b` is
-        // above the broadcast threshold, so the join swaps back into a partitioned join. `b`'s
-        // round-robin shuffle is read as a hash shuffle, without a new stage re-shuffling it.
+        // At runtime, `b`'s sampled size is first compared against `a`'s tiny static estimate, so
+        // the join swaps: `b`'s broadcast stage becomes a round-robin shuffle and `a` is moved into
+        // its own broadcast stage. Once `a` is sampled it turns out above the broadcast threshold,
+        // and because both sides are already stages, the join demotes to a partitioned join by
+        // rehashing `b`'s round-robin shuffle and `a`'s broadcast without adding a new stage.
         let (dynamic, physical_plan_ascii) = TestPlanBuilder::default()
             .dynamic_filters(false)
             .broadcast_joins(true)
@@ -1741,19 +1682,19 @@ mod tests {
           [Stage 3] => NetworkCoalesceExec: output_partitions=4, input_tasks=1
             SamplerExec: partitions=4
               SortExec: expr=[MinTemp@0 ASC NULLS LAST, MaxTemp@1 ASC NULLS LAST], preserve_partitioning=[true]
-                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@2, MaxTemp@0]
-                  [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
-                    RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
-                      SamplerExec: partitions=4
-                        FilterExec: MinTemp@0 > 5, projection=[MaxTemp@1, RainToday@2]
-                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
-                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 5, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 5, required_guarantees=[]
+                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(RainToday@1, RainToday@1)], projection=[MinTemp@0, MaxTemp@2]
                   [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=3
                     RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
                       SamplerExec: partitions=4
                         FilterExec: abs(Rainfall@1) >= 0, projection=[MinTemp@0, RainToday@2]
                           RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
                             DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, Rainfall, RainToday], file_type=parquet, predicate=abs(Rainfall@2) >= 0
+                  [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3
+                    RepartitionExec: partitioning=Hash([RainToday@1], 4), input_partitions=4
+                      SamplerExec: partitions=4
+                        FilterExec: MinTemp@0 > 4, projection=[MaxTemp@1, RainToday@2]
+                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=3
+                            DistributedLeafExec: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet], [/testdata/weather/result-000001.parquet], [/testdata/weather/result-000002.parquet]]}, projection=[MinTemp, MaxTemp, RainToday], file_type=parquet, predicate=MinTemp@0 > 4, pruning_predicate=MinTemp_null_count@1 != row_count@2 AND MinTemp_max@0 > 4, required_guarantees=[]
         ");
 
         assert_eq!(non_dynamic, dynamic);
