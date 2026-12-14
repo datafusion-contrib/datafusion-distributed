@@ -3,7 +3,7 @@ use super::errors::{datafusion_error_to_tonic_status, map_status_to_datafusion_e
 use super::generated::worker as pb;
 use super::spawn_select_all::spawn_select_all;
 
-use crate::common::{deserialize_uuid, now_ns};
+use crate::common::{array_slice_size, deserialize_uuid, now_ns};
 use crate::metrics::df_metrics_set_to_proto;
 use crate::protocol::grpc::{ObservabilityServiceImpl, ObservabilityServiceServer};
 use crate::{
@@ -19,8 +19,10 @@ use arrow_flight::encode::{DictionaryHandling, FlightDataEncoder, FlightDataEnco
 use arrow_flight::error::FlightError;
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use async_trait::async_trait;
-use datafusion::arrow::array::{Array, AsArray, RecordBatch, RecordBatchOptions};
-use datafusion::arrow::datatypes::Schema;
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, GenericByteViewArray, RecordBatch, RecordBatchOptions, StructArray,
+};
+use datafusion::arrow::datatypes::{ByteViewType, DataType, Schema};
 use datafusion::arrow::ipc::CompressionType;
 use datafusion::arrow::ipc::writer::IpcWriteOptions;
 use datafusion::common::DataFusionError;
@@ -29,12 +31,14 @@ use datafusion_proto::protobuf;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use prost::Message;
+use std::mem::size_of;
 use std::sync::Arc;
 use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status, Streaming};
 use url::Url;
 
 const RECORD_BATCH_BUFFER_SIZE: usize = 2;
+const NESTED_ARRAY_GC_RETAINED_RATIO: usize = 4;
 
 impl Worker {
     /// Converts this [Worker] into a [`WorkerServiceServer`] with high default message size limits.
@@ -487,15 +491,15 @@ fn garbage_collect_arrays(
 
     let arrays = arrays
         .into_iter()
-        .map(|array| {
+        .map(|array| -> datafusion::common::Result<ArrayRef> {
             if let Some(array) = array.as_any_dictionary_opt() {
-                garbage_collect_any_dictionary(array)
+                Ok(garbage_collect_any_dictionary(array)?)
             } else if let Some(array) = array.as_string_view_opt() {
                 Ok(Arc::new(array.gc()) as Arc<dyn Array>)
             } else if let Some(array) = array.as_binary_view_opt() {
                 Ok(Arc::new(array.gc()) as Arc<dyn Array>)
             } else {
-                Ok(array)
+                garbage_collect_nested_array(array)
             }
         })
         .collect::<datafusion::common::Result<Vec<_>, _>>()?;
@@ -505,6 +509,63 @@ fn garbage_collect_arrays(
         arrays,
         &RecordBatchOptions::new().with_row_count(Some(row_count)),
     )?)
+}
+
+/// Compacts view arrays nested in structs only when their retained buffers are more than four times
+/// larger than their referenced values.
+///
+/// Rebuild only the struct ancestors of compacted views, preserving the original arrays when none
+/// of their children need compaction.
+fn garbage_collect_nested_array(array: ArrayRef) -> datafusion::common::Result<ArrayRef> {
+    match array.data_type() {
+        DataType::Utf8View if should_gc_nested_view(array.as_string_view()) => {
+            Ok(Arc::new(array.as_string_view().gc()))
+        }
+        DataType::BinaryView if should_gc_nested_view(array.as_binary_view()) => {
+            Ok(Arc::new(array.as_binary_view().gc()))
+        }
+        DataType::Struct(_) => {
+            let struct_array = array.as_struct();
+            let mut compacted_columns: Option<Vec<ArrayRef>> = None;
+            for (index, column) in struct_array.columns().iter().enumerate() {
+                let compacted = garbage_collect_nested_array(Arc::clone(column))?;
+                match &mut compacted_columns {
+                    Some(columns) => columns.push(compacted),
+                    None if !Arc::ptr_eq(column, &compacted) => {
+                        let mut columns = struct_array.columns()[..index].to_vec();
+                        columns.push(compacted);
+                        compacted_columns = Some(columns);
+                    }
+                    None => {}
+                }
+            }
+
+            let Some(columns) = compacted_columns else {
+                return Ok(array);
+            };
+
+            Ok(Arc::new(StructArray::try_new_with_length(
+                struct_array.fields().clone(),
+                columns,
+                struct_array.nulls().cloned(),
+                struct_array.len(),
+            )?))
+        }
+        _ => Ok(array),
+    }
+}
+
+fn should_gc_nested_view<T: ByteViewType>(array: &GenericByteViewArray<T>) -> bool {
+    let referenced_bytes = array_slice_size(array);
+    let retained_bytes = array
+        .data_buffers()
+        .iter()
+        .fold(
+            array.len().saturating_mul(size_of::<u128>()),
+            |size, buffer| size.saturating_add(buffer.len()),
+        )
+        .saturating_add(usize::from(array.nulls().is_some()) * array.len().div_ceil(8));
+    retained_bytes > referenced_bytes.saturating_mul(NESTED_ARRAY_GC_RETAINED_RATIO)
 }
 
 /// Refuses a call whose task key headers do not name the [TaskKey] decoded from its body, so a
@@ -527,8 +588,120 @@ fn check_task_key_headers(metadata: &MetadataMap, task_key: &TaskKey) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_flight::decode::FlightRecordBatchStream;
+    use datafusion::arrow::array::{BinaryViewArray, StringViewArray, StructArray};
+    use datafusion::arrow::buffer::NullBuffer;
+    use datafusion::arrow::datatypes::{Field, Fields};
     use datafusion::physical_expr::expressions::lit;
     use datafusion::prelude::SessionContext;
+    use futures::stream;
+
+    #[tokio::test]
+    async fn garbage_collects_sparse_nested_views_before_flight_encoding() {
+        let original = nested_view_batch(1024, 4);
+        let original_flight_data = encode_flight_data(original.clone()).await;
+
+        let compacted = garbage_collect_arrays(original.clone()).unwrap();
+        assert_eq!(compacted, original);
+        let compacted_flight_data = encode_flight_data(compacted).await;
+
+        let original_bytes = encoded_flight_data_size(&original_flight_data);
+        let compacted_bytes = encoded_flight_data_size(&compacted_flight_data);
+        assert!(
+            compacted_bytes.saturating_mul(8) < original_bytes,
+            "expected nested view GC to reduce FlightData by at least 8x, before={original_bytes}, after={compacted_bytes}"
+        );
+
+        let decoded = FlightRecordBatchStream::new_from_flight_data(stream::iter(
+            compacted_flight_data.into_iter().map(Ok),
+        ))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        assert_eq!(decoded, vec![original]);
+    }
+
+    #[test]
+    fn keeps_dense_nested_view_buffers() {
+        let original = nested_view_batch(4, 4);
+        let original_column = Arc::clone(original.column(0));
+
+        let compacted = garbage_collect_arrays(original).unwrap();
+
+        assert!(Arc::ptr_eq(&original_column, compacted.column(0)));
+    }
+
+    #[test]
+    fn ignores_unused_null_buffer_capacity() {
+        let mut values = vec![Some("inline"); 16_384];
+        *values.last_mut().unwrap() = None;
+        let view = StringViewArray::from(values).slice(0, 4);
+        assert!(view.nulls().is_some());
+
+        let fields = Fields::from(vec![Field::new("string", DataType::Utf8View, false)]);
+        let nested = StructArray::try_new(fields.clone(), vec![Arc::new(view)], None).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "nested",
+            DataType::Struct(fields),
+            false,
+        )]));
+        let original = RecordBatch::try_new(schema, vec![Arc::new(nested)]).unwrap();
+        let original_column = Arc::clone(original.column(0));
+
+        let compacted = garbage_collect_arrays(original).unwrap();
+
+        assert!(Arc::ptr_eq(&original_column, compacted.column(0)));
+    }
+
+    #[test]
+    fn compacts_only_sparse_nested_view_buffers() {
+        let sparse_strings = (0..1024)
+            .map(|i| format!("string-{i:04}-{}", "x".repeat(120)))
+            .collect::<Vec<_>>();
+        let dense_binaries = (0..4).map(|i| vec![i as u8; 128]).collect::<Vec<_>>();
+        let fields = Fields::from(vec![
+            Field::new("binary", DataType::BinaryView, false),
+            Field::new("string", DataType::Utf8View, false),
+        ]);
+        let nested = StructArray::try_new(
+            fields.clone(),
+            vec![
+                Arc::new(BinaryViewArray::from_iter_values(&dense_binaries)),
+                Arc::new(StringViewArray::from_iter_values(&sparse_strings).slice(0, 4)),
+            ],
+            None,
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "nested",
+            DataType::Struct(fields),
+            false,
+        )]));
+        let original = RecordBatch::try_new(schema, vec![Arc::new(nested)]).unwrap();
+        let original_nested = original.column(0).as_struct();
+        let original_dense = Arc::clone(&original_nested.columns()[0]);
+        let original_sparse = Arc::clone(&original_nested.columns()[1]);
+
+        let compacted = garbage_collect_arrays(original).unwrap();
+        let compacted = compacted.column(0).as_struct();
+
+        assert!(Arc::ptr_eq(&original_dense, &compacted.columns()[0]));
+        assert!(!Arc::ptr_eq(&original_sparse, &compacted.columns()[1]));
+    }
+
+    #[test]
+    fn preserves_sliced_struct_schema_and_nulls() {
+        let original = nested_view_batch(1024, 8);
+        let schema = original.schema();
+        let sliced =
+            RecordBatch::try_new(Arc::clone(&schema), vec![original.column(0).slice(2, 4)])
+                .unwrap();
+
+        let compacted = garbage_collect_arrays(sliced.clone()).unwrap();
+
+        assert_eq!(compacted.schema(), schema);
+        assert_eq!(compacted, sliced);
+    }
 
     #[test]
     fn encode_produced_dynamic_filter() {
@@ -576,5 +749,64 @@ mod tests {
         assert!(check(&[key.query_id]).is_ok());
         assert!(check(&[uuid::Uuid::new_v4()]).is_err());
         assert!(check(&[key.query_id, key.query_id]).is_err());
+    }
+
+    fn nested_view_batch(retained_rows: usize, selected_rows: usize) -> RecordBatch {
+        let strings = (0..retained_rows)
+            .map(|i| format!("string-{i:04}-{}", "x".repeat(120)))
+            .collect::<Vec<_>>();
+        let binaries = (0..retained_rows)
+            .map(|i| vec![i as u8; 128])
+            .collect::<Vec<_>>();
+
+        let string_views = StringViewArray::from_iter_values(&strings).slice(0, selected_rows);
+        let binary_views = BinaryViewArray::from_iter_values(&binaries).slice(0, selected_rows);
+        let fields = Fields::from(vec![
+            Field::new("string", DataType::Utf8View, false),
+            Field::new("binary", DataType::BinaryView, false),
+        ]);
+        let inner = StructArray::try_new(
+            fields.clone(),
+            vec![Arc::new(string_views), Arc::new(binary_views)],
+            Some(NullBuffer::from_iter(
+                (0..selected_rows).map(|index| index != 1),
+            )),
+        )
+        .unwrap();
+        let nested_fields = Fields::from(vec![Field::new("inner", DataType::Struct(fields), true)]);
+        let nested = StructArray::try_new(
+            nested_fields.clone(),
+            vec![Arc::new(inner)],
+            Some(NullBuffer::from_iter(
+                (0..selected_rows).map(|index| index != 2),
+            )),
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "nested",
+            DataType::Struct(nested_fields),
+            true,
+        )]));
+
+        RecordBatch::try_new(schema, vec![Arc::new(nested)]).unwrap()
+    }
+
+    async fn encode_flight_data(batch: RecordBatch) -> Vec<FlightData> {
+        let schema = batch.schema();
+        let stream = stream::iter(vec![Ok::<_, FlightError>(batch)]);
+
+        FlightDataEncoderBuilder::new()
+            .with_options(IpcWriteOptions::default())
+            .with_schema(schema)
+            .with_dictionary_handling(DictionaryHandling::Resend)
+            .with_max_flight_data_size(usize::MAX)
+            .build(stream)
+            .try_collect()
+            .await
+            .unwrap()
+    }
+
+    fn encoded_flight_data_size(flight_data: &[FlightData]) -> usize {
+        flight_data.iter().map(Message::encoded_len).sum()
     }
 }
