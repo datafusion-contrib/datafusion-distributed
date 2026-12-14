@@ -24,6 +24,10 @@ impl SessionStateBuilderExt for SessionStateBuilder {
     fn with_distributed_planner(mut self) -> Self {
         let cfg = self.config().get_or_insert_default();
         DistributedConfig::ensure_in_config(cfg);
+        // DataFusion may otherwise replace a UnionExec with InterleaveExec before the distributed
+        // planner can isolate and account for its children independently. Keep this enabled even
+        // when isolation is currently disabled because distributed options can change per query.
+        cfg.options_mut().optimizer.prefer_existing_union = true;
         cfg.options_mut()
             .optimizer
             .enable_physical_uncorrelated_scalar_subquery = false;
@@ -49,5 +53,28 @@ impl SessionStateBuilderExt for SessionStateBuilder {
 
         let prev = std::mem::take(self.query_planner());
         self.with_query_planner(Arc::new(DistributedQueryPlanner { prev }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::prelude::SessionConfig;
+
+    #[test]
+    fn distributed_planner_keeps_union_execs() {
+        let mut builder = SessionStateBuilder::new()
+            .with_config(SessionConfig::new())
+            .with_distributed_planner();
+
+        assert!(
+            builder
+                .config()
+                .as_ref()
+                .expect("distributed planner config")
+                .options()
+                .optimizer
+                .prefer_existing_union
+        );
     }
 }

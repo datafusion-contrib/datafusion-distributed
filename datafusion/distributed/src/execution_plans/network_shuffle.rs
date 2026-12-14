@@ -132,8 +132,9 @@ pub struct NetworkShuffleExec {
 impl NetworkShuffleExec {
     /// Computes the properties advertised by this [NetworkShuffleExec].
     ///
-    /// When `input_task_count > 1`, partition-local equivalence constants from individual
-    /// upstream tasks cannot be assumed to hold across tasks and are cleared.
+    /// When `input_task_count > 1`, partition-local equivalence constants and explicit grouping
+    /// guarantees from individual upstream tasks cannot be assumed to hold across tasks and are
+    /// cleared.
     /// Output ordering is preserved across tasks because [Self::execute] sort-merges incoming
     /// worker streams when sort expressions are present.
     ///
@@ -146,12 +147,13 @@ impl NetworkShuffleExec {
         if input_task_count > 1 {
             let mut eq_properties = input_properties.eq_properties.clone();
             eq_properties.clear_per_partition_constants();
-            Arc::new(PlanProperties::new(
-                eq_properties,
-                input_properties.partitioning.clone(),
-                input_properties.emission_type,
-                input_properties.boundedness,
-            ))
+            eq_properties.clear_groupings();
+            Arc::new(
+                input_properties
+                    .as_ref()
+                    .clone()
+                    .with_eq_properties(eq_properties),
+            )
         } else {
             Arc::clone(input_properties)
         }
@@ -159,12 +161,15 @@ impl NetworkShuffleExec {
 
     pub(crate) fn from_stage(input_stage: Stage, input_properties: Arc<PlanProperties>) -> Self {
         let producer_partitioning = input_properties.partitioning.clone();
-        let properties = Arc::new(PlanProperties::new(
-            input_properties.equivalence_properties().clone(),
-            producer_partitioning.clone(),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ));
+        let input_properties = Arc::new(
+            input_properties
+                .as_ref()
+                .clone()
+                .with_partitioning(producer_partitioning.clone())
+                .with_emission_type(EmissionType::Incremental)
+                .with_boundedness(Boundedness::Bounded),
+        );
+        let properties = Self::compute_properties(&input_properties, input_stage.task_count());
         Self {
             properties,
             producer_partitioning,
@@ -179,12 +184,12 @@ impl NetworkShuffleExec {
     /// a downstream `RepartitionExec` is expected to restore the final partitioning.
     pub(crate) fn to_two_phase_salted(&self) -> Self {
         let output_partitions = self.input_stage.task_count();
-        let properties = Arc::new(PlanProperties::new(
-            self.properties.equivalence_properties().clone(),
-            Partitioning::UnknownPartitioning(output_partitions),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ));
+        let properties = Arc::new(
+            self.properties
+                .as_ref()
+                .clone()
+                .with_partitioning(Partitioning::UnknownPartitioning(output_partitions)),
+        );
         Self {
             properties,
             producer_partitioning: self.producer_partitioning.clone(),
@@ -421,6 +426,85 @@ impl ExecutionPlan for NetworkShuffleExec {
             args.partition(),
             self.properties.partitioning.partition_count(),
             self.schema(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::compute::SortOptions;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::physical_expr::EquivalenceProperties;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::execution_plan::{EvaluationType, SchedulingType};
+
+    #[test]
+    fn task_merge_clears_explicit_grouping_but_preserves_ordering() {
+        let input = properties_with_ordering_and_grouping();
+
+        let single_task = NetworkShuffleExec::compute_properties(&input, 1);
+        assert!(single_task.output_ordering().is_some());
+        assert_eq!(single_task.eq_properties.geq_class().len(), 1);
+
+        let multiple_tasks = NetworkShuffleExec::compute_properties(&input, 2);
+        assert!(multiple_tasks.output_ordering().is_some());
+        assert!(multiple_tasks.eq_properties.geq_class().is_empty());
+        assert_eq!(multiple_tasks.evaluation_type, EvaluationType::Eager);
+        assert_eq!(multiple_tasks.scheduling_type, SchedulingType::Cooperative);
+    }
+
+    #[test]
+    fn shuffle_preserves_repartition_execution_properties() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let column = Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>;
+        let input = Arc::new(EmptyExec::new(Arc::clone(&schema))) as Arc<dyn ExecutionPlan>;
+        let repartition = Arc::new(RepartitionExec::try_new(
+            input,
+            Partitioning::Hash(vec![column], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+        assert_eq!(
+            repartition.properties().evaluation_type,
+            EvaluationType::Eager
+        );
+        assert_eq!(
+            repartition.properties().scheduling_type,
+            SchedulingType::Cooperative
+        );
+
+        let shuffle = NetworkShuffleExec::try_new(repartition, 2)?;
+        assert_eq!(shuffle.properties.evaluation_type, EvaluationType::Eager);
+        assert_eq!(
+            shuffle.properties.scheduling_type,
+            SchedulingType::Cooperative
+        );
+
+        let two_phase = shuffle.to_two_phase_salted();
+        assert_eq!(two_phase.properties.evaluation_type, EvaluationType::Eager);
+        assert_eq!(
+            two_phase.properties.scheduling_type,
+            SchedulingType::Cooperative
+        );
+        Ok(())
+    }
+
+    fn properties_with_ordering_and_grouping() -> Arc<PlanProperties> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let column = Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>;
+        let ordering = PhysicalSortExpr::new(Arc::clone(&column), SortOptions::default());
+        let mut eq_properties = EquivalenceProperties::new_with_orderings(schema, [vec![ordering]]);
+        eq_properties.add_groupings([vec![column]]);
+        Arc::new(
+            PlanProperties::new(
+                eq_properties,
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            )
+            .with_evaluation_type(EvaluationType::Eager)
+            .with_scheduling_type(SchedulingType::Cooperative),
         )
     }
 }

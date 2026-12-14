@@ -855,6 +855,7 @@ mod tests {
             .num_workers(4)
             .distributed_cardinality_effect_task_scale_factor(1.5)
             .distributed_planner(false)
+            .prefer_existing_union(true)
             .broadcast_joins(false)
             .desired_task_count_handler(fractional_leaf_desired_task_count_handler);
         let annotated = annotate_test_plan(test_plan_builder, query).await;

@@ -437,13 +437,15 @@ fn build_flight_data_stream(
     stream: SendableRecordBatchStream,
     compression_type: Option<CompressionType>,
 ) -> datafusion::common::Result<FlightDataEncoder, Status> {
+    let schema = stream.schema();
+    let batch_schema = Arc::clone(&schema);
     let stream = FlightDataEncoderBuilder::new()
         .with_options(
             IpcWriteOptions::default()
                 .try_with_compression(compression_type)
                 .map_err(|err| Status::internal(err.to_string()))?,
         )
-        .with_schema(stream.schema())
+        .with_schema(schema)
         // This tells the encoder to send dictionaries across the wire as-is.
         // The alternative (`DictionaryHandling::Hydrate`) would expand the dictionaries
         // into their value types, which can potentially blow up the size of the data transfer.
@@ -466,9 +468,28 @@ fn build_flight_data_stream(
             stream
                 // Apply garbage collection of dictionary and view arrays before sending over the network
                 .and_then(|rb| std::future::ready(garbage_collect_arrays(rb)))
+                // DataFusion plans can retain field qualifiers or metadata that an operator does not
+                // copy onto its output batches. Arrow 60 validates the advertised Flight schema
+                // exactly, so rebuild each compatible batch with the plan schema before encoding.
+                .and_then(move |rb| {
+                    let schema = Arc::clone(&batch_schema);
+                    std::future::ready(replace_batch_schema(rb, schema))
+                })
                 .map_err(|err| FlightError::Tonic(Box::new(datafusion_error_to_tonic_status(err)))),
         );
     Ok(stream)
+}
+
+fn replace_batch_schema(
+    batch: RecordBatch,
+    schema: Arc<Schema>,
+) -> datafusion::common::Result<RecordBatch> {
+    let (_, arrays, row_count) = batch.into_parts();
+    Ok(RecordBatch::try_new_with_options(
+        schema,
+        arrays,
+        &RecordBatchOptions::new().with_row_count(Some(row_count)),
+    )?)
 }
 
 /// Garbage collects values sub-arrays.
@@ -525,6 +546,7 @@ fn check_task_key_headers(metadata: &MetadataMap, task_key: &TaskKey) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::datatypes::{DataType, Field};
     use datafusion::physical_expr::expressions::lit;
     use datafusion::prelude::SessionContext;
 
@@ -551,6 +573,20 @@ mod tests {
         };
         assert_eq!(encoded.expression_id, 42);
         assert_eq!(encoded.expression_proto, expected);
+    }
+
+    #[test]
+    fn replace_batch_schema_uses_the_advertised_flight_schema() {
+        let field = Field::new("value", DataType::Int64, true);
+        let batch = RecordBatch::new_empty(Arc::new(Schema::new(vec![field.clone()])));
+        let schema = Arc::new(
+            Schema::new(vec![field]).with_metadata([("qualified".to_string(), "true".to_string())]),
+        );
+
+        let batch = replace_batch_schema(batch, Arc::clone(&schema)).unwrap();
+
+        assert_eq!(batch.schema_ref(), &schema);
+        assert_eq!(batch.num_rows(), 0);
     }
 
     #[test]

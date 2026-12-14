@@ -8,11 +8,8 @@ pub(super) fn scale_partitioning_props(
     props: &Arc<PlanProperties>,
     f: impl FnOnce(usize) -> usize,
 ) -> Result<Arc<PlanProperties>> {
-    Ok(Arc::new(PlanProperties::new(
-        props.eq_properties.clone(),
+    Ok(Arc::new(props.as_ref().clone().with_partitioning(
         scale_partitioning(&props.partitioning, f)?,
-        props.emission_type,
-        props.boundedness,
     )))
 }
 
@@ -47,5 +44,37 @@ pub(super) fn scale_partitioning(
         Partitioning::Range(_) => not_impl_err!(
             "scaling up range partitioned data is not supported. See https://github.com/datafusion-contrib/datafusion-distributed/issues/628"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::physical_expr::EquivalenceProperties;
+    use datafusion::physical_plan::execution_plan::{
+        Boundedness, EmissionType, EvaluationType, SchedulingType,
+    };
+
+    #[test]
+    fn scaling_partitioning_preserves_execution_properties() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let properties = Arc::new(
+            PlanProperties::new(
+                EquivalenceProperties::new(schema),
+                Partitioning::RoundRobinBatch(2),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            )
+            .with_evaluation_type(EvaluationType::Eager)
+            .with_scheduling_type(SchedulingType::Cooperative),
+        );
+
+        let scaled = scale_partitioning_props(&properties, |count| count * 2)?;
+
+        assert_eq!(scaled.partitioning.partition_count(), 4);
+        assert_eq!(scaled.evaluation_type, EvaluationType::Eager);
+        assert_eq!(scaled.scheduling_type, SchedulingType::Cooperative);
+        Ok(())
     }
 }

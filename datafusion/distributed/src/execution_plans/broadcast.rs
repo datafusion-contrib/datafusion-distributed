@@ -7,6 +7,7 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::execution_plan::{EvaluationType, SchedulingType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties, internal_err,
@@ -96,7 +97,9 @@ impl BroadcastExec {
         let output_partition_count = input_partition_count * consumer_task_count;
 
         let properties = <PlanProperties as Clone>::clone(&input.properties().clone())
-            .with_partitioning(Partitioning::UnknownPartitioning(output_partition_count));
+            .with_partitioning(Partitioning::UnknownPartitioning(output_partition_count))
+            .with_evaluation_type(EvaluationType::Eager)
+            .with_scheduling_type(SchedulingType::NonCooperative);
 
         let queues = (0..input_partition_count)
             .map(|_| OnceLock::new())
@@ -654,6 +657,25 @@ mod tests {
         for (idx, expected_value) in expected.iter().enumerate() {
             assert_eq!(values.value(idx), *expected_value);
         }
+    }
+
+    #[test]
+    fn broadcast_exec_is_eager_and_non_cooperative() {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let input = Arc::new(MockExec::new(vec![], schema)) as Arc<dyn ExecutionPlan>;
+        assert_eq!(input.properties().evaluation_type, EvaluationType::Lazy);
+        assert_eq!(
+            input.properties().scheduling_type,
+            SchedulingType::NonCooperative
+        );
+
+        let broadcast = BroadcastExec::new(input, 2);
+
+        assert_eq!(broadcast.properties.evaluation_type, EvaluationType::Eager);
+        assert_eq!(
+            broadcast.properties.scheduling_type,
+            SchedulingType::NonCooperative
+        );
     }
 
     fn buffered_len<T: Clone>(queue: &BroadcastQueue<T>) -> usize {

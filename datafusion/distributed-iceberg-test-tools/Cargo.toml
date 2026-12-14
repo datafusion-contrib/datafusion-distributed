@@ -14,8 +14,8 @@ datafusion = { workspace = true, features = ["parquet", "sql"] }
 # The test harness runs distributed queries on in-memory workers.
 datafusion-distributed = { path = "../distributed", features = ["integration"] }
 datafusion-proto = { workspace = true }
-# Match datafusion-distributed-iceberg's iceberg-rust revision so tables share one type.
-iceberg = { git = "https://github.com/apache/iceberg-rust.git", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07" }
+# Match datafusion-distributed-iceberg's Arrow 60 iceberg-rust revision so tables share one type.
+iceberg = { git = "https://github.com/DataDog/iceberg-rust.git", rev = "17ade36f4076285962d470f435ef478c8e38e7d2" }
 rand = { version = "0.10", default-features = false, features = ["alloc"] }
 rand_pcg = "0.10"
 tempfile = "3.18"

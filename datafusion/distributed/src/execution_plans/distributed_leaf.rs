@@ -2,7 +2,8 @@ use crate::DistributedTaskContext;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Result, Statistics, exec_err, not_impl_err, plan_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::equivalence::GroupingEquivalenceClass;
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_expr_common::metrics::MetricsSet;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, StatisticsArgs,
@@ -114,6 +115,17 @@ impl DistributedLeafExec {
                     return plan_err!("Different output orderings where provided in two different variants of DistributedLeafExec: {prev_output_ordering:?} vs {new_output_ordering:?}");
                 }
 
+                if !grouping_properties_match(
+                    &prev.eq_properties,
+                    &plan_properties.eq_properties,
+                )? {
+                    return plan_err!(
+                        "Different grouping properties where provided in two different variants of DistributedLeafExec: {:?} vs {:?}",
+                        prev.eq_properties.geq_class(),
+                        plan_properties.eq_properties.geq_class()
+                    );
+                }
+
                 Ok(plan)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -148,6 +160,30 @@ impl DistributedLeafExec {
     pub(crate) fn to_task_specialized(&self, task_i: usize) -> Arc<dyn ExecutionPlan> {
         Arc::clone(&self.variants[task_i])
     }
+}
+
+fn grouping_properties_match(
+    lhs: &EquivalenceProperties,
+    rhs: &EquivalenceProperties,
+) -> Result<bool> {
+    fn all_satisfied_by(
+        groupings: &GroupingEquivalenceClass,
+        properties: &EquivalenceProperties,
+    ) -> Result<bool> {
+        for grouping in groupings.iter() {
+            if !properties.grouping_satisfy(grouping.iter().cloned())? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    let lhs_normalized = lhs.normalized_geq_class();
+    let rhs_normalized = rhs.normalized_geq_class();
+    Ok(all_satisfied_by(lhs.geq_class(), rhs)?
+        && all_satisfied_by(rhs.geq_class(), lhs)?
+        && all_satisfied_by(&lhs_normalized, rhs)?
+        && all_satisfied_by(&rhs_normalized, lhs)?)
 }
 
 impl DisplayAs for DistributedLeafExec {
@@ -227,7 +263,13 @@ impl ExecutionPlan for DistributedLeafExec {
 mod tests {
     use super::*;
     use crate::test_utils::plans::TestPlanBuilder;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::common::tree_node::TreeNode;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
+    use datafusion::physical_plan::ExecutionPlanProperties;
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::test::TestMemoryExec;
 
     #[tokio::test]
     async fn exposes_original_leaf_expressions() -> Result<()> {
@@ -252,6 +294,119 @@ mod tests {
         })?;
 
         assert!(expression_count > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_variants_with_different_grouping_properties() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let grouped = TestMemoryExec::try_new(&[vec![]], Arc::clone(&schema), None)?
+            .try_with_grouping_information(vec![vec![Arc::new(Column::new("a", 0))]])?;
+        let grouped = Arc::new(grouped) as Arc<dyn ExecutionPlan>;
+        let ungrouped =
+            Arc::new(TestMemoryExec::try_new(&[vec![]], schema, None)?) as Arc<dyn ExecutionPlan>;
+
+        let err =
+            DistributedLeafExec::try_new(Arc::clone(&grouped), [Arc::clone(&grouped), ungrouped])
+                .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("Different grouping properties where provided")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_variants_with_different_normalized_grouping_properties() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let grouped = TestMemoryExec::try_new(&[vec![]], schema, None)?
+            .try_with_grouping_information(vec![vec![
+                Arc::new(Column::new("a", 0)),
+                Arc::new(Column::new("b", 1)),
+            ]])?;
+        let grouped = Arc::new(grouped) as Arc<dyn ExecutionPlan>;
+        let grouped_with_constant = Arc::new(FilterExec::try_new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("b", 1)),
+                Operator::Eq,
+                lit(1_i64),
+            )),
+            Arc::clone(&grouped),
+        )?) as Arc<dyn ExecutionPlan>;
+
+        assert_eq!(
+            grouped.equivalence_properties().geq_class(),
+            grouped_with_constant.equivalence_properties().geq_class()
+        );
+        assert_ne!(
+            grouped.equivalence_properties().normalized_geq_class(),
+            grouped_with_constant
+                .equivalence_properties()
+                .normalized_geq_class()
+        );
+
+        let err =
+            DistributedLeafExec::try_new(Arc::clone(&grouped), [grouped, grouped_with_constant])
+                .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("Different grouping properties where provided")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_variants_with_different_raw_grouping_properties() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let grouped_by_a_and_b = TestMemoryExec::try_new(&[vec![]], Arc::clone(&schema), None)?
+            .try_with_grouping_information(vec![vec![
+                Arc::new(Column::new("a", 0)),
+                Arc::new(Column::new("b", 1)),
+            ]])?;
+        let grouped_by_a_and_b = Arc::new(grouped_by_a_and_b) as Arc<dyn ExecutionPlan>;
+        let grouped_by_a_with_constant_b = Arc::new(FilterExec::try_new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("b", 1)),
+                Operator::Eq,
+                lit(1_i64),
+            )),
+            Arc::clone(&grouped_by_a_and_b),
+        )?) as Arc<dyn ExecutionPlan>;
+        let grouped_by_a = TestMemoryExec::try_new(&[vec![]], schema, None)?
+            .try_with_grouping_information(vec![vec![Arc::new(Column::new("a", 0))]])?;
+        let grouped_by_a = Arc::new(grouped_by_a) as Arc<dyn ExecutionPlan>;
+
+        assert_ne!(
+            grouped_by_a_with_constant_b
+                .equivalence_properties()
+                .geq_class(),
+            grouped_by_a.equivalence_properties().geq_class()
+        );
+        assert_eq!(
+            grouped_by_a_with_constant_b
+                .equivalence_properties()
+                .normalized_geq_class(),
+            grouped_by_a.equivalence_properties().normalized_geq_class()
+        );
+
+        let err = DistributedLeafExec::try_new(
+            Arc::clone(&grouped_by_a_with_constant_b),
+            [grouped_by_a_with_constant_b, grouped_by_a],
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("Different grouping properties where provided")
+        );
         Ok(())
     }
 }

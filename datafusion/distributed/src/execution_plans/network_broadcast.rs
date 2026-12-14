@@ -125,12 +125,29 @@ pub struct NetworkBroadcastExec {
 }
 
 impl NetworkBroadcastExec {
+    fn compute_properties(
+        input_properties: &Arc<PlanProperties>,
+        input_task_count: usize,
+    ) -> Arc<PlanProperties> {
+        let mut eq_properties = input_properties.eq_properties.clone();
+        if input_task_count > 1 {
+            eq_properties.clear_per_partition_constants();
+            eq_properties.clear_orderings();
+            eq_properties.clear_groupings();
+        }
+        Arc::new(
+            input_properties
+                .as_ref()
+                .clone()
+                .with_eq_properties(eq_properties)
+                .with_partitioning(Partitioning::UnknownPartitioning(
+                    input_properties.partitioning.partition_count(),
+                )),
+        )
+    }
+
     pub(crate) fn from_stage(input_stage: Stage, input_properties: Arc<PlanProperties>) -> Self {
-        let input_partition_count = input_properties.partitioning.partition_count();
-        let properties = Arc::new(
-            PlanProperties::clone(&input_properties)
-                .with_partitioning(Partitioning::UnknownPartitioning(input_partition_count)),
-        );
+        let properties = Self::compute_properties(&input_properties, input_stage.task_count());
 
         Self {
             properties,
@@ -167,6 +184,8 @@ impl NetworkBoundary for NetworkBroadcastExec {
     fn with_input_stage(&self, input_stage: Stage) -> Result<Arc<dyn NetworkBoundary>> {
         let mut self_clone = self.clone();
         self_clone.worker_connections = WorkerConnectionPool::new(input_stage.task_count());
+        self_clone.properties =
+            Self::compute_properties(&self.properties, input_stage.task_count());
         self_clone.input_stage = input_stage;
         Ok(Arc::new(self_clone))
     }
@@ -290,6 +309,52 @@ impl ExecutionPlan for NetworkBroadcastExec {
             args.partition(),
             self.properties.output_partitioning().partition_count(),
             self.schema(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::compute::SortOptions;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::physical_expr::EquivalenceProperties;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
+    use datafusion::physical_plan::execution_plan::{
+        Boundedness, EmissionType, EvaluationType, SchedulingType,
+    };
+
+    #[test]
+    fn task_merge_clears_ordering_and_explicit_grouping() {
+        let input = properties_with_ordering_and_grouping();
+
+        let single_task = NetworkBroadcastExec::compute_properties(&input, 1);
+        assert!(single_task.output_ordering().is_some());
+        assert_eq!(single_task.eq_properties.geq_class().len(), 1);
+
+        let multiple_tasks = NetworkBroadcastExec::compute_properties(&input, 2);
+        assert!(multiple_tasks.output_ordering().is_none());
+        assert!(multiple_tasks.eq_properties.geq_class().is_empty());
+        assert_eq!(multiple_tasks.evaluation_type, EvaluationType::Eager);
+        assert_eq!(multiple_tasks.scheduling_type, SchedulingType::Cooperative);
+    }
+
+    fn properties_with_ordering_and_grouping() -> Arc<PlanProperties> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let column = Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>;
+        let ordering = PhysicalSortExpr::new(Arc::clone(&column), SortOptions::default());
+        let mut eq_properties = EquivalenceProperties::new_with_orderings(schema, [vec![ordering]]);
+        eq_properties.add_groupings([vec![column]]);
+        Arc::new(
+            PlanProperties::new(
+                eq_properties,
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            )
+            .with_evaluation_type(EvaluationType::Eager)
+            .with_scheduling_type(SchedulingType::Cooperative),
         )
     }
 }
