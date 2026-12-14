@@ -67,7 +67,8 @@ pub use protocol::{
     get_distributed_channel_resolver,
 };
 pub use stage::{
-    DistributedTaskContext, Stage, display_plan_ascii, display_plan_graphviz, explain_analyze,
+    DistributedTaskContext, Stage, display_plan_ascii, display_plan_ascii_with_format,
+    display_plan_graphviz, explain_analyze,
 };
 pub use statistics::RuntimeStatistics;
 pub use work_unit_feed::{
