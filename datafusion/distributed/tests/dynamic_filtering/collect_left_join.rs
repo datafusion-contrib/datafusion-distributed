@@ -1,8 +1,10 @@
 #[cfg(test)]
 mod tests {
-    use crate::dynamic_filtering::common::TestQuery;
+    use crate::dynamic_filtering::common::{TestQuery, execute_query_and_display};
     use datafusion::common::Result;
-    use datafusion_distributed::assert_snapshot;
+    use datafusion_distributed::test_utils::localhost::start_localhost_context;
+    use datafusion_distributed::test_utils::parquet::register_parquet_tables;
+    use datafusion_distributed::{DefaultSessionBuilder, DistributedExt, assert_snapshot};
 
     /// Collecting filters for display must preserve filters executed in the head stage.
     #[tokio::test]
@@ -53,6 +55,70 @@ mod tests {
           └──────────────────────────────────────────────────
         ");
 
+        Ok(())
+    }
+
+    /// A CollectLeft HashJoinExec in the head stage propagates its dynamic filter to remote
+    /// worker consumers below a network boundary.
+    #[tokio::test]
+    async fn head_stage_producer_to_remote_consumers() -> Result<()> {
+        let (ctx, _guard, _) = start_localhost_context(2, DefaultSessionBuilder).await;
+        let ctx = ctx
+            .with_distributed_broadcast_joins(false)?
+            .with_distributed_dynamic_filter_collection(true)?
+            .with_distributed_remote_dynamic_filters(true)?;
+        register_parquet_tables(&ctx).await?;
+
+        let display = execute_query_and_display(
+            &ctx,
+            r#"
+                SELECT COUNT(*)
+                FROM (
+                    SELECT DISTINCT "RainToday" AS key
+                    FROM weather
+                ) build
+                RIGHT SEMI JOIN (
+                    SELECT DISTINCT "RainToday" AS key
+                    FROM weather
+                ) probe ON build.key = probe.key
+            "#,
+            1,
+            true,
+            false,
+        )
+        .await?;
+
+        assert_snapshot!(display, @"
+        ┌───── DistributedExec
+        │ ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+        │   AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+        │     CoalescePartitionsExec
+        │       AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+        │         HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(key@0, key@0)], projection=[]
+        │           CoalescePartitionsExec
+        │             [Stage 2] => NetworkCoalesceExec: output_partitions=6, input_tasks=2
+        │           AggregateExec: mode=FinalPartitioned, gby=[key@0 as key], aggr=[]
+        │             [Stage 3] => NetworkShuffleExec: output_partitions=3, input_tasks=2
+        └──────────────────────────────────────────────────
+          ┌───── Stage 2 ── tasks=2, partitions=3
+          │ AggregateExec: mode=FinalPartitioned, gby=[key@0 as key], aggr=[]
+          │   [Stage 1] => NetworkShuffleExec: output_partitions=3, input_tasks=2
+          └──────────────────────────────────────────────────
+            ┌───── Stage 1 ── tasks=2, partitions=6
+            │ RepartitionExec: partitioning=Hash([key@0], 6), input_partitions=3
+            │   AggregateExec: mode=Partial, gby=[key@0 as key], aggr=[]
+            │     DistributedLeafExec:
+            │       t0: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000000.parquet:<int>..<int>, /testdata/weather/result-000001.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[RainToday@19 as key], file_type=parquet
+            │       t1: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000001.parquet:<int>..<int>, /testdata/weather/result-000002.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[RainToday@19 as key], file_type=parquet
+            └──────────────────────────────────────────────────
+          ┌───── Stage 3 ── tasks=2, partitions=3
+          │ RepartitionExec: partitioning=Hash([key@0], 3), input_partitions=3
+          │   AggregateExec: mode=Partial, gby=[key@0 as key], aggr=[]
+          │     DistributedLeafExec:
+          │       t0: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000000.parquet:<int>..<int>, /testdata/weather/result-000001.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[RainToday@19 as key], file_type=parquet, predicate=DynamicFilter [ expression_id_0_hash_0 ], dynamic_rg_pruning=eligible
+          │       t1: DataSourceExec: file_groups={3 groups: [[/testdata/weather/result-000000.parquet:<int>..<int>], [/testdata/weather/result-000001.parquet:<int>..<int>, /testdata/weather/result-000002.parquet:<int>..<int>], [/testdata/weather/result-000002.parquet:<int>..<int>]]}, projection=[RainToday@19 as key], file_type=parquet, predicate=DynamicFilter [ expression_id_0_hash_0 ], dynamic_rg_pruning=eligible
+          └──────────────────────────────────────────────────
+        ");
         Ok(())
     }
 

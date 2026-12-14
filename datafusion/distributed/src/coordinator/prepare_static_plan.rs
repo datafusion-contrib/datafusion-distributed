@@ -32,30 +32,20 @@ pub(super) async fn prepare_static_plan(
         let Some(stage_plan) = stage.local_plan() else {
             return exec_err!("Input stage from network boundary was not in Local state");
         };
-        let mut stage_coordinator = query_coordinator.stage_coordinator(
+        let stage_coordinator = query_coordinator.stage_coordinator(
             stage_plan,
             stage.query_id(),
             stage.num(),
             stage.task_count(),
         );
-        let mut futures = Vec::with_capacity(stage.task_count());
-        for task_i in 0..stage.task_count() {
-            futures.push(stage_coordinator.init_bidirectional_stream(task_i));
-        }
-        let results = futures::future::try_join_all(futures).await?;
 
-        let mut workers = Vec::with_capacity(stage.task_count());
-        for (task_i, (url, worker_tx, worker_stream)) in results.into_iter().enumerate() {
-            workers.push(url);
-            stage_coordinator.worker_to_coordinator_task(task_i, worker_stream);
-            stage_coordinator.coordinator_to_worker_task(task_i, worker_tx)?;
-        }
-        stage_coordinator.seal_dynamic_filter_stage()?;
+        let worker_connection_result = stage_coordinator.connect_to_workers().await?;
+
         Ok(Transformed::yes(nb.with_input_stage(Stage::Remote(
             RemoteStage {
                 query_id: stage.query_id(),
                 num: stage.num(),
-                workers,
+                workers: worker_connection_result.per_task_worker_locations,
                 runtime_stats: Arc::new(RuntimeStatistics::default()),
             },
         ))?))

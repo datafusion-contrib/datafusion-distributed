@@ -10,6 +10,9 @@ use uuid::Uuid;
 /// Creates a temporary Parquet file from RecordBatches and registers it with the SessionContext
 /// under the provided table name. Returns the file name.
 ///
+/// Each batch is written as its own row group, so scans of the file can be split across
+/// several partitions.
+///
 /// TODO: consider expanding this to support partitioned data
 pub async fn register_temp_parquet_table(
     table_name: &str,
@@ -40,6 +43,7 @@ pub async fn register_temp_parquet_table(
 
     for batch in batches {
         writer.write(&batch)?;
+        writer.flush()?;
     }
     writer.close()?;
 

@@ -1,3 +1,4 @@
+use crate::grpc::ServerExt;
 use crate::{DistributedExt, SessionStateBuilderExt, Worker, WorkerResolver, WorkerSessionBuilder};
 use async_trait::async_trait;
 use datafusion::common::DataFusionError;
@@ -58,6 +59,7 @@ where
 
         join_set.spawn(async move {
             Server::builder()
+                .with_distributed_datafusion_defaults()
                 .http2_max_header_list_size(MAX_HEADER_LIST_BYTES)
                 .add_service(worker.into_worker_server())
                 .serve_with_incoming(incoming)
@@ -121,6 +123,7 @@ pub async fn spawn_worker_service(
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(incoming);
 
     Ok(Server::builder()
+        .with_distributed_datafusion_defaults()
         .add_service(endpoint.into_worker_server())
         .serve_with_incoming(incoming)
         .await?)

@@ -3,7 +3,7 @@ mod tests {
     use datafusion_datasets::{
         output::TESTDATA_ROOT, parquet_layout::ParquetLayout, register_tables, tpch,
     };
-    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_context;
+    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
     use datafusion_distributed::{
         DefaultSessionBuilder, DistributedExt, assert_snapshot, display_plan_ascii,
     };
@@ -1453,7 +1453,7 @@ mod tests {
 
     // test_tpch_query generates and displays a distributed plan for each TPC-H query.
     async fn test_tpch_query(query_id: &str) -> Result<String, Box<dyn Error>> {
-        let d_ctx = start_in_memory_context(NUM_WORKERS, DefaultSessionBuilder).await;
+        let d_ctx = start_in_memory_cluster(NUM_WORKERS, DefaultSessionBuilder).await;
         let data_dir = ensure_tpch_data(TPCH_SCALE_FACTOR, TPCH_MAX_FILE_SIZE).await;
         let sql = tpch::get_query(query_id)?;
         d_ctx

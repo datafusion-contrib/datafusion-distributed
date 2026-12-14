@@ -2,7 +2,7 @@
 mod tests {
     use datafusion::error::Result;
     use datafusion_datasets::{clickbench, output::TESTDATA_ROOT, register_tables};
-    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_context;
+    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
     use datafusion_distributed::{
         DefaultSessionBuilder, DistributedExec, DistributedExt, assert_snapshot, display_plan_ascii,
     };
@@ -1109,7 +1109,7 @@ mod tests {
 
         let query_sql = clickbench::get_query(query_id)?;
 
-        let d_ctx = start_in_memory_context(NUM_WORKERS, DefaultSessionBuilder).await;
+        let d_ctx = start_in_memory_cluster(NUM_WORKERS, DefaultSessionBuilder).await;
         d_ctx
             .state_ref()
             .write()

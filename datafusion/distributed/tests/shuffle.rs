@@ -179,7 +179,7 @@ mod tpch_two_phase_tests {
     use datafusion_datasets::{
         output::TESTDATA_ROOT, parquet_layout::ParquetLayout, register_tables, tpch,
     };
-    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_context;
+    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
     use datafusion_distributed::{
         DefaultSessionBuilder, DistributedExt, assert_snapshot, display_plan_ascii,
     };
@@ -459,7 +459,7 @@ mod tpch_two_phase_tests {
     }
 
     async fn run_two_phase_plan_test(query_id: &str) -> Result<String, Box<dyn Error>> {
-        let d_ctx = start_in_memory_context(NUM_WORKERS, DefaultSessionBuilder).await;
+        let d_ctx = start_in_memory_cluster(NUM_WORKERS, DefaultSessionBuilder).await;
         let data_dir = ensure_plan_tpch_data(PLAN_SCALE_FACTOR, PLAN_MAX_FILE_SIZE).await;
         let sql = tpch::get_query(query_id)?;
         d_ctx
@@ -514,7 +514,7 @@ mod tpch_two_phase_tests {
     }
 
     async fn run_two_phase_correctness_test(sql: String) -> Result<(), Box<dyn Error>> {
-        let d_ctx = start_in_memory_context(NUM_WORKERS, DefaultSessionBuilder).await;
+        let d_ctx = start_in_memory_cluster(NUM_WORKERS, DefaultSessionBuilder).await;
         let d_ctx = d_ctx
             .with_distributed_file_scan_config_bytes_per_partition(
                 FILE_SCAN_CONFIG_BYTES_PER_PARTITION,

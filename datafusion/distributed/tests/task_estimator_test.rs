@@ -7,7 +7,7 @@ mod tests {
     use datafusion_distributed::{
         DistributedExt, WorkerQueryContext, assert_snapshot, display_plan_ascii,
         test_utils::{
-            in_memory_channel_resolver::start_in_memory_context,
+            in_memory_channel_resolver::start_in_memory_cluster,
             routing::{
                 URLEmitterExtensionCodec, URLEmitterFunction, UrlEmitterRouteTaskHandler,
                 url_emitter_desired_task_count, url_emitter_scale_up_leaf_node,
@@ -384,7 +384,7 @@ mod tests {
     }
 
     async fn run_query(sql: &str) -> Result<(String, String), DataFusionError> {
-        let mut ctx = start_in_memory_context(NUM_WORKERS, build_state).await;
+        let mut ctx = start_in_memory_cluster(NUM_WORKERS, build_state).await;
         ctx.set_distributed_desired_task_count_handler(url_emitter_desired_task_count);
         ctx.set_distributed_scale_up_leaf_node_handler(url_emitter_scale_up_leaf_node);
         ctx.set_distributed_route_task_handler(UrlEmitterRouteTaskHandler);

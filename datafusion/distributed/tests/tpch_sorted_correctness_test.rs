@@ -5,7 +5,7 @@ mod tests {
     use datafusion_datasets::{
         output::TESTDATA_ROOT, parquet_layout::ParquetLayout, register_tables, tpch,
     };
-    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_context;
+    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
     use datafusion_distributed::{DefaultSessionBuilder, DistributedExt};
     use futures::TryStreamExt;
     use std::error::Error;
@@ -139,7 +139,7 @@ mod tests {
     // test_tpch_query runs each TPC-H query twice - once in a distributed manner and once
     // in a non-distributed manner. For each query, it asserts that the results are identical.
     async fn test_tpch_query(sql: String) -> Result<(), Box<dyn Error>> {
-        let d_ctx = start_in_memory_context(NUM_WORKERS, DefaultSessionBuilder).await;
+        let d_ctx = start_in_memory_cluster(NUM_WORKERS, DefaultSessionBuilder).await;
         let mut d_ctx = d_ctx.with_distributed_broadcast_joins(true)?;
         if std::env::var(ADAPTIVE_ENV_VAR).unwrap_or_default() == "true" {
             d_ctx.set_distributed_dynamic_task_count(true)?;

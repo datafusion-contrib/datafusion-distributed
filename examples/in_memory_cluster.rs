@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use datafusion::common::DataFusionError;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
+use datafusion_distributed::grpc::{EndpointExt, ServerExt};
 use datafusion_distributed::{
     ChannelResolver, DistributedExt, SessionStateBuilderExt, Worker, WorkerChannel,
     WorkerQueryContext, WorkerResolver, display_plan_ascii, grpc,
@@ -75,6 +76,7 @@ impl InMemoryChannelResolver {
         let mut client = Some(client);
         let channel = Endpoint::try_from(DUMMY_URL)
             .expect("Invalid dummy URL for building an endpoint. This should never happen")
+            .with_distributed_datafusion_defaults()
             .connect_with_connector_lazy(tower::service_fn(move |_| {
                 let client = client
                     .take()
@@ -95,6 +97,7 @@ impl InMemoryChannelResolver {
         #[allow(clippy::disallowed_methods)]
         tokio::spawn(async move {
             Server::builder()
+                .with_distributed_datafusion_defaults()
                 .add_service(endpoint.into_worker_server())
                 .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server)))
                 .await

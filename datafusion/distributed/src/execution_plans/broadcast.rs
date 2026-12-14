@@ -1,4 +1,4 @@
-use crate::common::{OnceLockResult, require_one_child};
+use crate::common::{OnceLockResult, catch_panic, require_one_child};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::runtime::SpawnedTask;
@@ -7,6 +7,7 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties, internal_err,
@@ -199,26 +200,34 @@ impl ExecutionPlan for BroadcastExec {
             let task = SpawnedTask::spawn(async move {
                 let mem_consumer = MemoryConsumer::new(format!("BroadcastExec[{real_partition}]"));
 
-                loop {
-                    let msg = tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        msg = stream.next() => msg,
-                    };
-                    let Some(msg) = msg else { break };
-                    match msg {
-                        Ok(record_batch) => {
-                            let reservation = mem_consumer.clone_with_new_id().register(&pool);
-                            reservation.grow(record_batch.get_array_memory_size());
-                            if !queue.push(Ok((record_batch, Arc::new(reservation)))) {
-                                // If there are no remaining readers, short-circuit.
+                let produced = catch_panic(async {
+                    loop {
+                        let msg = tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            msg = stream.next() => msg,
+                        };
+                        let Some(msg) = msg else { break };
+                        match msg {
+                            Ok(record_batch) => {
+                                let reservation = mem_consumer.clone_with_new_id().register(&pool);
+                                reservation.grow(record_batch.get_array_memory_size());
+                                if !queue.push(Ok((record_batch, Arc::new(reservation)))) {
+                                    // If there are no remaining readers, short-circuit.
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                let _ = queue.push(Err(Arc::new(err)));
                                 break;
                             }
                         }
-                        Err(err) => {
-                            let _ = queue.push(Err(Arc::new(err)));
-                            break;
-                        }
                     }
+                })
+                .await;
+                // Without this, the panic would drop `queue`, and its readers would see the
+                // input partition as complete.
+                if let Err(err) = produced {
+                    let _ = queue.push(Err(Arc::new(err)));
                 }
             });
 
@@ -243,6 +252,10 @@ impl ExecutionPlan for BroadcastExec {
 
     fn schema(&self) -> SchemaRef {
         self.input.schema()
+    }
+
+    fn cardinality_effect(&self) -> CardinalityEffect {
+        CardinalityEffect::Equal
     }
 }
 

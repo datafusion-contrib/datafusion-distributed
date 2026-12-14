@@ -178,7 +178,7 @@ async fn register_range_partitioned_table(
     Ok(())
 }
 
-async fn execute_query_and_display(
+pub(crate) async fn execute_query_and_display(
     ctx: &SessionContext,
     sql: &str,
     expected_rows: usize,

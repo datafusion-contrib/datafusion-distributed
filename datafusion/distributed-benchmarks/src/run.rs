@@ -25,7 +25,9 @@ use crate::stats::stats_estimation_q_error;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::instant::Instant;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{config_datafusion_err, config_err, exec_err, not_impl_err};
+use datafusion::common::{
+    config_datafusion_err, config_err, exec_datafusion_err, exec_err, not_impl_err,
+};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateBuilder;
@@ -63,8 +65,8 @@ use url::Url;
 #[structopt(verbatim_doc_comment)]
 pub struct RunOpt {
     /// Query number. If not specified, runs all queries
-    #[structopt(short, long, alias = "queries", use_delimiter = true)]
-    pub query: Vec<String>,
+    #[structopt(short, long, alias = "query", use_delimiter = true)]
+    pub queries: Vec<String>,
 
     /// Path to data files
     #[structopt(long)]
@@ -238,17 +240,38 @@ impl RunOpt {
         eprintln!("Config: {config_entries:?}");
         let mut benchmark_run = BenchmarkRun::new(self.dataset.clone(), local_workers.ports.len());
 
-        for (id, sql) in queries_for_dataset(dataset_suite)? {
-            if !self.query.is_empty() && !self.query.contains(&id.to_string()) {
-                continue;
-            }
-            let query_id = id;
-            let query_run = self.benchmark_query(&query_id, &sql, &ctx).await;
-            if let Err(e) = &query_run {
-                eprintln!("{query_id} failed: {e:?}");
-            }
-            benchmark_run.results.push(query_run?);
+        let dataset_queries: Vec<_> = queries_for_dataset(dataset_suite)?
+            .into_iter()
+            .filter(|(id, _)| self.queries.is_empty() || self.queries.contains(id))
+            .collect();
+
+        let mut bench_queries: Vec<BenchResult> = dataset_queries
+            .iter()
+            .map(|(id, _)| BenchResult {
+                id: id.clone(),
+                dataset: self.dataset.clone(),
+                iterations: vec![],
+            })
+            .collect();
+
+        let mut iterations = 5; // Default to 5 iterations.
+        if self.debug {
+            iterations = 1;
         }
+        if let Some(value) = self.iterations {
+            iterations = value
+        }
+
+        for i in 0..iterations {
+            for ((id, sql), bench_query) in dataset_queries.iter().zip(bench_queries.iter_mut()) {
+                let query_run = self.benchmark_query(id, i, sql, &ctx).await;
+                if let Err(e) = &query_run {
+                    eprintln!("{id} failed: {e:?}");
+                }
+                bench_query.iterations.push(query_run?);
+            }
+        }
+        benchmark_run.results = bench_queries;
 
         benchmark_run.compare_with_previous()?;
         benchmark_run.store()?;
@@ -258,124 +281,107 @@ impl RunOpt {
     async fn benchmark_query(
         &self,
         id: &str,
+        i: usize,
         sql: &str,
         ctx: &SessionContext,
-    ) -> Result<BenchResult> {
+    ) -> Result<QueryIter> {
         let dynamic =
             DistributedConfig::from_session_config(&ctx.copied_config())?.dynamic_task_count;
-        let mut bench_query = BenchResult {
-            id: id.to_string(),
-            dataset: self.dataset.clone(),
-            iterations: vec![],
-        };
-        let mut iterations = 5; // Default to 5 iterations.
-        if self.debug {
-            iterations = 1;
-        }
-        if let Some(value) = self.iterations {
-            iterations = value
-        }
 
-        'outer: for i in 0..iterations {
-            let start = Instant::now();
-            record_query_iteration_start(id, i);
+        let start = Instant::now();
+        record_query_iteration_start(id, i);
 
-            for query in sql.split(";").map(|v| v.trim()) {
-                if query.starts_with("create") || query.starts_with("drop") {
-                    // `SessionContext::sql` runs DDL eagerly, so there is nothing to plan or
-                    // collect, and no `QueryPlanCompleted` event is emitted for it.
-                    ctx.sql(query).await?;
-                    continue;
-                } else if query.is_empty() {
-                    continue;
-                }
-
-                match self.execute_query(ctx, id, i, query).await {
-                    Ok((result, n_tasks, physical_plan)) => {
-                        let elapsed = start.elapsed();
-                        let ms = elapsed.as_secs_f64() * 1000.0;
-                        let row_count = result.iter().map(|b| b.num_rows()).sum();
-                        record_query_iteration_completed(
-                            id,
-                            i,
-                            elapsed.as_micros() as u64,
-                            row_count,
-                            n_tasks,
-                            None,
-                        );
-                        let physical_plan = if self.debug || dynamic {
-                            rewrite_distributed_plan_with_metrics(
-                                physical_plan,
-                                DistributedMetricsFormat::PerTask,
-                            )
-                            .await?
-                        } else {
-                            physical_plan
-                        };
-                        let stats_q_error = match dynamic {
-                            true => stats_estimation_q_error(&physical_plan),
-                            false => None,
-                        };
-                        if let Some(q_error) = stats_q_error {
-                            eprintln!(
-                                "Query {id} iteration {i} took {ms:.1} ms, stats q-error P50 {:.2}x, P95 {:.2}x and returned {row_count} rows",
-                                q_error.p50, q_error.p95
-                            );
-                        } else {
-                            eprintln!(
-                                "Query {id} iteration {i} took {ms:.1} ms and returned {row_count} rows"
-                            );
-                        }
-                        if self.debug {
-                            eprintln!(
-                                "=== Physical plan with metrics ===\n{}\n",
-                                display_plan_ascii(physical_plan.as_ref(), true)
-                            );
-                            println!(
-                                "{}",
-                                generate_plan_dump(
-                                    &physical_plan,
-                                    GeneratePlanDumpOptions::default()
-                                )?
-                            );
-                        }
-
-                        bench_query.iterations.push(QueryIter {
-                            elapsed,
-                            row_count,
-                            n_tasks,
-                            stats_q_error_p50: stats_q_error.map(|q_error| q_error.p50),
-                            stats_q_error_p95: stats_q_error.map(|q_error| q_error.p95),
-                            error: None,
-                        });
-                    }
-                    Err(err) => {
-                        let elapsed = start.elapsed();
-                        record_query_iteration_completed(
-                            id,
-                            i,
-                            elapsed.as_micros() as u64,
-                            0,
-                            0,
-                            Some(err.to_string()),
-                        );
-                        eprintln!("Query {id} iteration {i} failed: {err}");
-                        bench_query.iterations.push(QueryIter {
-                            elapsed: Duration::from_millis(0),
-                            row_count: 0,
-                            n_tasks: 0,
-                            stats_q_error_p50: None,
-                            stats_q_error_p95: None,
-                            error: Some(err.to_string()),
-                        });
-                        continue 'outer;
-                    }
-                }
+        let mut query_iter = None;
+        for query in sql.split(";").map(|v| v.trim()) {
+            if query.starts_with("create") || query.starts_with("drop") {
+                // `SessionContext::sql` runs DDL eagerly, so there is nothing to plan or
+                // collect, and no `QueryPlanCompleted` event is emitted for it.
+                ctx.sql(query).await?;
+                continue;
+            } else if query.is_empty() {
+                continue;
             }
-        }
-        eprintln!("Query {id} p50 time: {} ms", bench_query.p50());
 
-        Ok(bench_query)
+            query_iter = Some(match self.execute_query(ctx, id, i, query).await {
+                Ok((result, n_tasks, physical_plan)) => {
+                    let elapsed = start.elapsed();
+                    let ms = elapsed.as_secs_f64() * 1000.0;
+                    let row_count = result.iter().map(|b| b.num_rows()).sum();
+                    record_query_iteration_completed(
+                        id,
+                        i,
+                        elapsed.as_micros() as u64,
+                        row_count,
+                        n_tasks,
+                        None,
+                    );
+                    let physical_plan = if self.debug || dynamic {
+                        rewrite_distributed_plan_with_metrics(
+                            physical_plan,
+                            DistributedMetricsFormat::PerTask,
+                        )
+                        .await?
+                    } else {
+                        physical_plan
+                    };
+                    let stats_q_error = match dynamic {
+                        true => stats_estimation_q_error(&physical_plan),
+                        false => None,
+                    };
+                    if let Some(q_error) = stats_q_error {
+                        eprintln!(
+                            "Query {id} iteration {i} took {ms:.1} ms, stats q-error P50 {:.2}x, P95 {:.2}x and returned {row_count} rows",
+                            q_error.p50, q_error.p95
+                        );
+                    } else {
+                        eprintln!(
+                            "Query {id} iteration {i} took {ms:.1} ms and returned {row_count} rows"
+                        );
+                    }
+                    if self.debug {
+                        eprintln!(
+                            "=== Physical plan with metrics ===\n{}\n",
+                            display_plan_ascii(physical_plan.as_ref(), true)
+                        );
+                        println!(
+                            "{}",
+                            generate_plan_dump(&physical_plan, GeneratePlanDumpOptions::default())?
+                        );
+                    }
+
+                    QueryIter {
+                        elapsed,
+                        row_count,
+                        n_tasks,
+                        stats_q_error_p50: stats_q_error.map(|q_error| q_error.p50),
+                        stats_q_error_p95: stats_q_error.map(|q_error| q_error.p95),
+                        error: None,
+                    }
+                }
+                Err(err) => {
+                    let elapsed = start.elapsed();
+                    record_query_iteration_completed(
+                        id,
+                        i,
+                        elapsed.as_micros() as u64,
+                        0,
+                        0,
+                        Some(err.to_string()),
+                    );
+                    eprintln!("Query {id} iteration {i} failed: {err}");
+                    QueryIter {
+                        elapsed: Duration::from_millis(0),
+                        row_count: 0,
+                        n_tasks: 0,
+                        stats_q_error_p50: None,
+                        stats_q_error_p95: None,
+                        error: Some(err.to_string()),
+                    }
+                }
+            });
+        }
+
+        query_iter.ok_or_else(|| exec_datafusion_err!("No query run"))
     }
 
     async fn execute_query(

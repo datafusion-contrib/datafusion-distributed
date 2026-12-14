@@ -11,7 +11,7 @@ mod tests {
     use datafusion::execution::{SessionState, SessionStateBuilder};
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::prelude::{SessionConfig, SessionContext};
-    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_configured_in_memory_context;
+    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
     use datafusion_distributed::test_utils::session_context::register_temp_parquet_table;
     use datafusion_distributed::{
         DistributedExt, MappedWorkerSessionBuilderExt, WorkerPlanRewriteEvent,
@@ -54,7 +54,11 @@ mod tests {
                 Ok(builder.build())
             }
         });
-        let mut ctx = start_configured_in_memory_context(3, session_builder, |worker| worker).await;
+        let mut ctx = start_in_memory_cluster(3, session_builder)
+            .await
+            .with_distributed_file_scan_config_bytes_per_partition(1)?;
+        ctx.sql("SET datafusion.execution.target_partitions = 3")
+            .await?;
 
         ctx.set_distributed_option_extension(PlanHookOptions {
             label: HOOK_LABEL.to_string(),
@@ -94,7 +98,11 @@ mod tests {
                 )
                 .build())
         });
-        let mut ctx = start_configured_in_memory_context(3, session_builder, |worker| worker).await;
+        let mut ctx = start_in_memory_cluster(3, session_builder)
+            .await
+            .with_distributed_file_scan_config_bytes_per_partition(1)?;
+        ctx.sql("SET datafusion.execution.target_partitions = 3")
+            .await?;
 
         ctx.set_distributed_option_extension(PlanHookOptions {
             label: HOOK_LABEL.to_string(),

@@ -155,9 +155,6 @@ pub(crate) struct TestPlanBuilder {
     distributed_children_isolator_unions: Option<bool>,
     distributed_max_tasks_per_stage: Option<usize>,
     distributed_dynamic_task_count: Option<bool>,
-    prefer_hash_join: Option<bool>,
-    hash_join_single_partition_threshold: Option<usize>,
-    hash_join_single_partition_threshold_rows: Option<usize>,
     distributed_blacklisted_nodes: Vec<fn(&mut SessionConfig)>,
 }
 
@@ -177,9 +174,6 @@ impl TestPlanBuilder {
             distributed_children_isolator_unions: None,
             distributed_max_tasks_per_stage: None,
             distributed_dynamic_task_count: None,
-            prefer_hash_join: None,
-            hash_join_single_partition_threshold: None,
-            hash_join_single_partition_threshold_rows: None,
             distributed_blacklisted_nodes: vec![],
         }
     }
@@ -214,21 +208,6 @@ impl TestPlanBuilder {
 
     pub fn information_schema(mut self, enabled: bool) -> Self {
         self.information_schema = Some(enabled);
-        self
-    }
-
-    pub fn prefer_hash_joins(mut self, prefer_hash_joins: bool) -> Self {
-        self.prefer_hash_join = Some(prefer_hash_joins);
-        self
-    }
-
-    pub fn hash_join_single_partition_threshold(mut self, v: usize) -> Self {
-        self.hash_join_single_partition_threshold = Some(v);
-        self
-    }
-
-    pub fn hash_join_single_partition_threshold_rows(mut self, v: usize) -> Self {
-        self.hash_join_single_partition_threshold_rows = Some(v);
         self
     }
 
@@ -300,21 +279,6 @@ impl TestPlanBuilder {
         }
         if let Some(enabled) = self.information_schema {
             config = config.with_information_schema(enabled);
-        }
-        if let Some(enabled) = self.prefer_hash_join {
-            config.options_mut().optimizer.prefer_hash_join = enabled
-        }
-        if let Some(value) = self.hash_join_single_partition_threshold {
-            config
-                .options_mut()
-                .optimizer
-                .hash_join_single_partition_threshold = value
-        }
-        if let Some(value) = self.hash_join_single_partition_threshold_rows {
-            config
-                .options_mut()
-                .optimizer
-                .hash_join_single_partition_threshold_rows = value
         }
         for blacklist in &self.distributed_blacklisted_nodes {
             blacklist(&mut config);
@@ -400,9 +364,6 @@ impl Default for TestPlanBuilder {
             distributed_children_isolator_unions: None,
             distributed_max_tasks_per_stage: None,
             distributed_dynamic_task_count: None,
-            prefer_hash_join: None,
-            hash_join_single_partition_threshold: None,
-            hash_join_single_partition_threshold_rows: None,
             distributed_blacklisted_nodes: vec![],
         }
     }

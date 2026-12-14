@@ -9,8 +9,8 @@ use crate::execution_plans::SamplerExec;
 use crate::stage::{LocalStage, RemoteStage};
 use crate::statistics::SamplingTopology;
 use crate::{
-    BytesCounterMetric, CoordinatorToWorkerMsg, NetworkBoundaryExt, NetworkCoalesceExec,
-    RuntimeStatistics, Stage, TaskCountAnnotation,
+    BytesCounterMetric, NetworkBoundaryExt, NetworkCoalesceExec, RuntimeStatistics, Stage,
+    TaskCountAnnotation,
 };
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -24,7 +24,6 @@ use futures::future::try_join_all;
 use std::any::TypeId;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 
 pub(super) async fn prepare_dynamic_plan(
     query_coordinator: &Arc<QueryCoordinator>,
@@ -110,38 +109,20 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
         // is injected to gather runtime statistics.
         input_stage.plan = ProducerHead::insert_sampler(input_stage.plan)?;
 
-        let mut load_info_rxs = Vec::with_capacity(input_stage.tasks);
-
-        let mut stage_coordinator = self.query_coordinator.stage_coordinator(
+        let stage_coordinator = self.query_coordinator.stage_coordinator(
             &input_stage.plan,
             input_stage.query_id,
             input_stage.num,
             input_stage.tasks,
         );
 
-        let mut futures = Vec::with_capacity(input_stage.tasks);
-        for task_i in 0..input_stage.tasks {
-            futures.push(stage_coordinator.init_bidirectional_stream(task_i));
-        }
-        let results = futures::future::try_join_all(futures).await?;
-
-        let mut workers = Vec::with_capacity(input_stage.tasks);
-        for (task_i, (url, worker_tx, worker_rx_stream)) in results.into_iter().enumerate() {
-            workers.push(url);
-            load_info_rxs.push({
-                let rx = stage_coordinator.worker_to_coordinator_task(task_i, worker_rx_stream);
-                UnboundedReceiverStream::new(rx)
-            });
-            let _ = worker_tx.send(CoordinatorToWorkerMsg::KickOffSampling);
-            stage_coordinator.coordinator_to_worker_task(task_i, worker_tx)?;
-        }
-        stage_coordinator.seal_dynamic_filter_stage()?;
+        let worker_connection_result = stage_coordinator.connect_to_workers().await?;
 
         let mut runtime_stats = RuntimeStatistics::default();
 
         if nb_type != TypeId::of::<NetworkCoalesceExec>() {
             runtime_stats.start_sampling(
-                futures::stream::select_all(load_info_rxs),
+                futures::stream::select_all(worker_connection_result.per_task_load_info_streams),
                 SamplingTopology {
                     n_cols: input_stage.plan.schema().fields.len(),
                     partition_count: match find_sampler(&input_stage.plan) {
@@ -176,7 +157,7 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
             input_stage: Stage::Remote(RemoteStage {
                 query_id: input_stage.query_id,
                 num: input_stage.num,
-                workers,
+                workers: worker_connection_result.per_task_worker_locations,
                 runtime_stats: Arc::new(runtime_stats),
             }),
             input_properties,

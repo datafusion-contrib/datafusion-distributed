@@ -1,16 +1,21 @@
 #[cfg(all(feature = "integration", test))]
 mod tests {
+    use datafusion::arrow::array::{AsArray, StringArray};
+    use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::arrow::util::pretty::pretty_format_batches;
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::error::DataFusionError;
     use datafusion::execution::SessionState;
+    use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
     use datafusion::physical_plan::execute_stream;
     use datafusion_distributed::test_utils::localhost::start_localhost_context;
+    use datafusion_distributed::test_utils::metrics::node_metrics;
     use datafusion_distributed::test_utils::test_work_unit_feed::{
         RowGeneratorExec, TestWorkUnitFeedExecCodec, TestWorkUnitFeedFunction,
         row_generator_desired_task_count_handler, row_generator_scale_up_leaf_node_handler,
     };
     use datafusion_distributed::{
-        DistributedExt, WorkerQueryContext, assert_snapshot, display_plan_ascii,
+        DistributedExec, DistributedExt, WorkerQueryContext, assert_snapshot, display_plan_ascii,
     };
     use futures::TryStreamExt;
     use std::sync::Arc;
@@ -858,6 +863,117 @@ mod tests {
         | big | small_b |
         | big | small_b |
         +-----+---------+
+        ");
+        Ok(())
+    }
+
+    /// Verifies that a coordinator-side [`WorkUnitFeed`] receives merged dynamic filter updates
+    /// produced by a remote worker stage, even when the leaf's codec does not serialize dynamic
+    /// filters to workers.
+    #[tokio::test]
+    async fn work_unit_feed_consumes_remote_dynamic_filter()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut ctx, _guard, _) = start_localhost_context(3, build_state).await;
+        ctx.set_distributed_work_unit_feed(|plan: &RowGeneratorExec| Some(&plan.feed));
+        ctx.set_distributed_user_codec(TestWorkUnitFeedExecCodec);
+        ctx.set_distributed_desired_task_count_handler(row_generator_desired_task_count_handler);
+        ctx.set_distributed_scale_up_leaf_node_handler(row_generator_scale_up_leaf_node_handler);
+        ctx.register_udtf("test_work_unit", Arc::new(TestWorkUnitFeedFunction));
+
+        ctx.sql("SET datafusion.optimizer.enable_dynamic_filter_pushdown = true")
+            .await?;
+        ctx.sql("SET datafusion.optimizer.hash_join_single_partition_threshold = 0")
+            .await?;
+        ctx.sql("SET datafusion.optimizer.hash_join_single_partition_threshold_rows = 0")
+            .await?;
+
+        let plan = ctx
+            .sql(
+                r#"
+                SELECT probe.tag, probe.letter
+                FROM test_work_unit('build', 2, 'rows(1)', 'rows(2)') build
+                INNER JOIN test_work_unit(
+                    'probe',
+                    2,
+                    'wait_df(2000),rows(5)',
+                    'wait_df(2000),rows(5)'
+                ) probe
+                ON build.letter = probe.letter
+                ORDER BY probe.tag, probe.letter
+                "#,
+            )
+            .await?
+            .create_physical_plan()
+            .await?;
+        let plan_display = display_plan_ascii(plan.as_ref(), false);
+
+        let batches = execute_stream(Arc::clone(&plan), ctx.task_ctx())?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let results = pretty_format_batches(&batches)?.to_string();
+
+        let mut observed_filters = vec![];
+        plan.apply(|node| {
+            if node.downcast_ref::<RowGeneratorExec>().is_some() {
+                node.apply_expressions(&mut |expr| {
+                    if let Some(dynamic_filter) = expr.downcast_ref::<DynamicFilterPhysicalExpr>() {
+                        assert!(dynamic_filter.is_complete());
+                        let sample = RecordBatch::try_new(
+                            node.schema(),
+                            vec![
+                                Arc::new(StringArray::from(vec!["probe", "probe", "probe"])),
+                                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+                            ],
+                        )?;
+                        let evaluated =
+                            dynamic_filter.current()?.evaluate(&sample)?.into_array(3)?;
+                        let matched: Vec<bool> =
+                            evaluated.as_boolean().iter().map(Option::unwrap).collect();
+                        observed_filters.push(matched);
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(observed_filters, vec![vec![true, true, false]]);
+
+        let updates_received =
+            node_metrics::<DistributedExec>(&plan, "dynamic_filter_updates_received", 0);
+        assert!(
+            updates_received >= 2,
+            "expected updates from both remote join tasks, got {updates_received}"
+        );
+
+        assert_snapshot!(plan_display + &results, @r"
+        ┌───── DistributedExec
+        │ SortPreservingMergeExec: [tag@0 ASC NULLS LAST, letter@1 ASC NULLS LAST]
+        │   [Stage 3] => NetworkCoalesceExec: output_partitions=6, input_tasks=2
+        └──────────────────────────────────────────────────
+          ┌───── Stage 3 ── tasks=2, partitions=3
+          │ HashJoinExec: mode=Partitioned, join_type=Inner, on=[(letter@0, letter@1)], projection=[tag@1, letter@2]
+          │   [Stage 1] => NetworkShuffleExec: output_partitions=3, input_tasks=2
+          │   SortExec: expr=[tag@0 ASC NULLS LAST, letter@1 ASC NULLS LAST], preserve_partitioning=[true]
+          │     [Stage 2] => NetworkShuffleExec: output_partitions=3, input_tasks=2
+          └──────────────────────────────────────────────────
+            ┌───── Stage 1 ── tasks=2, partitions=6
+            │ RepartitionExec: partitioning=Hash([letter@0], 6), input_partitions=1
+            │   RowGeneratorExec: tag=build, tasks=2, partition_ops=[[rows(1)], [rows(2)]]
+            └──────────────────────────────────────────────────
+            ┌───── Stage 2 ── tasks=2, partitions=6
+            │ RepartitionExec: partitioning=Hash([letter@1], 6), input_partitions=1
+            │   RowGeneratorExec: tag=probe, tasks=2, partition_ops=[[wait_df(2000), rows(5)], [wait_df(2000), rows(5)]]
+            └──────────────────────────────────────────────────
+        +-------+--------+
+        | tag   | letter |
+        +-------+--------+
+        | probe | a      |
+        | probe | a      |
+        | probe | a      |
+        | probe | a      |
+        | probe | b      |
+        | probe | b      |
+        +-------+--------+
         ");
         Ok(())
     }

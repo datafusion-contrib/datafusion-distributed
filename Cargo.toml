@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "datafusion/cost-model",
     "datafusion/datasets",
     "datafusion/distributed",
     "datafusion/distributed-benchmarks",
@@ -26,6 +27,3 @@ disallowed-methods = "deny"
 inherits = "release"
 debug = "line-tables-only"
 strip = false
-
-[patch.crates-io]
-tonic = { git = "https://github.com/Rich-T-kid/grpc-rust", rev = "6e8a01bfc8adadb2e226941e4d220c9acb56c72f" }

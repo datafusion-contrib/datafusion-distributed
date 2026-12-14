@@ -13,6 +13,7 @@ use datafusion::common::{HashMap, Result, exec_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr_common::metrics::MetricsSet;
+use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
@@ -265,6 +266,7 @@ impl ExecutionPlan for DistributedExec {
             prepared_plan.set(prepared).map_err(|_| {
                 internal_datafusion_err!("DistributedExec was already prepared for execution")
             })?;
+            query_coordinator.start_head_stage_dynamic_filters(&head_stage)?;
             let mut stream = head_stage.execute(partition, context)?;
             // Send a failure through the channel too, behind the batches already
             // waiting there. Returned from this task instead, it could reach the
@@ -283,5 +285,9 @@ impl ExecutionPlan for DistributedExec {
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+
+    fn cardinality_effect(&self) -> CardinalityEffect {
+        CardinalityEffect::Equal
     }
 }

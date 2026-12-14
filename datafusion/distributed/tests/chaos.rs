@@ -9,6 +9,7 @@ mod tests {
     use datafusion_datasets::{
         output::TESTDATA_ROOT, parquet_layout::ParquetLayout, register_tables, tpch,
     };
+    use datafusion_distributed::grpc::ServerExt;
     use datafusion_distributed::test_utils::localhost::LocalHostWorkerResolver;
     use datafusion_distributed::{
         DistributedConfig, DistributedExt, SessionStateBuilderExt, Worker, WorkerQueryContext,
@@ -281,6 +282,7 @@ mod tests {
 
             join_set.spawn(async move {
                 Server::builder()
+                    .with_distributed_datafusion_defaults()
                     .layer(ChaosLayer::new(cfg.max_in_flight, layer_seed))
                     .add_service(worker.into_worker_server())
                     .serve_with_incoming(incoming)

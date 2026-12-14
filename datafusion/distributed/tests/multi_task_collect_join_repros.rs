@@ -28,7 +28,7 @@ mod tests {
     use datafusion::error::Result;
     use datafusion::physical_plan::{ExecutionPlan, collect};
     use datafusion::prelude::{ParquetReadOptions, SessionContext};
-    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_context;
+    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
     use datafusion_distributed::test_utils::insta::settings;
     use datafusion_distributed::test_utils::property_based::compare_result_set;
     use datafusion_distributed::test_utils::workspace_root;
@@ -480,7 +480,7 @@ mod tests {
     }
 
     async fn make_distributed_ctx(broadcast_joins: bool) -> Result<SessionContext> {
-        let ctx = start_in_memory_context(NUM_WORKERS, DefaultSessionBuilder).await;
+        let ctx = start_in_memory_cluster(NUM_WORKERS, DefaultSessionBuilder).await;
         ctx.state_ref()
             .write()
             .config_mut()

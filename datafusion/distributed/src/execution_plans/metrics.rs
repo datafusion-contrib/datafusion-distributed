@@ -8,6 +8,7 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
     ReplaceChildrenOptions,
@@ -53,6 +54,7 @@ impl ExecutionPlan for MetricsWrapperExec {
         to self.inner {
             fn name(&self) -> &str;
             fn properties(&self) -> &Arc<PlanProperties>;
+            fn cardinality_effect(&self) -> CardinalityEffect;
         }
     }
 
