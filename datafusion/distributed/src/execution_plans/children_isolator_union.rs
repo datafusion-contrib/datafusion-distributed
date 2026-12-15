@@ -186,15 +186,23 @@ impl ChildrenIsolatorUnionExec {
         counts
     }
 
-    /// The children that the task with the provided index runs, as pairs of child index and the
-    /// [DistributedTaskContext] that child runs with. A child that runs in several tasks has a
-    /// different context in each, which is how a [crate::DistributedLeafExec] below it picks its
-    /// variant. Several children can share a task, for example when a child's task count
-    /// estimate earns it no task of its own.
+    /// The children this union runs in the task with the provided index, as pairs of child index
+    /// and the [DistributedTaskContext] that child runs with.
     ///
-    /// Useful for checking, once the plan is distributed, which inputs each task will run
-    /// together, for example before routing tasks with a [crate::RouteTaskHandler]. Empty for a
-    /// task index the stage does not have.
+    /// `task_index` is the index in the context the union itself runs with. For a union at the
+    /// top of its stage, that is the stage's task index. For a union below another union in the
+    /// same stage, it is the `task_index` the outer union passes to it, which can differ from
+    /// the stage's. A child that runs in several tasks gets a different context in each, which is
+    /// how a [crate::DistributedLeafExec] or a union below it picks what to run. Several children
+    /// can share a task, for example when a child's task count estimate earns it no task of its
+    /// own. The slice is empty both for a task that runs no child and for an index the union does
+    /// not have.
+    ///
+    /// Useful for checking which inputs each task will run together, for example before routing
+    /// tasks with a [crate::RouteTaskHandler]. With static task counts, the assignment is final
+    /// once the plan is distributed. With `distributed.dynamic_task_count`, the coordinator
+    /// decides a stage's task count only when it runs the stage, and until then every child runs
+    /// in task 0. [crate::RouteTaskEvent::stage_plan] has the final assignment.
     pub fn children_in_task(&self, task_index: usize) -> &[(usize, DistributedTaskContext)] {
         self.task_idx_map
             .get(task_index)

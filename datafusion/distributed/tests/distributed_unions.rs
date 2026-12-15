@@ -429,12 +429,13 @@ mod tests {
             .sql("SET distributed.children_isolator_unions=true;")
             .await?;
 
-        // `VALUES` has no task count estimate, so it gets no task of its own and runs in the
-        // first task of the scan.
+        // `VALUES` has no task count estimate, so it gets no task of its own: it shares the first
+        // task with the last of the scan's three. Each child's task index is its own, not the
+        // union's.
         let query = r#"
-        SELECT "MinTemp" FROM weather WHERE "MinTemp" > 10.0
+        SELECT * FROM (VALUES (100.0)) AS t("MinTemp")
         UNION ALL
-        SELECT * FROM (VALUES (100.0))
+        SELECT "MinTemp" FROM weather WHERE "MinTemp" > 10.0
         ORDER BY "MinTemp"
         "#;
         let physical_distributed = ctx_distributed
@@ -468,9 +469,9 @@ mod tests {
         })?;
 
         assert_snapshot!(tasks.join("\n"), @"
-        t0: c0(0/3), c1(0/1)
-        t1: c0(1/3)
-        t2: c0(2/3)
+        t0: c0(0/1), c1(2/3)
+        t1: c1(0/3)
+        t2: c1(1/3)
         ");
         Ok(())
     }
