@@ -44,6 +44,10 @@ These functions, all exported from the crate root, do the work:
       (`output_rows={0:.., 1:..}`) so you can see each task individually.
 - `display_plan_ascii(plan, show_metrics)` — renders the plan tree. Pass `true` to include the metrics
   attached to each node.
+- `display_plan_ascii_with_format(plan, show_metrics, node_format)` — like `display_plan_ascii`, but
+  displays every node in the given `DisplayFormatType`. `display_plan_ascii` displays the nodes of a
+  distributed plan in `Default`; pass `Verbose` to let nodes show more detail, for example only when
+  rendering an executed plan.
 
 The order of operations matters: **the plan must be fully executed before its metrics are available.**
 

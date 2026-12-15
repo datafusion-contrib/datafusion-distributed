@@ -17,8 +17,8 @@ use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::metrics::{Label, Metric, MetricsSet};
 use datafusion::physical_plan::{
-    ColumnStatistics, ExecutionPlan, ExecutionPlanProperties, StatisticsArgs, StatisticsContext,
-    displayable,
+    ColumnStatistics, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, StatisticsArgs,
+    StatisticsContext, displayable,
 };
 use itertools::Either;
 use std::collections::VecDeque;
@@ -271,24 +271,58 @@ const LDCORNER: &str = "└"; // Left bottom corner
 const VERTICAL: &str = "│"; // Vertical line
 const HORIZONTAL: &str = "─"; // Horizontal line
 pub fn display_plan_ascii(plan: &dyn ExecutionPlan, show_metrics: bool) -> String {
+    let node_format = match plan.is::<DistributedExec>() {
+        true => DisplayFormatType::Default,
+        // Plans that are not distributed have always been displayed indented, which is verbose.
+        false => DisplayFormatType::Verbose,
+    };
+    display_plan_ascii_with_format(plan, show_metrics, node_format)
+}
+
+/// Like [display_plan_ascii], but displays every node in `node_format`
+/// ([DisplayFormatType::Default] or [DisplayFormatType::Verbose]), which is passed to each node's
+/// [DisplayAs::fmt_as](datafusion::physical_plan::DisplayAs::fmt_as). This lets a node show more
+/// detail, e.g. only under `EXPLAIN ANALYZE`.
+///
+/// [display_plan_ascii] displays the nodes of a distributed plan in [DisplayFormatType::Default].
+pub fn display_plan_ascii_with_format(
+    plan: &dyn ExecutionPlan,
+    show_metrics: bool,
+    node_format: DisplayFormatType,
+) -> String {
     if let Some(plan) = plan.downcast_ref::<DistributedExec>() {
         let mut f = String::new();
-        display_ascii(Either::Left(plan), 0, show_metrics, &mut f).unwrap();
+        display_ascii(Either::Left(plan), 0, show_metrics, node_format, &mut f).unwrap();
         f
     } else {
+        let verbose = matches!(node_format, DisplayFormatType::Verbose);
         match show_metrics {
             true => DisplayableExecutionPlan::with_metrics(plan)
-                .indent(true)
+                .indent(verbose)
                 .to_string(),
-            false => displayable(plan).indent(true).to_string(),
+            false => displayable(plan).indent(verbose).to_string(),
         }
     }
+}
+
+/// Displays `plan` alone on one line in `format`, like [DisplayableExecutionPlan::one_line] does
+/// in [DisplayFormatType::Default].
+fn one_line(plan: &dyn ExecutionPlan, format: DisplayFormatType) -> String {
+    struct OneLine<'a>(&'a dyn ExecutionPlan, DisplayFormatType);
+    impl std::fmt::Display for OneLine<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            self.0.fmt_as(self.1, f)?;
+            writeln!(f)
+        }
+    }
+    OneLine(plan, format).to_string()
 }
 
 fn display_ascii(
     stage: Either<&DistributedExec, &Stage>,
     depth: usize,
     show_metrics: bool,
+    node_format: DisplayFormatType,
     f: &mut String,
 ) -> std::fmt::Result {
     let plan = match stage {
@@ -344,7 +378,7 @@ fn display_ascii(
     }
 
     let mut plan_str = String::new();
-    display_inner_ascii(&plan, 0, show_metrics, &mut plan_str)?;
+    display_inner_ascii(&plan, 0, show_metrics, node_format, &mut plan_str)?;
     let plan_str = plan_str
         .split('\n')
         .filter(|v| !v.is_empty())
@@ -359,7 +393,13 @@ fn display_ascii(
         HORIZONTAL.repeat(50)
     )?;
     for input_stage in find_input_stages(plan.as_ref()) {
-        display_ascii(Either::Right(input_stage), depth + 1, show_metrics, f)?;
+        display_ascii(
+            Either::Right(input_stage),
+            depth + 1,
+            show_metrics,
+            node_format,
+            f,
+        )?;
     }
     Ok(())
 }
@@ -368,13 +408,14 @@ fn display_inner_ascii(
     plan: &Arc<dyn ExecutionPlan>,
     indent: usize,
     show_metrics: bool,
+    node_format: DisplayFormatType,
     f: &mut String,
 ) -> std::fmt::Result {
     if plan.is::<DistributedLeafExec>() {
-        return display_inner_distributed_leaf(plan, indent, show_metrics, f);
+        return display_inner_distributed_leaf(plan, indent, show_metrics, node_format, f);
     }
 
-    let node_str = displayable(plan.as_ref()).one_line().to_string();
+    let node_str = one_line(plan.as_ref(), node_format);
     let metrics_str = match show_metrics {
         true => metrics_suffix(plan.metrics().map(|m| format_metrics_by_task(&m))),
         false => String::new(),
@@ -391,7 +432,7 @@ fn display_inner_ascii(
     }
 
     for child in plan.children() {
-        display_inner_ascii(child, indent + 2, show_metrics, f)?;
+        display_inner_ascii(child, indent + 2, show_metrics, node_format, f)?;
     }
     Ok(())
 }
@@ -400,6 +441,7 @@ fn display_inner_distributed_leaf(
     plan: &Arc<dyn ExecutionPlan>,
     indent: usize,
     show_metrics: bool,
+    node_format: DisplayFormatType,
     f: &mut String,
 ) -> std::fmt::Result {
     let Some(leaf) = plan.downcast_ref::<DistributedLeafExec>() else {
@@ -419,7 +461,7 @@ fn display_inner_distributed_leaf(
     {
         writeln!(f, "{indent} DistributedLeafExec:")?;
         for (task_i, variant) in leaf.variants.iter().enumerate() {
-            let variant = displayable(variant.as_ref()).one_line().to_string();
+            let variant = one_line(variant.as_ref(), node_format);
             let metrics = match by_task.is_empty() {
                 true => String::new(),
                 false => metrics_suffix(by_task.get(&task_i).map(format_metrics_by_task)),
@@ -433,7 +475,7 @@ fn display_inner_distributed_leaf(
         };
         writeln!(f, "{indent} DistributedLeafExec:{header}")?;
         for (task_i, variant) in leaf.variants.iter().enumerate() {
-            let variant = displayable(variant.as_ref()).one_line().to_string();
+            let variant = one_line(variant.as_ref(), node_format);
             writeln!(f, "{indent}   t{task_i}: {}", variant.trim_end())?;
         }
     }
@@ -1015,14 +1057,17 @@ pub(crate) fn find_all_stages(plan: &Arc<dyn ExecutionPlan>) -> Vec<&Stage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assert_snapshot;
     use crate::test_utils::mock_exec::MockExec;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
     use datafusion::physical_expr::{Partitioning, PhysicalExpr};
     use datafusion::physical_plan::metrics::{Count, MetricValue};
     use datafusion::physical_plan::repartition::RepartitionExec;
     use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion::physical_plan::{DisplayAs, PlanProperties};
 
     /// Builds an `output_rows` metric holding `rows`, optionally tagged with a task id.
     fn output_rows(rows: usize, task_id: Option<u64>) -> Arc<Metric> {
@@ -1125,5 +1170,103 @@ mod tests {
             Arc::new(SortExec::new(ordering, mock).with_fetch(Some(5)));
         assert_eq!(plan.name(), "SortExec(TopK)");
         assert_eq!(node_id(plan.as_ref(), 0, 1, 2), "SortExec_TopK_0_1_2")
+    }
+
+    #[test]
+    fn display_plan_ascii_displays_distributed_nodes_in_default_format() {
+        let plan = DistributedExec::new(format_reporting_exec());
+
+        let display = display_plan_ascii(&plan, false);
+
+        assert_snapshot!(display, @"
+        ┌───── DistributedExec
+        │ FormatReportingExec: format=Default
+        └──────────────────────────────────────────────────
+        ");
+    }
+
+    #[test]
+    fn display_plan_ascii_with_format_displays_nodes_in_the_given_format() {
+        let plan = DistributedExec::new(format_reporting_exec());
+
+        let display = display_plan_ascii_with_format(&plan, false, DisplayFormatType::Verbose);
+
+        assert_snapshot!(display, @"
+        ┌───── DistributedExec
+        │ FormatReportingExec: format=Verbose
+        └──────────────────────────────────────────────────
+        ");
+    }
+
+    #[test]
+    fn display_plan_ascii_with_format_displays_each_leaf_variant_in_the_given_format() -> Result<()>
+    {
+        let leaf = DistributedLeafExec::try_new(
+            format_reporting_exec(),
+            [format_reporting_exec(), format_reporting_exec()],
+        )?;
+        let plan = DistributedExec::new(Arc::new(leaf));
+
+        let display = display_plan_ascii_with_format(&plan, false, DisplayFormatType::Verbose);
+
+        assert_snapshot!(display, @"
+        ┌───── DistributedExec
+        │ DistributedLeafExec:
+        │   t0: FormatReportingExec: format=Verbose
+        │   t1: FormatReportingExec: format=Verbose
+        └──────────────────────────────────────────────────
+        ");
+        Ok(())
+    }
+
+    /// A leaf whose display is the [DisplayFormatType] it was displayed in.
+    fn format_reporting_exec() -> Arc<dyn ExecutionPlan> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        Arc::new(FormatReportingExec(MockExec::new(vec![], schema)))
+    }
+
+    #[derive(Debug)]
+    struct FormatReportingExec(MockExec);
+
+    impl DisplayAs for FormatReportingExec {
+        fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "FormatReportingExec: format={t:?}")
+        }
+    }
+
+    impl ExecutionPlan for FormatReportingExec {
+        fn name(&self) -> &str {
+            "FormatReportingExec"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            self.0.properties()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn apply_expressions(
+            &self,
+            f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            self.0.apply_expressions(f)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn execute(
+            &self,
+            partition: usize,
+            context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            self.0.execute(partition, context)
+        }
     }
 }
