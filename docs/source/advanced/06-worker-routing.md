@@ -61,6 +61,19 @@ task `i` reads, and `RouteTaskHandler` decides *where* that specialized task
 runs. The task index can be used to keep a stable slot-to-worker mapping for
 cache affinity.
 
+A task can run more than one input of a `UNION ALL`. In a stage with a
+`ChildrenIsolatorUnionExec` (shown as `DistributedUnionExec` in plans),
+`children_in_task(i)` returns the inputs task `i` runs, each with the task
+context that selects its `DistributedLeafExec` variant. For a union below
+another union in the same stage, pass the `task_index` the outer union gives it.
+When some data can only be read on certain workers, check this on the
+distributed plan before executing it: once tasks are being routed, it is too
+late to plan the query differently.
+
+That check needs static task counts. With `distributed.dynamic_task_count`, the
+coordinator decides each stage's task count only when it runs the stage, so the
+final assignment first appears in `RouteTaskEvent::stage_plan`.
+
 For a complete, runnable walkthrough where parquet files consistently routed to
 workers by hashing the file path, so each worker can serve them from an
 in-memory cache on repeat queries, see the

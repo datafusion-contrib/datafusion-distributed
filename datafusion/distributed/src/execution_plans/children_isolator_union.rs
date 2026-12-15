@@ -28,6 +28,9 @@ use std::vec;
 /// Distributed version of the vanilla [UnionExec] node that is capable of spreading the execution
 /// of its children across multiple distributed tasks.
 ///
+/// Plans display it as `DistributedUnionExec`, followed by the children each task runs, which
+/// [ChildrenIsolatorUnionExec::children_in_task] returns.
+///
 /// Without [ChildrenIsolatorUnionExec], distributing a normal [UnionExec] implies scaling up
 /// in partitions all the child leaf nodes and executing them all in all the assigned tasks,
 /// passing a [DistributedTaskContext] so that each child knows how to distribute its work.
@@ -181,6 +184,29 @@ impl ChildrenIsolatorUnionExec {
             }
         }
         counts
+    }
+
+    /// The children this union runs in the task with the provided index, as pairs of child index
+    /// and the [DistributedTaskContext] that child runs with.
+    ///
+    /// `task_index` is the index in the context the union itself runs with. For a union at the
+    /// top of its stage, that is the stage's task index. For a union below another union in the
+    /// same stage, it is the `task_index` the outer union passes to it, which can differ from
+    /// the stage's. A child that runs in several tasks gets a different context in each, which is
+    /// how a [crate::DistributedLeafExec] or a union below it picks what to run. Several children
+    /// can share a task, for example when a child's task count estimate earns it no task of its
+    /// own. The slice is empty both for a task that runs no child and for an index the union does
+    /// not have.
+    ///
+    /// Useful for checking which inputs each task will run together, for example before routing
+    /// tasks with a [crate::RouteTaskHandler]. With static task counts, the assignment is final
+    /// once the plan is distributed. With `distributed.dynamic_task_count`, the coordinator
+    /// decides a stage's task count only when it runs the stage, and until then every child runs
+    /// in task 0. [crate::RouteTaskEvent::stage_plan] has the final assignment.
+    pub fn children_in_task(&self, task_index: usize) -> &[(usize, DistributedTaskContext)] {
+        self.task_idx_map
+            .get(task_index)
+            .map_or(&[], |children| children.as_slice())
     }
 
     /// Trims out all the children that are going to be ignored based on the provided
