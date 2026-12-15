@@ -3,6 +3,7 @@ mod tests {
     use datafusion::arrow::util::pretty::pretty_format_batches;
     use datafusion::catalog::memory::DataSourceExec;
     use datafusion::common::Result;
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::datasource::physical_plan::FileScanConfig;
     use datafusion::execution::TaskContext;
     use datafusion::physical_expr::expressions::Column;
@@ -11,8 +12,9 @@ mod tests {
     use datafusion_distributed::test_utils::localhost::start_localhost_context;
     use datafusion_distributed::test_utils::parquet::register_parquet_tables;
     use datafusion_distributed::{
-        DefaultSessionBuilder, DesiredTaskCountEvent, DesiredTaskCountEventResponse,
-        DistributedExt, assert_snapshot, display_plan_ascii,
+        ChildrenIsolatorUnionExec, DefaultSessionBuilder, DesiredTaskCountEvent,
+        DesiredTaskCountEventResponse, DistributedExt, NetworkBoundaryExt, assert_snapshot,
+        display_plan_ascii,
     };
     use futures::TryStreamExt;
     use insta::allow_duplicates;
@@ -416,6 +418,60 @@ mod tests {
               └──────────────────────────────────────────────────
             ");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn children_in_task_shows_a_shared_task() -> Result<(), Box<dyn Error>> {
+        let (ctx_distributed, _guard, _) = start_localhost_context(3, DefaultSessionBuilder).await;
+        register_parquet_tables(&ctx_distributed).await?;
+        ctx_distributed
+            .sql("SET distributed.children_isolator_unions=true;")
+            .await?;
+
+        // `VALUES` has no task count estimate, so it gets no task of its own and runs in the
+        // first task of the scan.
+        let query = r#"
+        SELECT "MinTemp" FROM weather WHERE "MinTemp" > 10.0
+        UNION ALL
+        SELECT * FROM (VALUES (100.0))
+        ORDER BY "MinTemp"
+        "#;
+        let physical_distributed = ctx_distributed
+            .sql(query)
+            .await?
+            .create_physical_plan()
+            .await?;
+
+        // Read the children each task runs from the plan, before executing it.
+        let mut tasks = vec![];
+        physical_distributed.apply(|node| {
+            let Some(stage) = node.as_network_boundary().map(|nb| nb.input_stage()) else {
+                return Ok(TreeNodeRecursion::Continue);
+            };
+            let Some(union) = stage
+                .local_plan()
+                .and_then(|plan| plan.downcast_ref::<ChildrenIsolatorUnionExec>())
+            else {
+                return Ok(TreeNodeRecursion::Continue);
+            };
+            for task in 0..stage.task_count() {
+                let children = union
+                    .children_in_task(task)
+                    .iter()
+                    .map(|(child, ctx)| format!("c{child}({}/{})", ctx.task_index, ctx.task_count))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                tasks.push(format!("t{task}: {children}"));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+
+        assert_snapshot!(tasks.join("\n"), @"
+        t0: c0(0/3), c1(0/1)
+        t1: c0(1/3)
+        t2: c0(2/3)
+        ");
         Ok(())
     }
 

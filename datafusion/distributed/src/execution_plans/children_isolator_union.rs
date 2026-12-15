@@ -28,6 +28,9 @@ use std::vec;
 /// Distributed version of the vanilla [UnionExec] node that is capable of spreading the execution
 /// of its children across multiple distributed tasks.
 ///
+/// Plans display it as `DistributedUnionExec`, followed by the children each task runs, which
+/// [ChildrenIsolatorUnionExec::children_in_task] returns.
+///
 /// Without [ChildrenIsolatorUnionExec], distributing a normal [UnionExec] implies scaling up
 /// in partitions all the child leaf nodes and executing them all in all the assigned tasks,
 /// passing a [DistributedTaskContext] so that each child knows how to distribute its work.
@@ -181,6 +184,21 @@ impl ChildrenIsolatorUnionExec {
             }
         }
         counts
+    }
+
+    /// The children that the task with the provided index runs, as pairs of child index and the
+    /// [DistributedTaskContext] that child runs with. A child that runs in several tasks has a
+    /// different context in each, which is how a [crate::DistributedLeafExec] below it picks its
+    /// variant. Several children can share a task, for example when a child's task count
+    /// estimate earns it no task of its own.
+    ///
+    /// Useful for checking, once the plan is distributed, which inputs each task will run
+    /// together, for example before routing tasks with a [crate::RouteTaskHandler]. Empty for a
+    /// task index the stage does not have.
+    pub fn children_in_task(&self, task_index: usize) -> &[(usize, DistributedTaskContext)] {
+        self.task_idx_map
+            .get(task_index)
+            .map_or(&[], |children| children.as_slice())
     }
 
     /// Trims out all the children that are going to be ignored based on the provided
