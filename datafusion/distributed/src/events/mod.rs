@@ -13,7 +13,7 @@ pub(crate) use defaults::{
 };
 pub use desired_task_count::{
     DesiredTaskCountEvent, DesiredTaskCountEventResponse, DesiredTaskCountHandler,
-    TaskCountAnnotation,
+    SoftDesiredTaskCountHandler, TaskCountAnnotation,
 };
 pub(crate) use desired_task_count::{DesiredTaskCountHandlers, TaskCountRestriction};
 pub(crate) use route_tasks::RouteTaskHandlers;

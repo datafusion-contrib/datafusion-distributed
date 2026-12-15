@@ -3,7 +3,7 @@ use std::sync::Arc;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_distributed::DistributedExt;
+use datafusion_distributed::{DistributedExt, SoftDesiredTaskCountHandler};
 use delegate::delegate;
 use iceberg::io::StorageFactory;
 use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
@@ -137,7 +137,9 @@ fn set_iceberg_integration(state: &mut SessionState, options: IcebergIntegration
             options.iceberg_runtime,
         )),
     );
-    state.set_distributed_desired_task_count_handler(iceberg_desired_task_count);
+    state.set_distributed_desired_task_count_handler(SoftDesiredTaskCountHandler::new(
+        iceberg_desired_task_count,
+    ));
     // Eager sources specialize their file groups; only lazy sources register feeds.
     state.set_distributed_scale_up_leaf_node_handler(iceberg_scale_up);
     state.set_distributed_work_unit_feed(|plan: &DataSourceExec| {
@@ -174,7 +176,9 @@ impl IcebergExt for SessionStateBuilder {
                 options.iceberg_runtime,
             )),
         );
-        self.set_distributed_desired_task_count_handler(iceberg_desired_task_count);
+        self.set_distributed_desired_task_count_handler(SoftDesiredTaskCountHandler::new(
+            iceberg_desired_task_count,
+        ));
         // Same hooks as SessionState, registered before the builder creates the state.
         self.set_distributed_scale_up_leaf_node_handler(iceberg_scale_up);
         self.set_distributed_work_unit_feed(|plan: &DataSourceExec| {

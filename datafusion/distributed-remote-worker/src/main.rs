@@ -21,9 +21,9 @@ use datafusion_distributed::test_utils::work_unit_file_scan::{
 };
 use datafusion_distributed::{
     ChannelResolver, DistributedExt, DistributedMetricsFormat, GeneratePlanDumpOptions,
-    SessionStateBuilderExt, Worker, WorkerQueryContext, WorkerResolver, display_plan_ascii,
-    generate_plan_dump, get_distributed_channel_resolver, get_distributed_worker_resolver,
-    rewrite_distributed_plan_with_metrics,
+    SessionStateBuilderExt, SoftDesiredTaskCountHandler, Worker, WorkerQueryContext,
+    WorkerResolver, display_plan_ascii, generate_plan_dump, get_distributed_channel_resolver,
+    get_distributed_worker_resolver, rewrite_distributed_plan_with_metrics,
 };
 use dial9::Dial9TokioHandle;
 use dial9::memory::Dial9Allocator;
@@ -121,7 +121,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         // Uncomment for enabling WorkUnitFileScans.
         // .with_physical_optimizer_rule(Arc::new(WorkUnitFileScanRule))
         .with_distributed_user_codec(WorkUnitFileScanCodec)
-        .with_distributed_desired_task_count_handler(work_unit_file_scan_desired_task_count)
+        .with_distributed_desired_task_count_handler(SoftDesiredTaskCountHandler::new(
+            work_unit_file_scan_desired_task_count,
+        ))
         .with_distributed_scale_up_leaf_node_handler(work_unit_file_scan_scale_up_leaf_node)
         .with_distributed_work_unit_feed(|dse: &DataSourceExec| {
             dse.data_source()

@@ -661,7 +661,7 @@ pub trait DistributedExt: Sized {
     /// # use datafusion::execution::SessionStateBuilder;
     /// # use datafusion::physical_plan::empty::EmptyExec;
     /// # use datafusion::common::Result;
-    /// # use datafusion_distributed::{DistributedExt, DesiredTaskCountEvent, DesiredTaskCountEventResponse};
+    /// # use datafusion_distributed::{DistributedExt, DesiredTaskCountEvent, DesiredTaskCountEventResponse, SoftDesiredTaskCountHandler};
     ///
     /// fn handle_custom_desired_task_count(event: DesiredTaskCountEvent) -> Option<Result<DesiredTaskCountEventResponse>> {
     ///     let _exec = event.plan.downcast_ref::<EmptyExec>()?;
@@ -669,7 +669,9 @@ pub trait DistributedExt: Sized {
     /// }
     ///
     /// SessionStateBuilder::new()
-    ///     .with_distributed_desired_task_count_handler(handle_custom_desired_task_count);
+    ///     .with_distributed_desired_task_count_handler(SoftDesiredTaskCountHandler::new(
+    ///         handle_custom_desired_task_count,
+    ///     ));
     /// ```
     ///
     /// ```text

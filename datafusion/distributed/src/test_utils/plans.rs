@@ -11,7 +11,8 @@ use crate::stage::Stage;
 use crate::{
     DefaultSessionBuilder, DesiredTaskCountEvent, DesiredTaskCountEventResponse,
     DesiredTaskCountHandler, DistributedConfig, DistributedExt, DistributedMetricsFormat,
-    SessionStateBuilderExt, display_plan_ascii, rewrite_distributed_plan_with_metrics,
+    SessionStateBuilderExt, SoftDesiredTaskCountHandler, display_plan_ascii,
+    rewrite_distributed_plan_with_metrics,
     test_utils::in_memory_channel_resolver::{InMemoryChannelResolver, InMemoryWorkerResolver},
 };
 use crate::{NetworkBoundaryExt, TaskKey};
@@ -304,7 +305,9 @@ impl TestPlanBuilder {
             let cfg = state.config().get_or_insert_default();
             DesiredTaskCountHandlers::push_builtin(
                 cfg,
-                Arc::new(file_scan_config_desired_task_count),
+                Arc::new(SoftDesiredTaskCountHandler::new(
+                    file_scan_config_desired_task_count,
+                )),
             );
             ScaleUpLeafNodeHandlers::push_builtin(
                 cfg,

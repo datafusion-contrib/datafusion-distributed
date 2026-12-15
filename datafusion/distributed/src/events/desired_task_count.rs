@@ -353,6 +353,61 @@ pub trait DesiredTaskCountHandler: Send + Sync + 'static {
         &self,
         ev: DesiredTaskCountEvent<'_>,
     ) -> Option<Result<DesiredTaskCountEventResponse>>;
+
+    /// Whether this handler may return a minimum, maximum, range, or exact task-count
+    /// restriction. The distributed planner preserves candidate hash-repartition boundaries when
+    /// a handler may impose one, because removing a boundary could merge incompatible restrictions.
+    ///
+    /// Implementations should return `false` only when every response for every possible event
+    /// and session configuration is created with [`DesiredTaskCountEventResponse::soft`] or
+    /// [`DesiredTaskCountEventResponse::unbounded`]. This includes nodes that planner rewrites may
+    /// remove before handlers run.
+    fn may_impose_task_count_restriction(&self) -> bool {
+        true
+    }
+}
+
+/// Marks a desired-task-count handler as advisory-only.
+///
+/// The wrapped handler must return only soft estimates or no response, never minimum, maximum,
+/// range, or exact restrictions. Responses produced for surviving nodes are validated and
+/// violations are returned as planning errors. This validation is defense-in-depth: planner
+/// rewrites may remove nodes before handlers run, so callers must uphold the contract for every
+/// possible event and session configuration. The marker lets planner rewrites distinguish
+/// advisory handlers from handlers that rely on repartitions as hard task-count boundaries.
+pub struct SoftDesiredTaskCountHandler<H>(H);
+
+impl<H> SoftDesiredTaskCountHandler<H> {
+    pub fn new(handler: H) -> Self {
+        Self(handler)
+    }
+}
+
+#[async_trait]
+impl<H: DesiredTaskCountHandler> DesiredTaskCountHandler for SoftDesiredTaskCountHandler<H> {
+    async fn handle(
+        &self,
+        ev: DesiredTaskCountEvent<'_>,
+    ) -> Option<Result<DesiredTaskCountEventResponse>> {
+        self.0.handle(ev).await.map(ensure_soft_response)
+    }
+
+    fn may_impose_task_count_restriction(&self) -> bool {
+        false
+    }
+}
+
+fn ensure_soft_response(
+    response: Result<DesiredTaskCountEventResponse>,
+) -> Result<DesiredTaskCountEventResponse> {
+    response.and_then(|response| {
+        if response.task_count.restriction != TaskCountRestriction::None {
+            return plan_err!(
+                "A soft-only DesiredTaskCountHandler cannot impose a task-count restriction"
+            );
+        }
+        Ok(response)
+    })
 }
 
 impl From<TaskCountAnnotation> for usize {
@@ -422,6 +477,10 @@ impl DesiredTaskCountHandler for usize {
             .is_empty()
             .then(|| Ok(DesiredTaskCountEventResponse::soft(*self)))
     }
+
+    fn may_impose_task_count_restriction(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -432,11 +491,24 @@ impl DesiredTaskCountHandler for Arc<dyn DesiredTaskCountHandler> {
     ) -> Option<Result<DesiredTaskCountEventResponse>> {
         self.as_ref().handle(ev).await
     }
+
+    fn may_impose_task_count_restriction(&self) -> bool {
+        self.as_ref().may_impose_task_count_restriction()
+    }
 }
 
 pub(crate) type DesiredTaskCountHandlers = EventHandlerChain<dyn DesiredTaskCountHandler>;
 
 impl DesiredTaskCountHandlers {
+    pub(crate) fn may_impose_task_count_restriction(cfg: &SessionConfig) -> bool {
+        cfg.get_extension::<DesiredTaskCountHandlers>()
+            .is_some_and(|handlers| {
+                handlers
+                    .iter()
+                    .any(DesiredTaskCountHandler::may_impose_task_count_restriction)
+            })
+    }
+
     pub(crate) async fn handle(
         ev: DesiredTaskCountEvent<'_>,
     ) -> Option<Result<DesiredTaskCountEventResponse>> {
@@ -445,9 +517,111 @@ impl DesiredTaskCountHandlers {
             .get_extension::<DesiredTaskCountHandlers>()?;
         for handler in handlers.iter() {
             if let Some(response) = handler.handle(ev).await {
-                return Some(response);
+                return Some(if handler.may_impose_task_count_restriction() {
+                    response
+                } else {
+                    ensure_soft_response(response)
+                });
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::physical_plan::empty::EmptyExec;
+
+    type Handler =
+        for<'a> fn(DesiredTaskCountEvent<'a>) -> Option<Result<DesiredTaskCountEventResponse>>;
+
+    #[tokio::test]
+    async fn soft_handler_rejects_task_count_restrictions() {
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let cfg = SessionConfig::new();
+
+        for handler in [exact, min, max, range] as [Handler; 4] {
+            let response = SoftDesiredTaskCountHandler::new(handler)
+                .handle(DesiredTaskCountEvent {
+                    plan: &plan,
+                    session_config: &cfg,
+                })
+                .await
+                .unwrap();
+            assert_restriction_error(response);
+        }
+    }
+
+    #[tokio::test]
+    async fn handler_chain_enforces_soft_only_capability() {
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let mut cfg = SessionConfig::new();
+        DesiredTaskCountHandlers::push_custom(&mut cfg, Arc::new(MisclassifiedSoftHandler));
+
+        let response = DesiredTaskCountHandlers::handle(DesiredTaskCountEvent {
+            plan: &plan,
+            session_config: &cfg,
+        })
+        .await
+        .unwrap();
+        assert_restriction_error(response);
+    }
+
+    struct MisclassifiedSoftHandler;
+
+    fn assert_restriction_error(response: Result<DesiredTaskCountEventResponse>) {
+        let Err(error) = response else {
+            panic!("soft-only handler accepted a task-count restriction");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("cannot impose a task-count restriction")
+        );
+    }
+
+    #[async_trait]
+    impl DesiredTaskCountHandler for MisclassifiedSoftHandler {
+        async fn handle(
+            &self,
+            _: DesiredTaskCountEvent<'_>,
+        ) -> Option<Result<DesiredTaskCountEventResponse>> {
+            Some(Ok(DesiredTaskCountEventResponse::exactly_one()))
+        }
+
+        fn may_impose_task_count_restriction(&self) -> bool {
+            false
+        }
+    }
+
+    fn exact(_: DesiredTaskCountEvent<'_>) -> Option<Result<DesiredTaskCountEventResponse>> {
+        Some(Ok(DesiredTaskCountEventResponse::exact(
+            NonZeroUsize::new(2).unwrap(),
+            0.0,
+        )))
+    }
+
+    fn min(_: DesiredTaskCountEvent<'_>) -> Option<Result<DesiredTaskCountEventResponse>> {
+        Some(Ok(DesiredTaskCountEventResponse::min(
+            NonZeroUsize::new(2).unwrap(),
+            0.0,
+        )))
+    }
+
+    fn max(_: DesiredTaskCountEvent<'_>) -> Option<Result<DesiredTaskCountEventResponse>> {
+        Some(Ok(DesiredTaskCountEventResponse::max(
+            NonZeroUsize::new(2).unwrap(),
+            0.0,
+        )))
+    }
+
+    fn range(_: DesiredTaskCountEvent<'_>) -> Option<Result<DesiredTaskCountEventResponse>> {
+        Some(DesiredTaskCountEventResponse::try_range(
+            NonZeroUsize::new(2).unwrap(),
+            NonZeroUsize::new(3).unwrap(),
+            0.0,
+        ))
     }
 }

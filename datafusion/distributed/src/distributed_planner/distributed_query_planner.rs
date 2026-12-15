@@ -8,7 +8,8 @@ use crate::distributed_planner::normalize_collect_joins::normalize_collect_joins
 use crate::distributed_planner::partial_reduce_below_network_shuffles::partial_reduce_below_network_shuffles;
 use crate::distributed_planner::prepare_network_boundaries::prepare_network_boundaries;
 use crate::distributed_planner::push_fetch_into_network_coalesce::push_fetch_into_network_coalesce;
-use crate::events::{ScaleUpLeafNodeEvent, ScaleUpLeafNodeHandlers};
+use crate::distributed_planner::remove_redundant_hash_repartitions::remove_redundant_hash_repartitions;
+use crate::events::{DesiredTaskCountHandlers, ScaleUpLeafNodeEvent, ScaleUpLeafNodeHandlers};
 use crate::explain_analyze::DistributedAnalyzeExec;
 use crate::{DistributedConfig, DistributedExec, NetworkBoundaryExt};
 use async_trait::async_trait;
@@ -142,6 +143,12 @@ pub fn create_distributed_plan(
 
         let cfg = session.config_options();
         plan = normalize_collect_joins(plan, cfg)?;
+        // Removing a repartition also removes a hard task-count boundary. Task-count handlers may
+        // rely on that boundary to keep independently valid stage restrictions separate, but
+        // their annotations are not evaluated until boundary injection.
+        if !DesiredTaskCountHandlers::may_impose_task_count_restriction(session_cfg) {
+            plan = remove_redundant_hash_repartitions(plan)?;
+        }
 
         if plan.output_partitioning().partition_count() > 1 {
             plan = Arc::new(CoalescePartitionsExec::new(plan));

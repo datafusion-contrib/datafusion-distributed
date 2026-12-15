@@ -3,7 +3,8 @@ use crate::distributed_planner::distributed_query_planner::DistributedQueryPlann
 use crate::events::{
     DesiredTaskCountHandlers, RandomRouteTaskHandler, RouteTaskHandlers, ScaleUpLeafNodeHandlers,
     SingleTaskChildUrlRouteTaskHandler, SingleTaskCoordinatorRouteTaskHandler,
-    file_scan_config_desired_task_count, file_scan_config_scale_up_leaf_node,
+    SoftDesiredTaskCountHandler, file_scan_config_desired_task_count,
+    file_scan_config_scale_up_leaf_node,
 };
 use datafusion::execution::SessionStateBuilder;
 use std::sync::Arc;
@@ -29,7 +30,12 @@ impl SessionStateBuilderExt for SessionStateBuilder {
             .enable_physical_uncorrelated_scalar_subquery = false;
 
         // Add default event handlers for FileScanConfig nodes.
-        DesiredTaskCountHandlers::push_builtin(cfg, Arc::new(file_scan_config_desired_task_count));
+        DesiredTaskCountHandlers::push_builtin(
+            cfg,
+            Arc::new(SoftDesiredTaskCountHandler::new(
+                file_scan_config_desired_task_count,
+            )),
+        );
         ScaleUpLeafNodeHandlers::push_builtin(cfg, Arc::new(file_scan_config_scale_up_leaf_node));
 
         // Add default routing event handlers:

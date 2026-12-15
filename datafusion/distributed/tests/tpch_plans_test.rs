@@ -1,13 +1,19 @@
 #[cfg(all(feature = "integration", feature = "tpch", test))]
 mod tests {
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+    use datafusion::physical_plan::joins::HashJoinExec;
     use datafusion_datasets::{
         output::TESTDATA_ROOT, parquet_layout::ParquetLayout, register_tables, tpch,
     };
     use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
+    use datafusion_distributed::test_utils::work_unit_file_scan::work_unit_file_scan_desired_task_count;
     use datafusion_distributed::{
-        DefaultSessionBuilder, DistributedExt, assert_snapshot, display_plan_ascii,
+        DefaultSessionBuilder, DesiredTaskCountEvent, DesiredTaskCountEventResponse,
+        DistributedExt, SoftDesiredTaskCountHandler, assert_snapshot, display_plan_ascii,
     };
     use std::error::Error;
+    use std::num::NonZeroUsize;
     use tokio::sync::OnceCell;
 
     const NUM_WORKERS: usize = 4;
@@ -16,6 +22,14 @@ mod tests {
     const CARDINALITY_TASK_COUNT_FACTOR: f64 = 1.5;
     const TPCH_SCALE_FACTOR: f64 = 0.02;
     const TPCH_MAX_FILE_SIZE: usize = 400_000;
+
+    #[derive(Clone, Copy)]
+    enum TaskCountSetup {
+        Default,
+        Dynamic,
+        Custom,
+        WorkUnit,
+    }
 
     #[tokio::test]
     async fn test_tpch_1() -> Result<(), Box<dyn Error>> {
@@ -858,46 +872,93 @@ mod tests {
         assert_snapshot!(plan, @r"
         ┌───── DistributedExec
         │ SortPreservingMergeExec: [custdist@1 DESC, c_count@0 DESC]
-        │   [Stage 5] => NetworkCoalesceExec: output_partitions=6, input_tasks=2
+        │   [Stage 4] => NetworkCoalesceExec: output_partitions=6, input_tasks=2
         └──────────────────────────────────────────────────
-          ┌───── Stage 5 ── tasks=2, partitions=3
+          ┌───── Stage 4 ── tasks=2, partitions=3
           │ ProjectionExec: expr=[c_count@0 as c_count, count(Int64(1))@1 as custdist]
           │   SortExec: expr=[count(Int64(1))@1 DESC, c_count@0 DESC], preserve_partitioning=[true]
           │     AggregateExec: mode=FinalPartitioned, gby=[c_count@0 as c_count], aggr=[count(Int64(1))]
-          │       [Stage 4] => NetworkShuffleExec: output_partitions=3, input_tasks=3
+          │       [Stage 3] => NetworkShuffleExec: output_partitions=3, input_tasks=4
           └──────────────────────────────────────────────────
-            ┌───── Stage 4 ── tasks=3, partitions=6
+            ┌───── Stage 3 ── tasks=4, partitions=6
             │ RepartitionExec: partitioning=Hash([c_count@0], 6), input_partitions=3
             │   AggregateExec: mode=Partial, gby=[c_count@0 as c_count], aggr=[count(Int64(1))]
             │     ProjectionExec: expr=[count(orders.o_orderkey)@1 as c_count]
             │       AggregateExec: mode=FinalPartitioned, gby=[c_custkey@0 as c_custkey], aggr=[count(orders.o_orderkey)]
-            │         [Stage 3] => NetworkShuffleExec: output_partitions=3, input_tasks=4
+            │         AggregateExec: mode=Partial, gby=[c_custkey@0 as c_custkey], aggr=[count(orders.o_orderkey)]
+            │           HashJoinExec: mode=Partitioned, join_type=Left, on=[(c_custkey@0, o_custkey@1)], projection=[c_custkey@0, o_orderkey@1]
+            │             [Stage 1] => NetworkShuffleExec: output_partitions=3, input_tasks=4
+            │             [Stage 2] => NetworkShuffleExec: output_partitions=3, input_tasks=4
             └──────────────────────────────────────────────────
-              ┌───── Stage 3 ── tasks=4, partitions=9
-              │ RepartitionExec: partitioning=Hash([c_custkey@0], 9), input_partitions=3
-              │   AggregateExec: mode=Partial, gby=[c_custkey@0 as c_custkey], aggr=[count(orders.o_orderkey)]
-              │     HashJoinExec: mode=Partitioned, join_type=Left, on=[(c_custkey@0, o_custkey@1)], projection=[c_custkey@0, o_orderkey@1]
-              │       [Stage 1] => NetworkShuffleExec: output_partitions=3, input_tasks=4
-              │       [Stage 2] => NetworkShuffleExec: output_partitions=3, input_tasks=4
+              ┌───── Stage 1 ── tasks=4, partitions=12
+              │ RepartitionExec: partitioning=Hash([c_custkey@0], 12), input_partitions=1
+              │   DistributedLeafExec:
+              │     t0: DataSourceExec: file_groups={1 group: [[/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/customer/1.parquet:<int>..<int>]]}, projection=[c_custkey], file_type=parquet
+              │     t1: DataSourceExec: file_groups={1 group: [[/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/customer/1.parquet:<int>..<int>]]}, projection=[c_custkey], file_type=parquet
+              │     t2: DataSourceExec: file_groups={1 group: [[/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/customer/1.parquet:<int>..<int>]]}, projection=[c_custkey], file_type=parquet
+              │     t3: DataSourceExec: file_groups={1 group: [[/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/customer/1.parquet:<int>..<int>]]}, projection=[c_custkey], file_type=parquet
               └──────────────────────────────────────────────────
-                ┌───── Stage 1 ── tasks=4, partitions=12
-                │ RepartitionExec: partitioning=Hash([c_custkey@0], 12), input_partitions=1
-                │   DistributedLeafExec:
-                │     t0: DataSourceExec: file_groups={1 group: [[/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/customer/1.parquet:<int>..<int>]]}, projection=[c_custkey], file_type=parquet
-                │     t1: DataSourceExec: file_groups={1 group: [[/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/customer/1.parquet:<int>..<int>]]}, projection=[c_custkey], file_type=parquet
-                │     t2: DataSourceExec: file_groups={1 group: [[/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/customer/1.parquet:<int>..<int>]]}, projection=[c_custkey], file_type=parquet
-                │     t3: DataSourceExec: file_groups={1 group: [[/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/customer/1.parquet:<int>..<int>]]}, projection=[c_custkey], file_type=parquet
-                └──────────────────────────────────────────────────
-                ┌───── Stage 2 ── tasks=4, partitions=12
-                │ RepartitionExec: partitioning=Hash([o_custkey@1], 12), input_partitions=3
-                │   FilterExec: o_comment@2 NOT LIKE %special%requests%, projection=[o_orderkey@0, o_custkey@1]
-                │     DistributedLeafExec:
-                │       t0: DataSourceExec: file_groups={3 groups: [[/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/1.parquet:<int>..<int>], [/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/2.parquet:<int>..<int>, /testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/3.parquet:<int>..<int>], [/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/5.parquet:<int>..<int>]]}, projection=[o_orderkey, o_custkey, o_comment], file_type=parquet, predicate=o_comment@8 NOT LIKE %special%requests% AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                │       t1: DataSourceExec: file_groups={3 groups: [[/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/1.parquet:<int>..<int>, /testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/2.parquet:<int>..<int>], [/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/3.parquet:<int>..<int>, /testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/4.parquet:<int>..<int>], [/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/5.parquet:<int>..<int>, /testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/6.parquet:<int>..<int>]]}, projection=[o_orderkey, o_custkey, o_comment], file_type=parquet, predicate=o_comment@8 NOT LIKE %special%requests% AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                │       t2: DataSourceExec: file_groups={3 groups: [[/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/2.parquet:<int>..<int>], [/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/4.parquet:<int>..<int>], [/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/6.parquet:<int>..<int>]]}, projection=[o_orderkey, o_custkey, o_comment], file_type=parquet, predicate=o_comment@8 NOT LIKE %special%requests% AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                │       t3: DataSourceExec: file_groups={3 groups: [[/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/2.parquet:<int>..<int>, /testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/2.parquet:<int>..<int>], [/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/4.parquet:<int>..<int>, /testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/5.parquet:<int>..<int>, /testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/5.parquet:<int>..<int>], [/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/6.parquet:<int>..<int>]]}, projection=[o_orderkey, o_custkey, o_comment], file_type=parquet, predicate=o_comment@8 NOT LIKE %special%requests% AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                └──────────────────────────────────────────────────
+              ┌───── Stage 2 ── tasks=4, partitions=12
+              │ RepartitionExec: partitioning=Hash([o_custkey@1], 12), input_partitions=3
+              │   FilterExec: o_comment@2 NOT LIKE %special%requests%, projection=[o_orderkey@0, o_custkey@1]
+              │     DistributedLeafExec:
+              │       t0: DataSourceExec: file_groups={3 groups: [[/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/1.parquet:<int>..<int>], [/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/2.parquet:<int>..<int>, /testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/3.parquet:<int>..<int>], [/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/5.parquet:<int>..<int>]]}, projection=[o_orderkey, o_custkey, o_comment], file_type=parquet, predicate=o_comment@8 NOT LIKE %special%requests% AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+              │       t1: DataSourceExec: file_groups={3 groups: [[/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/1.parquet:<int>..<int>, /testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/2.parquet:<int>..<int>], [/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/3.parquet:<int>..<int>, /testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/4.parquet:<int>..<int>], [/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/5.parquet:<int>..<int>, /testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/6.parquet:<int>..<int>]]}, projection=[o_orderkey, o_custkey, o_comment], file_type=parquet, predicate=o_comment@8 NOT LIKE %special%requests% AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+              │       t2: DataSourceExec: file_groups={3 groups: [[/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/2.parquet:<int>..<int>], [/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/4.parquet:<int>..<int>], [/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/6.parquet:<int>..<int>]]}, projection=[o_orderkey, o_custkey, o_comment], file_type=parquet, predicate=o_comment@8 NOT LIKE %special%requests% AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+              │       t3: DataSourceExec: file_groups={3 groups: [[/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/2.parquet:<int>..<int>, /testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/2.parquet:<int>..<int>], [/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/4.parquet:<int>..<int>, /testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/5.parquet:<int>..<int>, /testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/5.parquet:<int>..<int>], [/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false/orders/6.parquet:<int>..<int>]]}, projection=[o_orderkey, o_custkey, o_comment], file_type=parquet, predicate=o_comment@8 NOT LIKE %special%requests% AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+              └──────────────────────────────────────────────────
         ");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tpch_13_dynamic_task_count_removes_redundant_hash_repartition()
+    -> Result<(), Box<dyn Error>> {
+        let plan = test_tpch_query_with_dynamic_task_count("q13").await?;
+
+        // The remaining c_custkey repartition is the join input. The second, identical
+        // repartition above the join's partial aggregate would become a redundant shuffle when
+        // the dynamic fragmenter injects network boundaries.
+        assert_eq!(
+            plan.matches("RepartitionExec: partitioning=Hash([c_custkey@0]")
+                .count(),
+            1,
+            "{plan}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tpch_13_custom_task_counts_keep_redundant_hash_repartition()
+    -> Result<(), Box<dyn Error>> {
+        let plan = test_tpch_query_with_custom_task_counts("q13").await?;
+
+        // The first c_custkey repartition feeds the join. The second one separates the join's
+        // exact four-task stage from the final aggregate's exact three-task stage.
+        assert_eq!(
+            plan.matches("RepartitionExec: partitioning=Hash([c_custkey@0]")
+                .count(),
+            2,
+            "{plan}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tpch_13_soft_only_custom_handler_removes_redundant_hash_repartition()
+    -> Result<(), Box<dyn Error>> {
+        let plan = test_tpch_query_with_soft_only_custom_handler("q13").await?;
+
+        // The benchmark runner always registers this WorkUnit handler. It returns no response for
+        // the regular file scans in this plan and cannot impose hard task-count restrictions, so
+        // it must not disable redundant-shuffle removal.
+        assert_eq!(
+            plan.matches("RepartitionExec: partitioning=Hash([c_custkey@0]")
+                .count(),
+            1,
+            "{plan}"
+        );
+        assert_eq!(plan.matches("NetworkShuffleExec").count(), 3, "{plan}");
         Ok(())
     }
 
@@ -1453,7 +1514,35 @@ mod tests {
 
     // test_tpch_query generates and displays a distributed plan for each TPC-H query.
     async fn test_tpch_query(query_id: &str) -> Result<String, Box<dyn Error>> {
-        let d_ctx = start_in_memory_cluster(NUM_WORKERS, DefaultSessionBuilder).await;
+        test_tpch_query_with_config(query_id, TaskCountSetup::Default).await
+    }
+
+    async fn test_tpch_query_with_dynamic_task_count(
+        query_id: &str,
+    ) -> Result<String, Box<dyn Error>> {
+        test_tpch_query_with_config(query_id, TaskCountSetup::Dynamic).await
+    }
+
+    async fn test_tpch_query_with_custom_task_counts(
+        query_id: &str,
+    ) -> Result<String, Box<dyn Error>> {
+        test_tpch_query_with_config(query_id, TaskCountSetup::Custom).await
+    }
+
+    async fn test_tpch_query_with_soft_only_custom_handler(
+        query_id: &str,
+    ) -> Result<String, Box<dyn Error>> {
+        test_tpch_query_with_config(query_id, TaskCountSetup::WorkUnit).await
+    }
+
+    async fn test_tpch_query_with_config(
+        query_id: &str,
+        task_count_setup: TaskCountSetup,
+    ) -> Result<String, Box<dyn Error>> {
+        let mut d_ctx = start_in_memory_cluster(NUM_WORKERS, DefaultSessionBuilder).await;
+        if matches!(task_count_setup, TaskCountSetup::Dynamic) {
+            d_ctx.set_distributed_dynamic_task_count(true)?;
+        }
         let data_dir = ensure_tpch_data(TPCH_SCALE_FACTOR, TPCH_MAX_FILE_SIZE).await;
         let sql = tpch::get_query(query_id)?;
         d_ctx
@@ -1469,6 +1558,15 @@ mod tests {
             )?
             .with_distributed_cardinality_effect_task_scale_factor(CARDINALITY_TASK_COUNT_FACTOR)?
             .with_distributed_broadcast_joins(true)?;
+        let d_ctx = match task_count_setup {
+            TaskCountSetup::Custom => {
+                d_ctx.with_distributed_desired_task_count_handler(q13_task_count_handler)
+            }
+            TaskCountSetup::WorkUnit => d_ctx.with_distributed_desired_task_count_handler(
+                SoftDesiredTaskCountHandler::new(work_unit_file_scan_desired_task_count),
+            ),
+            TaskCountSetup::Default | TaskCountSetup::Dynamic => d_ctx,
+        };
 
         register_tables(&d_ctx, &data_dir).await?;
 
@@ -1493,6 +1591,23 @@ mod tests {
         };
 
         Ok(display_plan_ascii(plan.as_ref(), false))
+    }
+
+    fn q13_task_count_handler(
+        ev: DesiredTaskCountEvent<'_>,
+    ) -> Option<datafusion::common::Result<DesiredTaskCountEventResponse>> {
+        let exact = if ev.plan.is::<HashJoinExec>() {
+            NonZeroUsize::new(4).unwrap()
+        } else {
+            let aggregate = ev.plan.downcast_ref::<AggregateExec>()?;
+            if aggregate.mode() != &AggregateMode::FinalPartitioned
+                || aggregate.schema().field(0).name() != "c_custkey"
+            {
+                return None;
+            }
+            NonZeroUsize::new(3).unwrap()
+        };
+        Some(Ok(DesiredTaskCountEventResponse::exact(exact, 0.0)))
     }
 
     // OnceCell to ensure TPCH tables are generated only once for tests

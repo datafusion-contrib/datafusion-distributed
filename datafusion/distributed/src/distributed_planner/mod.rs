@@ -10,6 +10,7 @@ mod normalize_collect_joins;
 mod partial_reduce_below_network_shuffles;
 mod prepare_network_boundaries;
 mod push_fetch_into_network_coalesce;
+mod remove_redundant_hash_repartitions;
 mod session_state_builder_ext;
 
 pub(crate) use blacklisted_nodes::add_distributed_blacklisted_node;

@@ -41,8 +41,8 @@ use datafusion_distributed::test_utils::work_unit_file_scan::{
 };
 use datafusion_distributed::{
     DistributedConfig, DistributedExt, DistributedMetricsFormat, GeneratePlanDumpOptions,
-    NetworkBoundaryExt, SessionStateBuilderExt, display_plan_ascii, generate_plan_dump,
-    rewrite_distributed_plan_with_metrics,
+    NetworkBoundaryExt, SessionStateBuilderExt, SoftDesiredTaskCountHandler, display_plan_ascii,
+    generate_plan_dump, rewrite_distributed_plan_with_metrics,
 };
 use serde_yaml_ng::{Mapping, Value};
 use std::fs;
@@ -207,7 +207,9 @@ impl RunOpt {
             ))
             .with_distributed_planner()
             .with_distributed_user_codec(WorkUnitFileScanCodec)
-            .with_distributed_desired_task_count_handler(work_unit_file_scan_desired_task_count)
+            .with_distributed_desired_task_count_handler(SoftDesiredTaskCountHandler::new(
+                work_unit_file_scan_desired_task_count,
+            ))
             .with_distributed_scale_up_leaf_node_handler(work_unit_file_scan_scale_up_leaf_node)
             .with_distributed_work_unit_feed(|dse: &DataSourceExec| {
                 dse.data_source()
