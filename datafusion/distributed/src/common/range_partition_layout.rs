@@ -100,7 +100,7 @@ impl TaskRangeSlice<'_> {
     pub(crate) fn local_slot(&self, global_partition: usize) -> Option<usize> {
         self.global_range
             .contains(&global_partition)
-            .then_some(global_partition - self.local_partition_offset)
+            .then(|| global_partition - self.local_partition_offset)
     }
 }
 
