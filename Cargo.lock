@@ -2580,6 +2580,7 @@ dependencies = [
  "delegate",
  "futures",
  "http",
+ "http-body-util",
  "hyper-util",
  "insta",
  "itertools 0.14.0",

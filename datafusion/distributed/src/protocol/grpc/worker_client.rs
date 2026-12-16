@@ -1,6 +1,7 @@
 use super::TASK_KEY_QUERY_ID_HEADER;
 use super::channel_resolver::BoxCloneSyncChannel;
 use super::errors::{map_flight_to_datafusion_error, map_status_to_datafusion_error};
+use super::flight_stream;
 use super::generated::worker as pb;
 use crate::common::{RetryOutcome, serialize_uuid};
 use crate::grpc::errors::tonic_status_to_datafusion_error;
@@ -14,6 +15,7 @@ use crate::{
     TaskCompletedDynamicFilters, TaskDynamicFilter, TaskKey, TaskMetrics, WorkUnitBatch,
     WorkUnitFeedDeclaration, WorkUnitMsg, WorkerChannel, WorkerToCoordinatorMsg,
 };
+use arrow_flight::FlightData;
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::error::FlightError;
 use async_trait::async_trait;
@@ -146,48 +148,101 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         metrics: ExecutionPlanMetricsSet,
         ctx: &Arc<TaskContext>,
     ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
-        // Track the total encoded size of all received messages.
-        let bytes_transferred =
-            BytesMetricExt::bytes_counter(MetricBuilder::new(&metrics), "bytes_transferred");
-        let msg_count = MetricBuilder::new(&metrics).global_counter("msg_count");
-        // Track end-to-end network latency distribution for messages that actually arrive.
-        let latency_metrics = Arc::new(NetworkLatencyMetrics::new(&metrics));
-        // Track the total CPU time spent in polling messages over the network + decoding them.
-        let elapsed_compute = Time::new();
-        MetricBuilder::new(&metrics).build(MetricValue::ElapsedCompute(elapsed_compute.clone()));
+        execute_task(self.clone(), headers, request, metrics, ctx).await
+    }
 
-        let mut metadata = MetadataMap::from_headers(headers);
-        set_task_key_headers(&mut metadata, &request.task_key);
-        let task_key = encode_task_key(request.task_key);
-        let producer_head = encode_producer_head(request.producer_head, ctx)?;
+    async fn get_worker_info(
+        &mut self,
+        _request: GetWorkerInfoRequest,
+    ) -> Result<GetWorkerInfoResponse> {
+        let response = self
+            .get_worker_info(pb::GetWorkerInfoRequest {})
+            .await
+            .map_err(map_status_to_datafusion_error)?
+            .into_inner();
+        Ok(GetWorkerInfoResponse {
+            version: response.version,
+        })
+    }
+}
 
-        // Every partition is requested over its own gRPC call. HTTP/2 gives each call its own
-        // flow-control window, so a partition whose consumer is not reading (e.g. a merge waiting
-        // on a sibling's first batch) only stops its own stream instead of every partition of the
-        // task.
-        let streams = (request.target_partition_start..request.target_partition_end)
-            .map(|partition| {
-                let request = pb::ExecuteTaskRequest {
-                    task_key: Some(task_key.clone()),
-                    target_partition_start: partition as u64,
-                    target_partition_end: partition as u64 + 1,
-                    producer_head: Some(producer_head.clone()),
-                };
-                let request = Request::from_parts(metadata.clone(), Extensions::default(), request);
-                let mut client = self.clone();
-                let bytes_transferred = bytes_transferred.clone();
-                let msg_count = msg_count.clone();
-                let latency_metrics = Arc::clone(&latency_metrics);
+#[async_trait]
+trait ExecuteTaskClient: Clone + Send + Sync + 'static {
+    async fn execute_task_rpc(
+        &mut self,
+        request: Request<pb::ExecuteTaskRequest>,
+    ) -> std::result::Result<BoxStream<'static, std::result::Result<FlightData, Status>>, Status>;
+}
 
-                // The call is only issued when the stream is first polled, so a partition that is
-                // dropped unpolled (e.g. the probe side of a join with an empty build side) never
-                // makes the worker execute it.
-                let flight_data = async move {
-                    client
-                        .execute_task(request)
-                        .await
-                        .map(|response| response.into_inner())
-                }
+#[async_trait]
+impl ExecuteTaskClient for pb::worker_service_client::WorkerServiceClient<BoxCloneSyncChannel> {
+    async fn execute_task_rpc(
+        &mut self,
+        request: Request<pb::ExecuteTaskRequest>,
+    ) -> std::result::Result<BoxStream<'static, std::result::Result<FlightData, Status>>, Status>
+    {
+        Ok(self.execute_task(request).await?.into_inner().boxed())
+    }
+}
+
+#[derive(Clone)]
+struct AlignedWorkerClient {
+    generated: pb::worker_service_client::WorkerServiceClient<BoxCloneSyncChannel>,
+    channel: BoxCloneSyncChannel,
+}
+
+#[async_trait]
+impl ExecuteTaskClient for AlignedWorkerClient {
+    async fn execute_task_rpc(
+        &mut self,
+        request: Request<pb::ExecuteTaskRequest>,
+    ) -> std::result::Result<BoxStream<'static, std::result::Result<FlightData, Status>>, Status>
+    {
+        flight_stream::execute_task(&mut self.channel, request).await
+    }
+}
+
+async fn execute_task<C: ExecuteTaskClient>(
+    client: C,
+    headers: HeaderMap,
+    request: ExecuteTaskRequest,
+    metrics: ExecutionPlanMetricsSet,
+    ctx: &Arc<TaskContext>,
+) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
+    let bytes_transferred =
+        BytesMetricExt::bytes_counter(MetricBuilder::new(&metrics), "bytes_transferred");
+    let msg_count = MetricBuilder::new(&metrics).global_counter("msg_count");
+    let latency_metrics = Arc::new(NetworkLatencyMetrics::new(&metrics));
+    let elapsed_compute = Time::new();
+    MetricBuilder::new(&metrics).build(MetricValue::ElapsedCompute(elapsed_compute.clone()));
+
+    let mut metadata = MetadataMap::from_headers(headers);
+    set_task_key_headers(&mut metadata, &request.task_key);
+    let task_key = encode_task_key(request.task_key);
+    let producer_head = encode_producer_head(request.producer_head, ctx)?;
+
+    // Every partition is requested over its own gRPC call. HTTP/2 gives each call its own
+    // flow-control window, so a partition whose consumer is not reading (e.g. a merge waiting
+    // on a sibling's first batch) only stops its own stream instead of every partition of the
+    // task.
+    let streams = (request.target_partition_start..request.target_partition_end)
+        .map(|partition| {
+            let request = pb::ExecuteTaskRequest {
+                task_key: Some(task_key.clone()),
+                target_partition_start: partition as u64,
+                target_partition_end: partition as u64 + 1,
+                producer_head: Some(producer_head.clone()),
+            };
+            let request = Request::from_parts(metadata.clone(), Extensions::default(), request);
+            let mut client = client.clone();
+            let bytes_transferred = bytes_transferred.clone();
+            let msg_count = msg_count.clone();
+            let latency_metrics = Arc::clone(&latency_metrics);
+
+            // The call is only issued when the stream is first polled, so a partition that is
+            // dropped unpolled (e.g. the probe side of a join with an empty build side) never
+            // makes the worker execute it.
+            let flight_data = async move { client.execute_task_rpc(request).await }
                 .try_flatten_stream()
                 .map(move |msg| {
                     let flight_data = msg?;
@@ -214,28 +269,52 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 })
                 .map_err(|err| FlightError::Tonic(Box::new(err)));
 
-                FlightRecordBatchStream::new_from_flight_data(flight_data)
-                    .map_err(map_flight_to_datafusion_error)
-                    .with_elapsed_compute(elapsed_compute.clone())
-                    .boxed()
-            })
-            .collect();
+            FlightRecordBatchStream::new_from_flight_data(flight_data)
+                .map_err(map_flight_to_datafusion_error)
+                .with_elapsed_compute(elapsed_compute.clone())
+                .boxed()
+        })
+        .collect();
 
-        Ok(streams)
+    Ok(streams)
+}
+
+#[async_trait]
+impl WorkerChannel for AlignedWorkerClient {
+    async fn coordinator_channel(
+        &mut self,
+        headers: HeaderMap,
+        set_plan_request: SetPlanRequest,
+        c2w_stream: BoxStream<'static, CoordinatorToWorkerMsg>,
+        metrics: ExecutionPlanMetricsSet,
+        ctx: &Arc<TaskContext>,
+    ) -> Result<BoxStream<'static, Result<WorkerToCoordinatorMsg>>> {
+        WorkerChannel::coordinator_channel(
+            &mut self.generated,
+            headers,
+            set_plan_request,
+            c2w_stream,
+            metrics,
+            ctx,
+        )
+        .await
+    }
+
+    async fn execute_task(
+        &mut self,
+        headers: HeaderMap,
+        request: ExecuteTaskRequest,
+        metrics: ExecutionPlanMetricsSet,
+        ctx: &Arc<TaskContext>,
+    ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
+        execute_task(self.clone(), headers, request, metrics, ctx).await
     }
 
     async fn get_worker_info(
         &mut self,
-        _request: GetWorkerInfoRequest,
+        request: GetWorkerInfoRequest,
     ) -> Result<GetWorkerInfoResponse> {
-        let response = self
-            .get_worker_info(pb::GetWorkerInfoRequest {})
-            .await
-            .map_err(map_status_to_datafusion_error)?
-            .into_inner();
-        Ok(GetWorkerInfoResponse {
-            version: response.version,
-        })
+        WorkerChannel::get_worker_info(&mut self.generated, request).await
     }
 }
 
@@ -501,11 +580,12 @@ fn missing(field: &'static str) -> DataFusionError {
     DataFusionError::Internal(format!("Missing field '{field}'"))
 }
 
-/// Creates a [`WorkerServiceClient`] with high default message size limits.
+/// Creates the default gRPC [`WorkerChannel`] with high message size limits.
 ///
-/// This is a convenience function that wraps [`WorkerServiceClient::new`] and configures
-/// it with `max_decoding_message_size(usize::MAX)` and `max_encoding_message_size(usize::MAX)`
-/// to avoid message size limitations for internal communication.
+/// `ExecuteTask` responses are decoded directly into aligned Arrow storage so Arrow IPC can
+/// retain record-batch bodies without copying them for alignment. The other RPCs use a
+/// [`WorkerServiceClient`] configured with `max_decoding_message_size(usize::MAX)` and
+/// `max_encoding_message_size(usize::MAX)`.
 ///
 /// Users implementing custom [`ChannelResolver`]s should use this function in their
 /// `get_worker_client_for_url` implementations to ensure consistent behavior with built-in
@@ -563,11 +643,12 @@ fn missing(field: &'static str) -> DataFusionError {
 ///
 /// [`WorkerServiceClient`]: super::WorkerServiceClient
 pub fn create_worker_client(channel: BoxCloneSyncChannel) -> Box<dyn WorkerChannel> {
-    Box::new(
-        pb::worker_service_client::WorkerServiceClient::new(channel)
+    Box::new(AlignedWorkerClient {
+        generated: pb::worker_service_client::WorkerServiceClient::new(channel.clone())
             .max_decoding_message_size(usize::MAX)
             .max_encoding_message_size(usize::MAX),
-    )
+        channel,
+    })
 }
 
 trait ElapsedComputeStreamExt: Stream + Sized {
