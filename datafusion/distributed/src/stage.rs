@@ -201,7 +201,9 @@ impl Stage {
                     // would have measured it.
                     (None, Some(coord_info)) => {
                         let input = ProducerHead::strip(&coord_info.stage_plan);
-                        StatisticsContext::new().compute(input.as_ref(), &StatisticsArgs::new())?
+                        let stats =
+                            StatisticsContext::new().compute(&**input, &StatisticsArgs::new())?;
+                        Arc::new(Arc::unwrap_or_clone(stats).to_inexact())
                     }
                     (None, None) => return Ok(Arc::new(Statistics::new_unknown(&schema))),
                 };
@@ -1328,7 +1330,7 @@ mod tests {
         });
 
         let total = stage.partition_statistics(None, 4, Arc::clone(&schema))?;
-        assert_eq!(total.num_rows, Precision::Exact(100));
+        assert_eq!(total.num_rows, Precision::Inexact(100));
 
         let per_partition = stage.partition_statistics(Some(0), 4, schema)?;
         assert_eq!(per_partition.num_rows, Precision::Inexact(25));
@@ -1349,7 +1351,7 @@ mod tests {
         });
 
         let total = stage.partition_statistics(None, 4, Arc::clone(&schema))?;
-        assert_eq!(total.num_rows, Precision::Exact(100));
+        assert_eq!(total.num_rows, Precision::Inexact(100));
 
         let per_partition = stage.partition_statistics(Some(0), 4, schema)?;
         assert_eq!(per_partition.num_rows, Precision::Inexact(25));
