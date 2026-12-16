@@ -200,8 +200,7 @@ impl Stage {
                     // is estimated from its plan, below the producer head, where a sampler
                     // would have measured it.
                     (None, Some(coord_info)) => {
-                        let input =
-                            ProducerHead::None.insert(Arc::clone(&coord_info.stage_plan))?;
+                        let input = ProducerHead::strip(&coord_info.stage_plan);
                         StatisticsContext::new().compute(input.as_ref(), &StatisticsArgs::new())?
                     }
                     (None, None) => return Ok(Arc::new(Statistics::new_unknown(&schema))),
@@ -1320,6 +1319,27 @@ mod tests {
         let schema = single_column_schema();
         let leaf = memory_plan_with_rows(Arc::clone(&schema), 100)?;
         let plan: Arc<dyn ExecutionPlan> = Arc::new(BroadcastExec::new(leaf, 4));
+        let stage = Stage::Remote(RemoteStage {
+            query_id: Uuid::nil(),
+            num: 1,
+            workers: vec![],
+            runtime_stats: Arc::new(RuntimeStatistics::default()),
+            coordinator_info: Some(RemoteStageCoordinatorInfo::from_plan(plan)),
+        });
+
+        let total = stage.partition_statistics(None, 4, Arc::clone(&schema))?;
+        assert_eq!(total.num_rows, Precision::Exact(100));
+
+        let per_partition = stage.partition_statistics(Some(0), 4, schema)?;
+        assert_eq!(per_partition.num_rows, Precision::Inexact(25));
+        Ok(())
+    }
+
+    #[test]
+    fn remote_stage_partition_statistics_strips_sampler_below_producer_head() -> Result<()> {
+        let schema = single_column_schema();
+        let leaf = memory_plan_with_rows(Arc::clone(&schema), 100)?;
+        let plan = ProducerHead::insert_sampler(Arc::new(BroadcastExec::new(leaf, 4)))?;
         let stage = Stage::Remote(RemoteStage {
             query_id: Uuid::nil(),
             num: 1,
