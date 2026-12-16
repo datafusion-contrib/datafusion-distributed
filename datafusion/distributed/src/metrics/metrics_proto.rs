@@ -6,6 +6,7 @@ use datafusion::physical_plan::metrics::{Count, Gauge, Label, Time, Timestamp};
 use datafusion::physical_plan::metrics::{Metric, MetricValue, MetricsSet};
 use datafusion::physical_plan::metrics::{PruningMetrics as DfPruningMetrics, RatioMetrics};
 use postcard::take_from_bytes;
+use prost::Message;
 use sketches_ddsketch::DDSketch;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -53,6 +54,19 @@ pub fn metrics_set_proto_to_df(
         metrics_set.push(proto);
     }
     Ok(metrics_set)
+}
+
+/// Encodes `metrics_set` as bytes for non-gRPC transports.
+/// Custom metrics not known to DFD are filtered out.
+pub fn encode_metrics_set(metrics_set: &MetricsSet) -> Result<Vec<u8>, DataFusionError> {
+    Ok(df_metrics_set_to_proto(metrics_set)?.encode_to_vec())
+}
+
+/// Decodes a [`MetricsSet`] that [`encode_metrics_set`] encoded.
+pub fn decode_metrics_set(bytes: &[u8]) -> Result<MetricsSet, DataFusionError> {
+    let proto = pb::MetricsSet::decode(bytes)
+        .map_err(|e| internal_datafusion_err!("decoding a metrics set: {e}"))?;
+    metrics_set_proto_to_df(proto)
 }
 
 /// Custom metrics are not supported in proto conversion.
@@ -613,6 +627,14 @@ mod tests {
         // Serialize and deserialize the metrics set.
         let metrics_set_proto = df_metrics_set_to_proto(&metrics_set).unwrap();
         let roundtrip_metrics_set = metrics_set_proto_to_df(metrics_set_proto).unwrap();
+
+        // Serialize and deserialize the metrics set to/from bytes.
+        let from_bytes = decode_metrics_set(&encode_metrics_set(&metrics_set).unwrap()).unwrap();
+        assert_eq!(
+            from_bytes.to_string(),
+            roundtrip_metrics_set.to_string(),
+            "bytes roundtrip differs for {test_name}"
+        );
 
         // Check that we have the same number of metrics.
         let original_count = metrics_set.iter().count();

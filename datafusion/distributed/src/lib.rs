@@ -42,8 +42,8 @@ pub use metrics::{
     DisplayPlanDumpOptions, DistributedMetricsFormat, FirstLatencyMetric, FullNodeDumpDisplay,
     GaugeMetricExt, GeneratePlanDumpOptions, LatencyMetricExt, MaxGaugeMetric, MaxLatencyMetric,
     MinLatencyMetric, MinimalNodeDumpDisplay, NodeDumpDisplay, P50LatencyMetric, P75LatencyMetric,
-    P95LatencyMetric, P99LatencyMetric, display_plan_dump, generate_plan_dump,
-    rewrite_distributed_plan_with_metrics,
+    P95LatencyMetric, P99LatencyMetric, decode_metrics_set, display_plan_dump, encode_metrics_set,
+    generate_plan_dump, rewrite_distributed_plan_with_metrics,
 };
 pub use protocol::LocalWorkerContext;
 
