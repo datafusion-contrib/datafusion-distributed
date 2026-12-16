@@ -90,13 +90,7 @@ impl ProducerHead {
     /// Ensures the head of the provided plan complies with the passed [ProducerHead] definition. This
     /// can be called both during planning and lazily at runtime.
     pub(crate) fn insert(self, input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-        let input = if let Some(r_exec) = input.downcast_ref::<RepartitionExec>() {
-            Arc::clone(r_exec.input())
-        } else if let Some(b_exec) = input.downcast_ref::<BroadcastExec>() {
-            Arc::clone(b_exec.input())
-        } else {
-            input
-        };
+        let input = Arc::clone(Self::strip(&input));
         let plan = match self {
             ProducerHead::None => input,
             ProducerHead::BroadcastExec { output_partitions } => {
@@ -116,6 +110,17 @@ impl ProducerHead {
             }
         };
         Ok(plan)
+    }
+
+    /// Strips the producer head out of the plan, if any.
+    pub(crate) fn strip(input: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan> {
+        if let Some(r_exec) = input.downcast_ref::<RepartitionExec>() {
+            r_exec.input()
+        } else if let Some(b_exec) = input.downcast_ref::<BroadcastExec>() {
+            b_exec.input()
+        } else {
+            input
+        }
     }
 
     /// Injects a [SamplerExec] right below a [RepartitionExec] or [BroadcastExec].
