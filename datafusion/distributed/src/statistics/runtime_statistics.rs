@@ -101,10 +101,11 @@ impl RuntimeStatistics {
         let mut rows_pulled_from_leaves = 0;
         let mut per_col_bytes_ready = vec![0usize; n_cols];
 
-        // Per-column NDV and null fractions of the sampled partitions, weighted by their rows, so
-        // that empty partitions (one file spread over many partitions) do not dilute them.
-        let mut ndv_pct = vec![0f64; n_cols];
-        let mut null_pct = vec![0f64; n_cols];
+        // Per-column NDV and null counts of the sampled partitions (each partition's fraction
+        // weighted by its rows), so that empty partitions (one file spread over many partitions)
+        // do not dilute them.
+        let mut sampled_ndv = vec![0f64; n_cols];
+        let mut sampled_nulls = vec![0f64; n_cols];
         let mut sampled_rows = 0usize;
 
         let fut = async move {
@@ -118,8 +119,8 @@ impl RuntimeStatistics {
                 sampled_rows += load_info.rows_ready;
                 let weight = load_info.rows_ready as f64;
                 for i in 0..n_cols {
-                    ndv_pct[i] += load_info.per_column_ndv_percentage[i] as f64 * weight;
-                    null_pct[i] += load_info.per_column_null_percentage[i] as f64 * weight;
+                    sampled_ndv[i] += load_info.per_column_ndv_percentage[i] as f64 * weight;
+                    sampled_nulls[i] += load_info.per_column_null_percentage[i] as f64 * weight;
                 }
 
                 partitions_with_bytes_ready_done +=
@@ -204,20 +205,18 @@ impl RuntimeStatistics {
                 total_byte_size,
             ));
 
-            let sampled_rows = sampled_rows.max(1) as f64;
-            let ndv_pct = ndv_pct.into_iter().map(|v| (v / sampled_rows) as f32);
-            let null_pct = null_pct.into_iter().map(|v| (v / sampled_rows) as f32);
+            let scale = total_num_rows as f64 / sampled_rows.max(1) as f64;
 
             let stats = Statistics {
                 num_rows: counted_or_estimated(total_num_rows),
                 total_byte_size: counted_or_estimated(total_byte_size),
-                column_statistics: ndv_pct
+                column_statistics: sampled_ndv
                     .into_iter()
-                    .zip(null_pct)
+                    .zip(sampled_nulls)
                     .zip(per_col_byte_size)
-                    .map(|((ndv, null), col_bytes)| ColumnStatistics {
-                        null_count: Precision::Inexact((null * total_num_rows as f32) as usize),
-                        distinct_count: Precision::Inexact((ndv * total_num_rows as f32) as usize),
+                    .map(|((ndv, nulls), col_bytes)| ColumnStatistics {
+                        null_count: Precision::Inexact((nulls * scale).round() as usize),
+                        distinct_count: Precision::Inexact((ndv * scale).round() as usize),
                         byte_size: counted_or_estimated(col_bytes),
                         max_value: Precision::Absent,
                         min_value: Precision::Absent,
