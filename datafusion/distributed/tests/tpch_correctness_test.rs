@@ -1,15 +1,21 @@
 #[cfg(all(feature = "integration", feature = "tpch", test))]
 mod tests {
+    use datafusion::common::DataFusionError;
+    use datafusion::execution::{FunctionRegistry, SessionState};
+    use datafusion::functions_aggregate::sum::sum_udaf;
     use datafusion::physical_plan::execute_stream;
     use datafusion::prelude::SessionContext;
     use datafusion_datasets::{
         output::TESTDATA_ROOT, parquet_layout::ParquetLayout, register_tables, tpch,
     };
     use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
-    use datafusion_distributed::{DefaultSessionBuilder, DistributedExt};
+    use datafusion_distributed::{
+        DefaultSessionBuilder, DistributedExt, WorkerQueryContext, WorkerSessionBuilder,
+    };
     use futures::TryStreamExt;
     use std::error::Error;
     use std::fmt::Display;
+    use std::sync::Arc;
     use tokio::sync::OnceCell;
 
     const ADAPTIVE_ENV_VAR: &str = "ADAPTIVE";
@@ -117,6 +123,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_tpch_18_worker_cannot_remove_internal_merge_udaf() -> Result<(), Box<dyn Error>> {
+        async fn remove_internal_udaf(
+            ctx: WorkerQueryContext,
+        ) -> Result<SessionState, DataFusionError> {
+            let mut state = ctx.builder.build();
+            state.deregister_udaf("__datafusion_distributed_merge_sum")?;
+            Ok(state)
+        }
+
+        test_tpch_query_with_worker(tpch::get_query("q18")?, remove_internal_udaf).await
+    }
+
+    #[tokio::test]
+    async fn test_tpch_18_rejects_worker_udaf_name_collision() -> Result<(), Box<dyn Error>> {
+        async fn replace_internal_udaf(
+            ctx: WorkerQueryContext,
+        ) -> Result<SessionState, DataFusionError> {
+            let mut state = ctx.builder.build();
+            let colliding = sum_udaf()
+                .as_ref()
+                .clone()
+                .with_aliases(["__datafusion_distributed_merge_sum"]);
+            state.register_udaf(Arc::new(colliding))?;
+            Ok(state)
+        }
+
+        let error = test_tpch_query_with_worker(tpch::get_query("q18")?, replace_internal_udaf)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("aggregate function name __datafusion_distributed_merge_sum is reserved")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_tpch_19() -> Result<(), Box<dyn Error>> {
         test_tpch_query(tpch::get_query("q19")?).await
     }
@@ -139,7 +183,14 @@ mod tests {
     // test_tpch_query runs each TPC-H query twice - once in a distributed manner and once
     // in a non-distributed manner. For each query, it asserts that the results are identical.
     async fn test_tpch_query(sql: String) -> Result<(), Box<dyn Error>> {
-        let d_ctx = start_in_memory_cluster(NUM_WORKERS, DefaultSessionBuilder).await;
+        test_tpch_query_with_worker(sql, DefaultSessionBuilder).await
+    }
+
+    async fn test_tpch_query_with_worker(
+        sql: String,
+        worker_session_builder: impl WorkerSessionBuilder + Send + Sync + 'static,
+    ) -> Result<(), Box<dyn Error>> {
+        let d_ctx = start_in_memory_cluster(NUM_WORKERS, worker_session_builder).await;
         let mut d_ctx = d_ctx.with_distributed_broadcast_joins(true)?;
         if std::env::var(ADAPTIVE_ENV_VAR).unwrap_or_default() == "true" {
             d_ctx.set_distributed_dynamic_task_count(true)?;

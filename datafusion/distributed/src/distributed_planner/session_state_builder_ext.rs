@@ -1,5 +1,6 @@
 use crate::distributed_planner::DistributedConfig;
 use crate::distributed_planner::distributed_query_planner::DistributedQueryPlanner;
+use crate::distributed_planner::with_reuse_grouped_aggregate;
 use crate::events::{
     DesiredTaskCountHandlers, RandomRouteTaskHandler, RouteTaskHandlers, ScaleUpLeafNodeHandlers,
     SingleTaskChildUrlRouteTaskHandler, SingleTaskCoordinatorRouteTaskHandler,
@@ -46,6 +47,8 @@ impl SessionStateBuilderExt for SessionStateBuilder {
                 Arc::new(RandomRouteTaskHandler),
             ],
         );
+
+        self = with_reuse_grouped_aggregate(self);
 
         let prev = std::mem::take(self.query_planner());
         self.with_query_planner(Arc::new(DistributedQueryPlanner { prev }))

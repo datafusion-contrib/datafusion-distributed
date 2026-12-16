@@ -1,6 +1,7 @@
 use crate::common::TreeNodeExt;
 #[cfg(feature = "integration")]
 use crate::common::on_drop_stream;
+use crate::distributed_planner::register_grouped_aggregate_result_merger;
 use crate::dynamic_filtering::{
     apply_dynamic_filter_update, discover_dynamic_filter_consumers, produced_dynamic_filter_streams,
 };
@@ -88,7 +89,7 @@ impl Worker {
                 cfg = cfg.with_batch_size(shuffle_batch_size);
             }
 
-            let session_state = self
+            let mut session_state = self
                 .session_builder
                 .build_session_state(WorkerQueryContext {
                     builder: SessionStateBuilder::new()
@@ -99,6 +100,7 @@ impl Worker {
                 })
                 .await?;
 
+            register_grouped_aggregate_result_merger(&mut session_state)?;
             let task_ctx = session_state.task_ctx();
             let plan = request.plan.decode(&task_ctx)?;
 

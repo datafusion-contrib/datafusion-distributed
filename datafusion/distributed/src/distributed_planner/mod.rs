@@ -10,6 +10,7 @@ mod normalize_collect_joins;
 mod partial_reduce_below_network_shuffles;
 mod prepare_network_boundaries;
 mod push_fetch_into_network_coalesce;
+mod reuse_grouped_aggregate;
 mod session_state_builder_ext;
 
 pub(crate) use blacklisted_nodes::add_distributed_blacklisted_node;
@@ -21,4 +22,7 @@ pub(crate) use fragmenter::{
     inject_network_boundaries,
 };
 pub use fragmenter::{NetworkBoundary, NetworkBoundaryExt, ProducerHead};
+pub(crate) use reuse_grouped_aggregate::{
+    register_grouped_aggregate_result_merger, with_reuse_grouped_aggregate,
+};
 pub use session_state_builder_ext::SessionStateBuilderExt;
