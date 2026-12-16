@@ -6,7 +6,7 @@ use std::ops::Range;
 ///
 /// Earlier tasks receive one extra partition when `partition_count` is not divisible by
 /// `task_count`. Tasks with `task_index >= partition_count` receive an empty range.
-pub(crate) fn contiguous_partition_range(
+fn contiguous_partition_range(
     partition_count: usize,
     task_count: usize,
     task_index: usize,

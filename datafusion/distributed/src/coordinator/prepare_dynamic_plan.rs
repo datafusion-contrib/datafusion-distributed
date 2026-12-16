@@ -121,7 +121,9 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
             .map(|repartition| repartition.input())
             .unwrap_or(&input_stage.plan);
         if let Partitioning::Range(range) = range_source.output_partitioning() {
-            // Don't let adaptive byte heuristics spawn empty tasks beyond the stage's range count.
+            // Cap only the adaptive byte heuristic (not a hard TaskCountRestriction::Max) so
+            // byte-based estimates don't spawn empty tasks beyond the stage's range count, while
+            // still allowing sibling nodes or user handlers to request more tasks if needed.
             compute_based_task_count = compute_based_task_count.min(range.partition_count() as f64);
         }
         let task_count = nb_ctx
