@@ -23,4 +23,4 @@ pub(crate) use retry_outcome::RetryOutcome;
 pub(crate) use task_context_helpers::task_ctx_with_extension;
 pub(crate) use time::now_ns;
 pub(crate) use uuid::{deserialize_uuid, serialize_uuid};
-pub(crate) use vec::{element_wise_sum, vec_avg_reduce, vec_cast, vec_div, vec_mul};
+pub(crate) use vec::{element_wise_sum, vec_cast, vec_div, vec_mul};
