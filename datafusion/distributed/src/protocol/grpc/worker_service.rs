@@ -439,13 +439,15 @@ fn build_flight_data_stream(
     stream: SendableRecordBatchStream,
     compression_type: Option<CompressionType>,
 ) -> datafusion::common::Result<FlightDataEncoder, Status> {
+    let schema = stream.schema();
+    let batch_schema = Arc::clone(&schema);
     let stream = FlightDataEncoderBuilder::new()
         .with_options(
             IpcWriteOptions::default()
                 .try_with_compression(compression_type)
                 .map_err(|err| Status::internal(err.to_string()))?,
         )
-        .with_schema(stream.schema())
+        .with_schema(schema)
         // This tells the encoder to send dictionaries across the wire as-is.
         // The alternative (`DictionaryHandling::Hydrate`) would expand the dictionaries
         // into their value types, which can potentially blow up the size of the data transfer.
@@ -468,6 +470,11 @@ fn build_flight_data_stream(
             stream
                 // Apply garbage collection of dictionary and view arrays before sending over the network
                 .and_then(|rb| std::future::ready(garbage_collect_arrays(rb)))
+                // Arrow 60 requires every batch schema to exactly match the advertised Flight schema.
+                .and_then(move |rb| {
+                    let schema = Arc::clone(&batch_schema);
+                    std::future::ready(rb.with_schema(schema).map_err(DataFusionError::from))
+                })
                 .map_err(|err| FlightError::Tonic(Box::new(datafusion_error_to_tonic_status(err)))),
         );
     Ok(stream)
@@ -527,7 +534,9 @@ fn check_task_key_headers(metadata: &MetadataMap, task_key: &TaskKey) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::datatypes::{DataType, Field};
     use datafusion::physical_expr::expressions::lit;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use datafusion::prelude::SessionContext;
 
     #[test]
@@ -553,6 +562,25 @@ mod tests {
         };
         assert_eq!(encoded.expression_id, 42);
         assert_eq!(encoded.expression_proto, expected);
+    }
+
+    #[tokio::test]
+    async fn flight_batches_use_the_advertised_schema() {
+        let field = Field::new("value", DataType::Int64, true);
+        let batch = RecordBatch::new_empty(Arc::new(Schema::new(vec![field.clone()])));
+        let schema = Arc::new(
+            Schema::new(vec![field]).with_metadata([("qualified".to_string(), "true".to_string())]),
+        );
+        let stream = RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::stream::iter(vec![Ok(batch)]),
+        );
+
+        build_flight_data_stream(Box::pin(stream), None)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
     }
 
     #[test]
