@@ -17,7 +17,6 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, plan_err};
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, StatisticsArgs, StatisticsContext,
 };
@@ -115,12 +114,9 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
                 .partition_count()
                 .max(1) as f64;
         let mut compute_based_task_count = compute_based_task_count.min(nb_ctx.max_tasks()? as f64);
-        let range_source = input_stage
-            .plan
-            .downcast_ref::<RepartitionExec>()
-            .map(|repartition| repartition.input())
-            .unwrap_or(&input_stage.plan);
-        if let Partitioning::Range(range) = range_source.output_partitioning() {
+        if let Partitioning::Range(range) =
+            ProducerHead::strip(&input_stage.plan).output_partitioning()
+        {
             // Cap only the adaptive byte heuristic (not a hard TaskCountRestriction::Max) so
             // byte-based estimates don't spawn empty tasks beyond the stage's range count, while
             // still allowing sibling nodes or user handlers to request more tasks if needed.
