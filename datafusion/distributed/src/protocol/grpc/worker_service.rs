@@ -468,12 +468,10 @@ fn build_flight_data_stream(
         .with_max_flight_data_size(usize::MAX)
         .build(
             stream
-                // Apply garbage collection of dictionary and view arrays before sending over the network
-                .and_then(|rb| std::future::ready(garbage_collect_arrays(rb)))
-                // Arrow 60 requires every batch schema to exactly match the advertised Flight schema.
                 .and_then(move |rb| {
                     let schema = Arc::clone(&batch_schema);
-                    std::future::ready(rb.with_schema(schema).map_err(DataFusionError::from))
+                    // Garbage collect dictionary/view arrays and attach the advertised Flight schema.
+                    std::future::ready(garbage_collect_arrays(rb, schema))
                 })
                 .map_err(|err| FlightError::Tonic(Box::new(datafusion_error_to_tonic_status(err)))),
         );
@@ -489,8 +487,9 @@ fn build_flight_data_stream(
 /// some keys may no longer be referenced in the filtered result.
 fn garbage_collect_arrays(
     batch: RecordBatch,
+    schema: Arc<Schema>,
 ) -> datafusion::common::Result<RecordBatch, DataFusionError> {
-    let (schema, arrays, row_count) = batch.into_parts();
+    let (_, arrays, row_count) = batch.into_parts();
 
     let arrays = arrays
         .into_iter()
@@ -567,10 +566,11 @@ mod tests {
     #[tokio::test]
     async fn flight_batches_use_the_advertised_schema() {
         let field = Field::new("value", DataType::Int64, true);
-        let batch = RecordBatch::new_empty(Arc::new(Schema::new(vec![field.clone()])));
-        let schema = Arc::new(
-            Schema::new(vec![field]).with_metadata([("qualified".to_string(), "true".to_string())]),
-        );
+        let batch = RecordBatch::new_empty(Arc::new(
+            Schema::new(vec![field.clone()])
+                .with_metadata([("batch-only".to_string(), "true".to_string())]),
+        ));
+        let schema = Arc::new(Schema::new(vec![field]));
         let stream = RecordBatchStreamAdapter::new(
             Arc::clone(&schema),
             futures::stream::iter(vec![Ok(batch)]),
