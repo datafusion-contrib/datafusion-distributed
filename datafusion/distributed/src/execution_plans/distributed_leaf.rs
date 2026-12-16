@@ -3,6 +3,7 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Result, Statistics, exec_err, not_impl_err, plan_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::equivalence::calculate_union;
 use datafusion::physical_expr_common::metrics::MetricsSet;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, StatisticsArgs,
@@ -86,41 +87,48 @@ impl DistributedLeafExec {
         original: Arc<dyn ExecutionPlan>,
         variants: impl IntoIterator<Item = Arc<dyn ExecutionPlan>>,
     ) -> Result<Self> {
-        let mut properties = None;
+        let mut first_properties: Option<Arc<PlanProperties>> = None;
+        let mut variant_eq_properties = Vec::new();
         let variants = variants
             .into_iter()
             .map(|plan| {
                 let plan_properties = plan.properties();
-                let Some(prev) = &properties else {
-                    properties = Some(Arc::clone(plan_properties));
-                    return Ok(plan);
-                };
+                if let Some(prev) = &first_properties {
+                    let prev_partition_count = prev.partitioning.partition_count();
+                    let new_partition_count = plan_properties.partitioning.partition_count();
+                    if prev_partition_count != new_partition_count {
+                        return plan_err!("Different partition count where provided in two different variants of DistributedLeafExec: {prev_partition_count} vs {new_partition_count}");
+                    }
 
-                let prev_partition_count = prev.partitioning.partition_count();
-                let new_partition_count = plan_properties.partitioning.partition_count();
-                if prev_partition_count != new_partition_count {
-                    return plan_err!("Different partition count where provided in two different variants of DistributedLeafExec: {prev_partition_count} vs {new_partition_count}");
+                    let prev_schema = prev.eq_properties.schema();
+                    let new_schema = plan_properties.eq_properties.schema();
+                    if prev_schema != new_schema {
+                        return plan_err!("Different schemas where provided in two different variants of DistributedLeafExec: {prev_schema:?} vs {new_schema:?}");
+                    }
+                } else {
+                    first_properties = Some(Arc::clone(plan_properties));
                 }
 
-                let prev_schema = prev.eq_properties.schema();
-                let new_schema = plan_properties.eq_properties.schema();
-                if prev_schema != new_schema {
-                    return plan_err!("Different schemas where provided in two different variants of DistributedLeafExec: {prev_schema:?} vs {new_schema:?}");
-                }
-
-                let prev_output_ordering = prev.output_ordering();
-                let new_output_ordering = plan_properties.output_ordering();
-                if prev_output_ordering != new_output_ordering {
-                    return plan_err!("Different output orderings where provided in two different variants of DistributedLeafExec: {prev_output_ordering:?} vs {new_output_ordering:?}");
-                }
-
+                variant_eq_properties.push(plan_properties.eq_properties.clone());
                 Ok(plan)
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let Some(properties) = properties else {
+        let Some(first_properties) = first_properties else {
             return plan_err!("Empty list of variants was provided to DistributedLeafExec");
         };
+
+        let schema = Arc::clone(first_properties.eq_properties.schema());
+        let mut eq_properties = calculate_union(variant_eq_properties, schema)?;
+        if variants.len() > 1 {
+            // Per-task constants downgraded to Heterogeneous by `calculate_union` do not hold
+            // across tasks and can otherwise cause downstream SortExec nodes to elide keys from
+            // their output_ordering during ChildrenPropertiesMode::Recompute.
+            eq_properties.clear_per_partition_constants();
+        }
+        let mut properties = first_properties.as_ref().clone();
+        properties.set_eq_properties(eq_properties);
+        let properties = Arc::new(properties);
 
         Ok(Self {
             original,
@@ -227,7 +235,20 @@ impl ExecutionPlan for DistributedLeafExec {
 mod tests {
     use super::*;
     use crate::test_utils::plans::TestPlanBuilder;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::ScalarValue;
     use datafusion::common::tree_node::TreeNode;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::equivalence::AcrossPartitions;
+    use datafusion::physical_expr::expressions::BinaryExpr;
+    use datafusion::physical_expr::expressions::{Column, Literal};
+    use datafusion::physical_expr::{
+        ConstExpr, EquivalenceProperties, LexOrdering, Partitioning, PhysicalSortExpr,
+    };
+    use datafusion::physical_plan::EmptyRecordBatchStream;
+    use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::sorts::sort::SortExec;
 
     #[tokio::test]
     async fn exposes_original_leaf_expressions() -> Result<()> {
@@ -252,6 +273,172 @@ mod tests {
         })?;
 
         assert!(expression_count > 0);
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct StaticPropertiesExec {
+        properties: Arc<PlanProperties>,
+    }
+
+    impl StaticPropertiesExec {
+        fn plan(eq_properties: EquivalenceProperties) -> Arc<dyn ExecutionPlan> {
+            Arc::new(Self {
+                properties: Arc::new(PlanProperties::new(
+                    eq_properties,
+                    Partitioning::UnknownPartitioning(1),
+                    EmissionType::Incremental,
+                    Boundedness::Bounded,
+                )),
+            })
+        }
+    }
+
+    impl DisplayAs for StaticPropertiesExec {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
+            write!(f, "StaticPropertiesExec")
+        }
+    }
+
+    impl ExecutionPlan for StaticPropertiesExec {
+        fn name(&self) -> &str {
+            "StaticPropertiesExec"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.properties
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            if !children.is_empty() {
+                return not_impl_err!("StaticPropertiesExec does not accept children");
+            }
+            Ok(self)
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            Ok(Box::pin(EmptyRecordBatchStream::new(self.schema())))
+        }
+    }
+
+    #[test]
+    fn unions_equivalence_properties_across_variants() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("service", DataType::Utf8, false),
+            Field::new("ts", DataType::Int64, false),
+        ]));
+        let key_col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("key", 0));
+        let service_col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("service", 1));
+        let ts_col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("ts", 2));
+
+        let original = StaticPropertiesExec::plan(EquivalenceProperties::new(Arc::clone(&schema)));
+
+        // Task 0 has key='A' and service='log', sorted by [ts]; task 1 has key='B' and
+        // service='log', sorted by [ts].
+        let mut eq0 = EquivalenceProperties::new(Arc::clone(&schema));
+        eq0.add_constants([
+            ConstExpr::new(
+                Arc::clone(&key_col),
+                AcrossPartitions::Uniform(Some(ScalarValue::from("A"))),
+            ),
+            ConstExpr::new(
+                Arc::clone(&service_col),
+                AcrossPartitions::Uniform(Some(ScalarValue::from("log"))),
+            ),
+        ])?;
+        eq0.add_ordering([PhysicalSortExpr::new_default(Arc::clone(&ts_col))]);
+
+        let mut eq1 = EquivalenceProperties::new(Arc::clone(&schema));
+        eq1.add_constants([
+            ConstExpr::new(
+                Arc::clone(&key_col),
+                AcrossPartitions::Uniform(Some(ScalarValue::from("B"))),
+            ),
+            ConstExpr::new(
+                Arc::clone(&service_col),
+                AcrossPartitions::Uniform(Some(ScalarValue::from("log"))),
+            ),
+        ])?;
+        eq1.add_ordering([PhysicalSortExpr::new_default(Arc::clone(&ts_col))]);
+
+        let leaf = Arc::new(DistributedLeafExec::try_new(
+            Arc::clone(&original),
+            [
+                StaticPropertiesExec::plan(eq0.clone()),
+                StaticPropertiesExec::plan(eq1),
+            ],
+        )?);
+
+        // Per-task key constants must not leak across tasks, while shared constants do.
+        assert_eq!(
+            leaf.properties()
+                .eq_properties
+                .eq_group()
+                .is_expr_constant(&key_col),
+            None
+        );
+        assert_eq!(
+            leaf.properties()
+                .eq_properties
+                .eq_group()
+                .is_expr_constant(&service_col),
+            Some(AcrossPartitions::Uniform(Some(ScalarValue::from("log"))))
+        );
+
+        // Downstream SortExec must keep `key` in its output ordering instead of stripping it.
+        let sort_exprs = LexOrdering::new(vec![
+            PhysicalSortExpr::new_default(Arc::clone(&key_col)),
+            PhysicalSortExpr::new_default(Arc::clone(&ts_col)),
+        ])
+        .unwrap();
+        let sort = SortExec::new(sort_exprs.clone(), leaf as Arc<dyn ExecutionPlan>);
+        assert_eq!(sort.properties().output_ordering(), Some(&sort_exprs));
+
+        // When task 0 has a single constant key (sorted by [ts]) and task 1 has multiple keys
+        // (sorted by [key, ts]), the union drops the constant and preserves [key, ts].
+        let mut eq_multi = EquivalenceProperties::new(Arc::clone(&schema));
+        eq_multi.add_ordering(sort_exprs.clone());
+        let filter_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::clone(&service_col),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::from("log"))),
+        ));
+        let multi_variant = Arc::new(FilterExec::try_new(
+            filter_expr,
+            StaticPropertiesExec::plan(eq_multi),
+        )?) as Arc<dyn ExecutionPlan>;
+        let mixed_leaf = DistributedLeafExec::try_new(
+            original,
+            [StaticPropertiesExec::plan(eq0), multi_variant],
+        )?;
+        assert_eq!(
+            mixed_leaf
+                .properties()
+                .eq_properties
+                .eq_group()
+                .is_expr_constant(&key_col),
+            None
+        );
+        assert_eq!(mixed_leaf.properties().output_ordering(), Some(&sort_exprs));
         Ok(())
     }
 }
