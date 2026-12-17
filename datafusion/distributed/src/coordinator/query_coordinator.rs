@@ -17,12 +17,12 @@ use crate::execution_plans::{ChildrenIsolatorUnionExec, DistributedLeafExec, Sam
 use crate::passthrough_headers::get_passthrough_headers;
 use crate::work_unit_feed::WorkUnitFeedRegistry;
 use crate::work_unit_feed::{build_work_unit_batch_msg, set_work_unit_send_time};
+use crate::worker_resolver::WorkerResolverExtension;
 use crate::{
     CoordinatorToWorkerDialer, CoordinatorToWorkerMsg, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
-    DistributedGetterExt, DistributedTaskContext, DistributedWorkUnitFeedContext, LoadInfo,
-    LocalWorkerContext, MaybeEncoded, NetworkBoundaryExt, SetPlanRequest,
-    TaskCompletedDynamicFilters, TaskKey, TaskMetrics, WorkUnitFeedDeclaration,
-    WorkerToCoordinatorMsg, get_distributed_channel_resolver,
+    DistributedTaskContext, DistributedWorkUnitFeedContext, LoadInfo, LocalWorkerContext,
+    MaybeEncoded, NetworkBoundaryExt, SetPlanRequest, TaskCompletedDynamicFilters, TaskKey,
+    TaskMetrics, WorkUnitFeedDeclaration, WorkerToCoordinatorMsg, get_distributed_channel_resolver,
 };
 use async_trait::async_trait;
 use datafusion::common::instant::Instant;
@@ -306,7 +306,7 @@ impl<'a> StageCoordinator<'a> {
         };
 
         // The dialer moved the copies above, so the spawned task gets its own.
-        let worker_resolver = session_config.get_distributed_worker_resolver()?;
+        let worker_resolver = WorkerResolverExtension::from_session_config(session_config);
         let task_ctx = Arc::clone(self.task_ctx);
         let task_count = self.task_count;
         let metrics = self.metrics.clone();
@@ -339,7 +339,7 @@ impl<'a> StageCoordinator<'a> {
                 let ev = RouteTaskEvent {
                     task_ctx: &task_ctx,
                     metrics: &metrics_set,
-                    worker_resolver: worker_resolver.as_ref(),
+                    worker_resolver: worker_resolver.0.as_ref(),
                     stage_plan: &stage_plan,
                     task_specialized_plan: &task_specialized_plan,
                     task_key,

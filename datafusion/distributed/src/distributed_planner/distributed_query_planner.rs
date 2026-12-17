@@ -624,6 +624,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_sized_by_data_without_workers() {
+        let query = r#"SELECT count(*) FROM flights_1m WHERE "DISTANCE" > 1000"#;
+        let physical_plan_ascii = TestPlanBuilder::default()
+            .without_workers()
+            .distributed_file_scan_config_bytes_per_partition(300_000)
+            .physical_plan_as_ascii(query, false)
+            .await;
+        // 7.3 MB at 300 KB a partition and 4 partitions a task.
+        assert!(physical_plan_ascii.contains("Stage 1 ── tasks=7,"));
+    }
+
+    #[tokio::test]
     async fn test_limited_by_config() {
         let query = r#"
         SELECT 1 FROM weather

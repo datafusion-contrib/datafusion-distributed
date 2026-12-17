@@ -146,7 +146,7 @@ pub(crate) async fn inject_network_boundaries(
     let ctx = InjectNetworkBoundaryContext {
         cfg: session_cfg,
         d_cfg: DistributedConfig::from_session_config(session_cfg)?,
-        worker_resolver: WorkerResolverExtension::from_session_config(session_cfg),
+        worker_resolver: session_cfg.get_extension::<WorkerResolverExtension>(),
         nb_builder: &nb_builder,
         task_counts: &Mutex::new(HashMap::new()),
         query_id: Uuid::new_v4(),
@@ -170,7 +170,7 @@ pub(crate) struct InjectNetworkBoundaryContext<'a> {
     pub(crate) d_cfg: &'a DistributedConfig,
 
     pub(super) cfg: &'a SessionConfig,
-    worker_resolver: Arc<WorkerResolverExtension>,
+    worker_resolver: Option<Arc<WorkerResolverExtension>>,
     nb_builder: &'a (dyn NetworkBoundaryBuilder + Send + Sync),
     task_counts: &'a AnnotationHashMap,
     query_id: Uuid,
@@ -179,10 +179,13 @@ pub(crate) struct InjectNetworkBoundaryContext<'a> {
 
 impl<'a> InjectNetworkBoundaryContext<'a> {
     pub(crate) fn max_tasks(&self) -> Result<usize> {
-        Ok(match self.d_cfg.max_tasks_per_stage {
-            0 => self.worker_resolver.0.get_urls()?.len().max(1),
-            v => v,
-        })
+        let max_tasks = match (self.d_cfg.max_tasks_per_stage, &self.worker_resolver) {
+            (0, Some(resolver)) => resolver.0.get_urls()?.len().max(1),
+            // With no workers to count, a stage's tasks are what its data asks for.
+            (0, None) => usize::MAX,
+            (v, _) => v,
+        };
+        Ok(max_tasks)
     }
 
     pub(super) fn set_task_count(
@@ -1425,7 +1428,7 @@ mod tests {
         let network_boundaries_ctx = InjectNetworkBoundaryContext {
             cfg: &session_config,
             d_cfg: DistributedConfig::from_config_options(session_config.options()).unwrap(),
-            worker_resolver: WorkerResolverExtension::from_session_config(&session_config),
+            worker_resolver: session_config.get_extension::<WorkerResolverExtension>(),
             task_counts: &Mutex::new(HashMap::new()),
             query_id: Uuid::new_v4(),
             stage_id: &AtomicUsize::new(1),
