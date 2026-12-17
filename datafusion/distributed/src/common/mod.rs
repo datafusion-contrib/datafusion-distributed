@@ -19,7 +19,7 @@ pub(crate) use children_helpers::require_one_child;
 pub use maybe_encoded::MaybeEncoded;
 pub(crate) use on_drop_stream::on_drop_stream;
 pub(crate) use once_lock::OnceLockResult;
-pub(crate) use range_partition_layout::RangePartitionLayout;
+pub use range_partition_layout::{RangePartitionLayout, TaskRangeSlice};
 pub(crate) use recursion::TreeNodeExt;
 pub(crate) use retry_outcome::RetryOutcome;
 pub(crate) use task_context_helpers::task_ctx_with_extension;

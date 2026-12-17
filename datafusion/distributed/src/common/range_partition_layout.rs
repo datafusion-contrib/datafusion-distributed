@@ -30,14 +30,18 @@ fn contiguous_partition_range(
 /// increasing split points), a short final task is left-padded so its local split points remain
 /// valid boundaries from `global`. Keeping padding placement internal here isolates the DataFusion
 /// 57 equal-split-point simplification (#986) to this module.
+///
+/// NOTE: Exposed temporarily for custom `ScaleUpLeafNodeHandler` implementations on DataFusion 56.
+/// This API is unstable and is likely to be deprecated or replaced after DataFusion 57 (#986).
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct RangePartitionLayout {
+pub struct RangePartitionLayout {
     global: RangePartitioning,
     task_count: usize,
 }
 
 impl RangePartitionLayout {
-    pub(crate) fn try_new(global: RangePartitioning, task_count: usize) -> Result<Self> {
+    pub fn try_new(global: RangePartitioning, task_count: usize) -> Result<Self> {
         if global.partition_count() == 0 || task_count == 0 {
             return plan_err!(
                 "Cannot distribute {} range partitions across {task_count} tasks",
@@ -47,15 +51,11 @@ impl RangePartitionLayout {
         Ok(Self { global, task_count })
     }
 
-    pub(crate) fn local_partition_count(&self) -> usize {
-        self.global.partition_count().div_ceil(self.task_count)
-    }
-
-    pub(crate) fn task_slice(&self, task_index: usize) -> Result<TaskRangeSlice<'_>> {
+    pub fn task_slice(&self, task_index: usize) -> Result<TaskRangeSlice<'_>> {
         let partition_count = self.global.partition_count();
         let global_range =
             contiguous_partition_range(partition_count, self.task_count, task_index)?;
-        let local_partition_count = self.local_partition_count();
+        let local_partition_count = partition_count.div_ceil(self.task_count);
         // Left-pad a short final task so its local boundaries remain actual split points.
         let local_partition_offset = global_range
             .start
@@ -70,7 +70,11 @@ impl RangePartitionLayout {
 }
 
 /// One task's contiguous slice of a [RangePartitionLayout], including its padded local view.
-pub(crate) struct TaskRangeSlice<'a> {
+///
+/// NOTE: Exposed temporarily for custom `ScaleUpLeafNodeHandler` implementations on DataFusion 56.
+/// This API is unstable and is likely to be deprecated or replaced after DataFusion 57 (#986).
+#[doc(hidden)]
+pub struct TaskRangeSlice<'a> {
     global: &'a RangePartitioning,
     global_range: Range<usize>,
     local_partition_offset: usize,
@@ -78,15 +82,15 @@ pub(crate) struct TaskRangeSlice<'a> {
 }
 
 impl TaskRangeSlice<'_> {
-    pub(crate) fn global_range(&self) -> Range<usize> {
+    pub fn global_range(&self) -> Range<usize> {
         self.global_range.clone()
     }
 
-    pub(crate) fn local_partition_count(&self) -> usize {
+    pub fn local_partition_count(&self) -> usize {
         self.local_partition_count
     }
 
-    pub(crate) fn local_partitioning(&self) -> Result<RangePartitioning> {
+    pub fn local_partitioning(&self) -> Result<RangePartitioning> {
         let end = self.local_partition_offset + self.local_partition_count - 1;
         let split_points = self
             .global
@@ -97,7 +101,7 @@ impl TaskRangeSlice<'_> {
     }
 
     /// Maps an owned `global_partition` to its slot in this task's local view.
-    pub(crate) fn local_slot(&self, global_partition: usize) -> Option<usize> {
+    pub fn local_slot(&self, global_partition: usize) -> Option<usize> {
         self.global_range
             .contains(&global_partition)
             .then(|| global_partition - self.local_partition_offset)
@@ -129,9 +133,9 @@ mod tests {
     #[test]
     fn range_layout_pads_middle_tasks_right_and_final_task_left() -> Result<()> {
         let layout = RangePartitionLayout::try_new(int_range(&[10, 20, 30, 40, 50, 60]), 3)?;
-        assert_eq!(layout.local_partition_count(), 3);
 
         let task0 = layout.task_slice(0)?;
+        assert_eq!(task0.local_partition_count(), 3);
         assert_eq!(task0.global_range(), 0..3);
         assert_eq!(task0.local_slot(0), Some(0));
         assert_eq!(task0.local_slot(2), Some(2));

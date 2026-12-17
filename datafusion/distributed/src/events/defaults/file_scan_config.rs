@@ -22,11 +22,6 @@ pub(crate) fn file_scan_config_desired_task_count(
     let file_scan: &FileScanConfig = dse.data_source().downcast_ref()?;
 
     let target_partitions = cfg.target_partitions().max(1) as f64;
-    if is_pre_partitioned(file_scan) {
-        let task_count = ev.plan.output_partitioning().partition_count() as f64 / target_partitions;
-        return Some(Ok(DesiredTaskCountEventResponse::soft(task_count)));
-    }
-
     let d_cfg = DistributedConfig::from_session_config(cfg).ok()?;
 
     let mut total_bytes = 0;
@@ -37,7 +32,10 @@ pub(crate) fn file_scan_config_desired_task_count(
     }
 
     let bytes_per_partition = d_cfg.file_scan_config_bytes_per_partition.max(1) as f64;
-    let task_count = total_bytes as f64 / bytes_per_partition / target_partitions;
+    let mut task_count = total_bytes as f64 / bytes_per_partition / target_partitions;
+    if is_pre_partitioned(file_scan) {
+        task_count = task_count.min(ev.plan.output_partitioning().partition_count() as f64);
+    }
 
     Some(Ok(DesiredTaskCountEventResponse::soft(task_count)))
 }
