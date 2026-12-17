@@ -1,3 +1,4 @@
+use crate::common::RangePartitionLayout;
 use crate::events::{
     DesiredTaskCountEvent, DesiredTaskCountEventResponse, ScaleUpLeafNodeEvent,
     ScaleUpLeafNodeEventResponse,
@@ -5,7 +6,7 @@ use crate::events::{
 use crate::execution_plans::DistributedLeafExec;
 use crate::{DistributedConfig, ok_or_some_err};
 use datafusion::catalog::memory::DataSourceExec;
-use datafusion::common::plan_err;
+use datafusion::common::{not_impl_err, plan_err};
 use datafusion::datasource::physical_plan::{FileGroup, FileGroupPartitioner, FileScanConfig};
 use datafusion::datasource::source::DataSource;
 use datafusion::error::Result;
@@ -20,6 +21,7 @@ pub(crate) fn file_scan_config_desired_task_count(
     let dse: &DataSourceExec = ev.plan.downcast_ref()?;
     let file_scan: &FileScanConfig = dse.data_source().downcast_ref()?;
 
+    let target_partitions = cfg.target_partitions().max(1) as f64;
     let d_cfg = DistributedConfig::from_session_config(cfg).ok()?;
 
     let mut total_bytes = 0;
@@ -30,8 +32,10 @@ pub(crate) fn file_scan_config_desired_task_count(
     }
 
     let bytes_per_partition = d_cfg.file_scan_config_bytes_per_partition.max(1) as f64;
-    let target_partitions = cfg.target_partitions().max(1) as f64;
-    let task_count = total_bytes as f64 / bytes_per_partition / target_partitions;
+    let mut task_count = total_bytes as f64 / bytes_per_partition / target_partitions;
+    if is_pre_partitioned(file_scan) {
+        task_count = task_count.min(ev.plan.output_partitioning().partition_count() as f64);
+    }
 
     Some(Ok(DesiredTaskCountEventResponse::soft(task_count)))
 }
@@ -45,10 +49,7 @@ pub(crate) fn file_scan_config_scale_up_leaf_node(
     let partition_count = ev.plan.output_partitioning().partition_count();
 
     let is_sorted = file_scan.eq_properties().output_ordering().is_some();
-    let is_pre_partitioned = !matches!(
-        file_scan.output_partitioning(),
-        Partitioning::UnknownPartitioning(_) | Partitioning::RoundRobinBatch(_)
-    );
+    let is_pre_partitioned = is_pre_partitioned(file_scan);
     let supports_byte_range_partitioning = !file_scan.file_compression_type.is_compressed()
         && file_scan.file_source.supports_repartitioning();
     let supports_repartitioning = supports_byte_range_partitioning && !is_pre_partitioned;
@@ -66,9 +67,43 @@ pub(crate) fn file_scan_config_scale_up_leaf_node(
     }
     let mut file_scans = vec![file_scan_template; ev.task_count];
 
-    match (is_sorted, supports_repartitioning) {
+    match (is_sorted, supports_repartitioning, is_pre_partitioned) {
+        (_, _, true) => {
+            let Some(Partitioning::Range(range)) = &file_scan.output_partitioning else {
+                return Some(not_impl_err!(
+                    "Scaling up pre-partitioned file scans with {} is not supported",
+                    file_scan.output_partitioning()
+                ));
+            };
+            if file_scan.file_groups.len() != partition_count {
+                return Some(plan_err!(
+                    "Pre-partitioned file scan has {} file groups for {} declared partitions",
+                    file_scan.file_groups.len(),
+                    partition_count
+                ));
+            }
+            // Assign contiguous partition ranges to tasks. Do not split, merge, or re-arrange
+            // partitions. If a user configured their data source to be partitioned, then respect
+            // that configuration.
+            let layout =
+                ok_or_some_err!(RangePartitionLayout::try_new(range.clone(), ev.task_count));
+            for (task, scan) in file_scans.iter_mut().enumerate() {
+                let slice = ok_or_some_err!(layout.task_slice(task));
+                scan.output_partitioning = Some(Partitioning::Range(ok_or_some_err!(
+                    slice.local_partitioning()
+                )));
+                scan.file_groups
+                    .resize(slice.local_partition_count(), FileGroup::default());
+                for global_partition in slice.global_range() {
+                    if let Some(local_slot) = slice.local_slot(global_partition) {
+                        scan.file_groups[local_slot] =
+                            file_scan.file_groups[global_partition].clone();
+                    }
+                }
+            }
+        }
         // does not support repartitioning
-        (_, false) => {
+        (_, false, false) => {
             let all_partitioned_files = file_scan
                 .file_groups
                 .iter()
@@ -84,7 +119,7 @@ pub(crate) fn file_scan_config_scale_up_leaf_node(
             }
         }
         // sorted and supports repartitioning
-        (true, true) => {
+        (true, true, false) => {
             // Preserve each input group's order while splitting its files and byte ranges
             // across every task. Each task receives one fragment of every original group.
             for file_group in &file_scan.file_groups {
@@ -116,7 +151,7 @@ pub(crate) fn file_scan_config_scale_up_leaf_node(
             }
         }
         // not sorted and supports repartitioning
-        (false, true) => {
+        (false, true, false) => {
             // The source may refuse byte splitting, e.g. CSV with embedded newlines.
             let rebalanced = FileGroupPartitioner::new()
                 .with_target_partitions(partition_count * ev.task_count)
@@ -141,6 +176,13 @@ pub(crate) fn file_scan_config_scale_up_leaf_node(
     Some(Ok(ScaleUpLeafNodeEventResponse::new(Arc::new(
         distributed_leaf,
     ))))
+}
+
+fn is_pre_partitioned(file_scan: &FileScanConfig) -> bool {
+    matches!(
+        file_scan.output_partitioning(),
+        Partitioning::Hash(_, _) | Partitioning::Range(_)
+    )
 }
 
 fn rebalance_round_robin<T>(items: Vec<T>, target_groups: usize) -> Vec<Vec<T>> {

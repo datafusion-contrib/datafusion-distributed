@@ -57,6 +57,8 @@ pub use protocol::grpc;
 
 pub use codec::DistributedCodec;
 pub use common::MaybeEncoded;
+#[doc(hidden)]
+pub use common::{RangePartitionLayout, TaskRangeSlice};
 pub use worker_resolver::{WorkerResolver, get_distributed_worker_resolver};
 
 pub use protocol::{
