@@ -3,7 +3,7 @@ use crate::coordinator::distributed::PreparedPlan;
 use crate::coordinator::query_coordinator::QueryCoordinator;
 use crate::distributed_planner::{
     InjectNetworkBoundaryContext, NetworkBoundaryBuilder, NetworkBoundaryBuilderResult,
-    ProducerHead, calculate_cost, inject_network_boundaries,
+    ProducerHead, calculate_cost, inject_network_boundaries, verified_global_range_properties,
 };
 use crate::execution_plans::SamplerExec;
 use crate::stage::{LocalStage, RemoteStage, RemoteStageCoordinatorInfo};
@@ -129,9 +129,12 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
         // Propagate the final task_count inferred based on runtime statistics and compute cost.
         // Here is where leaf nodes are scaled up by ScaleUpLeafNodeHandler, and the
         // plan is finally left ready for distribution.
+        let pre_scale_plan = Arc::clone(&input_stage.plan);
         input_stage.plan =
             nb_ctx.propagate_task_count_until_network_boundaries(&input_stage.plan, task_count)?;
         input_stage.tasks = task_count.as_usize();
+        let global_range_properties =
+            verified_global_range_properties(&pre_scale_plan, &input_stage.plan, input_stage.tasks);
         // In order to infer the compute the cost of the stage above this one, here a sampler
         // is injected to gather runtime statistics.
         input_stage.plan = ProducerHead::insert_sampler(input_stage.plan)?;
@@ -189,6 +192,7 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder<'_> {
                 }),
             }),
             input_properties,
+            global_range_properties,
         })
     }
 }

@@ -20,6 +20,7 @@ mod multi_task_collect_join_repros;
 mod nested_loop_join_spill;
 mod partitioned_join;
 mod passthrough_headers;
+mod range_coalesce;
 mod range_shuffle;
 mod shuffle;
 mod sorted_data_source;

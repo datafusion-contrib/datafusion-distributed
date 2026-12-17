@@ -1,7 +1,13 @@
-use datafusion::common::{Result, ScalarValue, not_impl_err};
+use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::{Result, ScalarValue, internal_err, not_impl_err};
+use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_expr::{Partitioning, PhysicalExpr};
 use datafusion::physical_plan::PlanProperties;
 use datafusion::physical_plan::expressions::Literal;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use futures::StreamExt;
+use futures::stream::{BoxStream, select_all};
 use std::sync::Arc;
 
 pub(super) fn scale_partitioning_props(
@@ -48,4 +54,37 @@ pub(super) fn scale_partitioning(
             "scaling up range partitioned data is not supported. See https://github.com/datafusion-contrib/datafusion-distributed/issues/628"
         ),
     }
+}
+
+/// Drains `empty_streams` alongside `primary`, returning an internal error if any drained stream
+/// produces rows. Used to drive hidden padding partitions and empty upstream tasks to EOF without
+/// affecting `primary`'s output rows or ordering.
+pub(super) fn drain_empty_streams(
+    schema: SchemaRef,
+    primary: SendableRecordBatchStream,
+    empty_streams: Vec<(String, BoxStream<'static, Result<RecordBatch>>)>,
+) -> SendableRecordBatchStream {
+    if empty_streams.is_empty() {
+        return primary;
+    }
+    let mut streams: Vec<BoxStream<'static, Result<RecordBatch>>> =
+        Vec::with_capacity(empty_streams.len() + 1);
+    streams.push(primary.boxed());
+    for (label, stream) in empty_streams {
+        streams.push(
+            stream
+                .map(move |batch| {
+                    let batch = batch?;
+                    if batch.num_rows() != 0 {
+                        return internal_err!(
+                            "Unexpected non-empty batch ({} rows) from {label}",
+                            batch.num_rows()
+                        );
+                    }
+                    Ok(batch)
+                })
+                .boxed(),
+        );
+    }
+    Box::pin(RecordBatchStreamAdapter::new(schema, select_all(streams)))
 }
