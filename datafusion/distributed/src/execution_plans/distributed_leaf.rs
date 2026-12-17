@@ -75,6 +75,7 @@ pub struct DistributedLeafExec {
     pub(crate) original: Arc<dyn ExecutionPlan>,
     pub(crate) properties: Arc<PlanProperties>,
     pub(crate) variants: Vec<Arc<dyn ExecutionPlan>>,
+    pub(crate) preserves_range_layout: bool,
 }
 
 impl DistributedLeafExec {
@@ -134,7 +135,19 @@ impl DistributedLeafExec {
             original,
             properties,
             variants,
+            preserves_range_layout: false,
         })
+    }
+
+    /// Marks that `variants` distribute `original`'s range partitions contiguously across tasks
+    /// using [crate::common::RangePartitionLayout].
+    ///
+    /// NOTE: Exposed temporarily for custom `ScaleUpLeafNodeHandler` implementations on DataFusion 56.
+    /// This API is unstable and is likely to be deprecated or replaced after DataFusion 57 (#986).
+    #[doc(hidden)]
+    pub fn with_preserves_range_layout(mut self) -> Self {
+        self.preserves_range_layout = true;
+        self
     }
 
     /// The plan this leaf was built from (the leaf passed to
