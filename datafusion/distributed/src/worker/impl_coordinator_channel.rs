@@ -2,7 +2,8 @@ use crate::common::TreeNodeExt;
 #[cfg(feature = "integration")]
 use crate::common::on_drop_stream;
 use crate::dynamic_filtering::{
-    apply_dynamic_filter_update, discover_dynamic_filter_consumers, produced_dynamic_filter_streams,
+    apply_dynamic_filter_update, attach_sibling_topk_consumers, discover_dynamic_filter_consumers,
+    produced_dynamic_filter_streams,
 };
 use crate::events::{TaskFinishedHandlers, WorkerPlanRewriteEvent, WorkerPlanRewriteHandlers};
 use crate::execution_plans::SamplerExec;
@@ -84,6 +85,7 @@ impl Worker {
             let shuffle_batch_size = d_cfg.shuffle_batch_size;
             let collect_metrics = d_cfg.collect_metrics;
             let collect_dynamic_filters = d_cfg.collect_dynamic_filters;
+            let share_sibling_topk = d_cfg.enable_sibling_topk_filter_pushdown;
             if shuffle_batch_size != 0 {
                 cfg = cfg.with_batch_size(shuffle_batch_size);
             }
@@ -107,10 +109,20 @@ impl Worker {
                 session_config: session_state.config(),
             };
             let plan = WorkerPlanRewriteHandlers::handle(ev).await?.plan;
+            // A custom worker session can disable sharing, but requested updates still
+            // need separate state so they cannot overwrite a local producer.
+            let sibling_producer_ids = if share_sibling_topk {
+                request.dynamic_filter_remote_producer_ids.as_slice()
+            } else {
+                &[]
+            };
+            let (plan, sibling_topk_consumers) =
+                attach_sibling_topk_consumers(plan, &task_ctx, sibling_producer_ids)?;
 
             // Initialize partition count to the number of partitions in the stage
             Ok::<_, DataFusionError>(TaskData {
                 base_plan: plan,
+                sibling_topk_consumers,
                 final_plan: Arc::new(OnceLock::new()),
                 task_ctx,
                 metrics_tx: match collect_metrics {
@@ -139,11 +151,13 @@ impl Worker {
         )?;
         let load_info_rxs = sampler_gate.take_receivers();
 
-        let dynamic_filter_consumers: HashMap<_, _> =
+        let mut dynamic_filter_consumers: HashMap<_, _> =
             discover_dynamic_filter_consumers(&task_data.base_plan)?
                 .into_iter()
-                .map(|consumer| (consumer.id, consumer))
+                .map(|consumer| (consumer.id, consumer.expression))
                 .collect();
+        // Sibling updates use the original wire ID but must not update the local producer.
+        dynamic_filter_consumers.extend(task_data.sibling_topk_consumers.clone());
         let producer_cancel = CancellationToken::new();
         let produced_dynamic_filters_stream = produced_dynamic_filter_streams(
             &task_data.base_plan,
@@ -219,7 +233,8 @@ impl Worker {
                             })
                             .and_then(|consumer| {
                                 apply_dynamic_filter_update(
-                                    &consumer.expression,
+                                    filter.expression_id,
+                                    consumer,
                                     &filter.expression,
                                     filter.producer_schema.as_ref(),
                                     &dynamic_filter_task_ctx,
