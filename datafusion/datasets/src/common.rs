@@ -1,7 +1,7 @@
 use datafusion::common::{DataFusionError, internal_datafusion_err, internal_err};
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
-use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::{env, fs};
 
 /// Returns the workspace root directory (two levels above this crate).
 pub(crate) fn workspace_root() -> &'static Path {
@@ -11,10 +11,25 @@ pub(crate) fn workspace_root() -> &'static Path {
         .expect("datasets crate should be at datafusion/datasets in the workspace")
 }
 
+/// A query directory beside the running binary, if present, or otherwise the
+/// workspace this crate was built in.
+fn queries_dir(path: &str) -> PathBuf {
+    let beside_binary = env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(path)));
+    match beside_binary {
+        Some(dir) if dir.is_dir() => dir,
+        _ => workspace_root().join(path),
+    }
+}
+
 pub fn get_queries(path: &str) -> Vec<String> {
-    let queries_dir = workspace_root().join(path);
+    let queries_dir = queries_dir(path);
     let mut result = vec![];
-    for file in queries_dir.read_dir().unwrap() {
+    let files = queries_dir
+        .read_dir()
+        .unwrap_or_else(|e| panic!("{}: {e}", queries_dir.display()));
+    for file in files {
         let file = file.unwrap();
         let file_name = file.file_name().display().to_string();
         if file_name.ends_with(".sql") {
@@ -45,7 +60,7 @@ pub fn get_queries(path: &str) -> Vec<String> {
 }
 
 pub fn get_query(path: &str, id: &str) -> Result<String, DataFusionError> {
-    let queries_dir = workspace_root().join(path);
+    let queries_dir = queries_dir(path);
 
     if !queries_dir.exists() {
         return internal_err!(
