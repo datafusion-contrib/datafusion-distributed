@@ -10,7 +10,7 @@ use crate::dynamic_filtering::{
     discover_dynamic_filter_consumers, is_local_dynamic_filtering_enabled,
     is_remote_dynamic_filtering_enabled,
     maybe_roundtrip_plan_to_sever_in_memory_dynamic_filter_relationships,
-    produced_dynamic_filter_streams,
+    produced_dynamic_filter_streams, sibling_topk_enabled,
 };
 use crate::events::{RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandlers};
 use crate::execution_plans::{ChildrenIsolatorUnionExec, DistributedLeafExec, SamplerExec};
@@ -278,8 +278,11 @@ impl<'a> StageCoordinator<'a> {
 
         let dynamic_filter_remote_producer_ids =
             if is_remote_dynamic_filtering_enabled(session_config)? {
-                self.dynamic_filter_registry
-                    .register_task(&task_specialized_plan, task_key)?
+                self.dynamic_filter_registry.register_task(
+                    &task_specialized_plan,
+                    task_key,
+                    sibling_topk_enabled(session_config)?,
+                )?
             } else {
                 vec![]
             };
