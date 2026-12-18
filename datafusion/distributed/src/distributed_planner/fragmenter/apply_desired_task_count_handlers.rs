@@ -1,34 +1,42 @@
-use crate::distributed_planner::fragmenter::InjectNetworkBoundaryContext;
-use crate::events::{DesiredTaskCountEvent, DesiredTaskCountHandlers};
-use datafusion::common::Result;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::error::DataFusionError;
+use crate::distributed_planner::fragmenter::annotation_hash_map::AnnotationHashMap;
+use crate::events::DesiredTaskCountHandlers;
+use crate::{DesiredTaskCountEvent, NetworkBoundaryExt, TaskCountAnnotation};
+use datafusion::common::tree_node::TreeNode;
+use datafusion::common::tree_node::TreeNodeRecursion::{Continue, Jump};
+use datafusion::common::{DataFusionError, Result};
 use datafusion::physical_plan::ExecutionPlan;
-use futures::future::try_join_all;
+use datafusion::prelude::SessionConfig;
 use std::sync::Arc;
 
-pub(super) async fn assign_user_defined_task_counts(
+pub(super) async fn apply_desired_task_count_handlers(
     plan: &Arc<dyn ExecutionPlan>,
-    nb_ctx: &InjectNetworkBoundaryContext<'_>,
+    annotations: &mut AnnotationHashMap<TaskCountAnnotation>,
+    session_config: &SessionConfig,
 ) -> Result<()> {
     let mut futures = vec![];
     plan.apply(|plan| {
-        futures.push(async {
+        if plan.is_network_boundary() {
+            return Ok(Jump);
+        }
+        if annotations.contains_key(plan) {
+            return Ok(Continue);
+        }
+        futures.push(async move {
             let ev = DesiredTaskCountEvent {
                 plan,
-                session_config: nb_ctx.cfg,
+                session_config,
             };
-            if let Some(tc) = DesiredTaskCountHandlers::handle(ev)
-                .await
-                .transpose()?
-                .map(|v| v.task_count)
-            {
-                nb_ctx.set_task_count(ev.plan, tc);
-            }
-            Ok::<_, DataFusionError>(())
+            let response = DesiredTaskCountHandlers::handle(ev).await.transpose()?;
+            Ok::<_, DataFusionError>(response.map(|v| (plan, v.task_count)))
         });
-        Ok(TreeNodeRecursion::Continue)
+        Ok(Continue)
     })?;
-
-    try_join_all(futures).await.map(|_| ())
+    for (plan, task_count) in futures::future::try_join_all(futures)
+        .await?
+        .into_iter()
+        .flatten()
+    {
+        annotations.set(plan, task_count);
+    }
+    Ok(())
 }

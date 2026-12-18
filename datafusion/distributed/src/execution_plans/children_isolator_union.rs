@@ -174,6 +174,30 @@ impl ChildrenIsolatorUnionExec {
         })
     }
 
+    /// Returns a copy of this node with updated `child_annotations`, preserving its current
+    /// `task_idx_map` and `properties`. Used while walking the plan before the stage's final task
+    /// count is known, so that recording child annotations does not change the union's advertised
+    /// `output_partitioning` before a dynamic builder computes the stage's task count.
+    pub(crate) fn with_child_annotations(
+        &self,
+        child_annotations: Vec<TaskCountAnnotation>,
+    ) -> Result<Self, DataFusionError> {
+        if self.children.len() != child_annotations.len() {
+            return internal_err!(
+                "ChildrenIsolatorUnionExec received {} children but {} task count annotations. This is a bug in the distributed planning logic, please report it",
+                self.children.len(),
+                child_annotations.len()
+            );
+        }
+        Ok(Self {
+            properties: Arc::clone(&self.properties),
+            metrics: ExecutionPlanMetricsSet::default(),
+            children: self.children.clone(),
+            child_annotations,
+            task_idx_map: self.task_idx_map.clone(),
+        })
+    }
+
     pub(crate) fn child_task_counts(&self) -> Vec<usize> {
         // Preserve the task assignment in task_idx_map and allow child plans to be
         // replaced and properties to be recomputed from these new children.
