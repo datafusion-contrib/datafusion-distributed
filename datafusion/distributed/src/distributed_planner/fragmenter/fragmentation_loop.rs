@@ -424,15 +424,10 @@ fn fragmentation_pass(
             None => TaskCountAnnotation::soft(load),
         };
         if c_i_union.child_annotations != processed_children_annotations {
-            // Store the children's task counts in the union itself. The final split happens later,
-            // when the stage's task count is propagated, and that can run inside a
-            // [NetworkBoundaryBuilder] with no access to these annotations. The split computed here
-            // is provisional, it only needs a task count that fits every child's minimum.
-            plan = Arc::new(ChildrenIsolatorUnionExec::from_children_and_annotations(
-                processed_children.clone(),
-                processed_children_annotations,
-                task_count.as_usize(),
-            )?);
+            // Store the children's task counts in the union itself without changing its split or
+            // output partitioning yet; the real split happens later in [seal_task_counts] once the
+            // stage's final task count is known.
+            plan = Arc::new(c_i_union.with_child_annotations(processed_children_annotations)?);
             // The union was rebuilt, so the parent must pick up the new node.
             any_children_transformed = true;
         }

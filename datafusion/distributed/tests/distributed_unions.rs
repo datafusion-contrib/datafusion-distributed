@@ -422,6 +422,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dynamic_union_soft_hint_does_not_inflate_task_count() -> Result<(), Box<dyn Error>> {
+        // Storing updated child annotations on ChildrenIsolatorUnionExec during the walk must not
+        // change its advertised output_partitioning before DynamicPlanBuilder computes the stage's
+        // task count; otherwise soft(2.0) shrinks the union's partition count from 9 to 3 and
+        // inflates the cost-based task count from 6 to 16.
+        let (mut ctx, _guard, _) = start_localhost_context(16, DefaultSessionBuilder).await;
+        ctx.set_distributed_dynamic_task_count(true)?;
+        ctx.set_distributed_dynamic_bytes_per_partition(4096)?;
+        ctx.set_distributed_desired_task_count_handler(|ev: DesiredTaskCountEvent| {
+            ev.plan.downcast_ref::<DataSourceExec>()?;
+            Some(Ok(DesiredTaskCountEventResponse::soft(2.0)))
+        });
+        register_parquet_tables(&ctx).await?;
+
+        let query = r#"
+            SELECT "MinTemp" AS v FROM weather
+            UNION ALL SELECT "MaxTemp" FROM weather
+            UNION ALL SELECT "Rainfall" FROM weather
+            ORDER BY v
+        "#;
+        let plan = ctx.sql(query).await?.create_physical_plan().await?;
+        let _: Vec<_> = execute_stream(Arc::clone(&plan), ctx.task_ctx())?
+            .try_collect()
+            .await?;
+
+        let display = display_plan_ascii(plan.as_ref(), false);
+        let stage_line = display
+            .lines()
+            .find(|l| l.contains(" tasks="))
+            .unwrap()
+            .trim();
+        assert_eq!(stage_line, "┌───── Stage 1 ── tasks=6, partitions=18");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn children_in_task_shows_a_shared_task() -> Result<(), Box<dyn Error>> {
         let (ctx_distributed, _guard, _) = start_localhost_context(3, DefaultSessionBuilder).await;
         register_parquet_tables(&ctx_distributed).await?;
