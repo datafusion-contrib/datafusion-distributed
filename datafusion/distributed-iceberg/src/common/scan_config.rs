@@ -259,7 +259,7 @@ impl fmt::Debug for ScanConfig {
 /// iceberg-rust defines them privately:
 /// https://github.com/apache/iceberg-rust/blob/4168a0b2950dc5f85588e5cb3ab6796e5228b309/crates/iceberg/src/spec/snapshot_summary.rs#L46-L47
 const TOTAL_RECORDS: &str = "total-records";
-const TOTAL_FILE_SIZE: &str = "total-files-size";
+pub(crate) const TOTAL_FILE_SIZE: &str = "total-files-size";
 const TOTAL_DELETE_FILES: &str = "total-delete-files";
 
 /// Getting stats out of snapshot's additional properties (no I/O overhead)
@@ -295,15 +295,24 @@ pub(crate) fn stats_from_snapshot(
             }
         })
         .unwrap_or(Precision::Absent);
-    let total_byte_size = props
-        .get(TOTAL_FILE_SIZE)
-        .and_then(|v| v.parse().ok())
-        .map(Precision::Exact)
-        .unwrap_or(Precision::Absent);
-
     Ok(Statistics {
         num_rows,
-        total_byte_size,
+        total_byte_size: estimated_output_bytes(schema, num_rows),
         column_statistics: vec![ColumnStatistics::new_unknown(); schema.fields().len()],
     })
+}
+
+// Estimate the decoded size of the projected Arrow rows.
+pub(crate) fn estimated_output_bytes(
+    schema: &SchemaRef,
+    rows: Precision<usize>,
+) -> Precision<usize> {
+    if rows == Precision::Exact(0) {
+        return Precision::Exact(0);
+    }
+    // Use the distributed planner's 50-byte assumption for variable-width values.
+    let row_width = schema.fields().iter().fold(0usize, |width, field| {
+        width.saturating_add(field.data_type().primitive_width().unwrap_or(50))
+    });
+    rows.multiply(&Precision::Inexact(row_width))
 }
