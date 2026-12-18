@@ -245,9 +245,9 @@ pub(crate) async fn fragmentation_loop(
         max_tasks: max_tasks(session_cfg)?,
     };
 
-    loop {
-        apply_desired_task_count_handlers(&plan, &mut ctx.annotations, session_cfg).await?;
+    apply_desired_task_count_handlers(&plan, &mut ctx.annotations, session_cfg).await?;
 
+    loop {
         let result = fragmentation_pass(plan, None, &mut ctx)?;
         plan = result.plan;
         if result.pending_stages.is_empty() {
@@ -1649,15 +1649,15 @@ mod tests {
         // TODO: we keep copy-pasting code from fragmentation_pass here. Find a way of not
         //  doing this any more.
 
-        loop {
-            apply_desired_task_count_handlers(
-                &plan,
-                &mut network_boundaries_ctx.annotations,
-                &session_config,
-            )
-            .await
-            .expect("failed to assign user defined task counts");
+        apply_desired_task_count_handlers(
+            &plan,
+            &mut network_boundaries_ctx.annotations,
+            &session_config,
+        )
+        .await
+        .expect("failed to assign user defined task counts");
 
+        loop {
             let result = fragmentation_pass(plan, None, &mut network_boundaries_ctx).unwrap();
             plan = result.plan;
             if result.pending_stages.is_empty() {
