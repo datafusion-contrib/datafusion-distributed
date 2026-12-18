@@ -35,9 +35,30 @@ use uuid::Uuid;
 /// Task counts are recorded in an [AnnotationHashMap] keyed by node pointer, not in the plan
 /// itself. Task counts pre-assigned by user-defined handlers are recorded before the first walk.
 ///
-/// # The loop
+/// # The fragmentation loop
 ///
-/// Stages are formed by a loop of synchronous walks. Take this plan:
+/// This algorithm relies on synchronous passes interleaved with asynchronous waits in which stages
+/// get resolved one by one. The loop looks like this:
+///
+/// ```text
+/// loop {
+///     // Does a pass placing new `PendingNetworkBoundaryExec` nodes synchronously in those
+///     // outer-most places of the plan in which a network boundary must be delimited.
+///     fragmentation_pass()
+///
+///     // Each `PendingNetworkBoundaryExec` holds a reference to a spawned tokio task that makes
+///     // progress in resolving the network boundary. "Resolving a network boundary" == "sampling
+///     // it for runtime stats".
+///     wait_for_first_pending_nb_resolved().await
+///
+///     // Replaces all the resolved `PendingNetworkBoundaryExec` by their final `Network*Exec`
+///     // network boundary, properly delimiting a stage.
+///     pending_nb_resolution_pass()
+/// }
+/// ```
+///
+/// Take this plan, with two joins and three scans. Each hash `RepartitionExec` needs a network
+/// shuffle above it, and the `SortPreservingMergeExec` needs a network coalesce below it:
 ///
 /// ```text
 /// SortPreservingMergeExec
@@ -45,60 +66,165 @@ use uuid::Uuid;
 ///    └─ AggregateExec: FinalPartitioned
 ///       └─ RepartitionExec: Hash([k])
 ///          └─ AggregateExec: Partial
-///             └─ HashJoinExec
-///                ├─ RepartitionExec: Hash([a.k])
-///                │  └─ DataSourceExec: a
-///                └─ RepartitionExec: Hash([b.k])
-///                   └─ DataSourceExec: b
+///             └─ HashJoinExec: Partitioned        // <- (a ⋈ b) ⋈ c
+///                ├─ RepartitionExec: Hash([ab.k])
+///                │  └─ HashJoinExec: Partitioned  // <- a ⋈ b
+///                │     ├─ RepartitionExec: Hash([a.k])
+///                │     │  └─ DataSourceExec: a
+///                │     └─ RepartitionExec: Hash([b.k])
+///                │        └─ DataSourceExec: b
+///                └─ RepartitionExec: Hash([c.k])
+///                   └─ DataSourceExec: c
 /// ```
 ///
-/// A walk goes down to the leaves and back up, reconciling each node's task count with its
-/// children's. Right above a hash `RepartitionExec` or a `BroadcastExec`, and right below a
-/// `CoalescePartitionsExec` or `SortPreservingMergeExec`, it delimits a stage: the stage's subtree
-/// goes to the [NetworkBoundaryBuilder] with its reconciled task count, and is replaced by a
-/// [PendingNetworkBoundaryExec] while it builds. Nothing above a pending stage can be delimited
-/// yet, so the walk stops there:
+/// **Walk 1.** The walk goes down to the leaves and back up. Right above each hash repartition
+/// over a scan, it delimits a stage: the stage's subtree is replaced by a
+/// [PendingNetworkBoundaryExec], and the stage starts building in the background. With dynamic
+/// task count, building it means picking its task count, sending it to workers and sampling its
+/// output, which takes a while. The three scans start building in parallel. Both joins have inputs
+/// that are still pending, so nothing above them can be delimited yet, and the walk stops there:
 ///
 /// ```text
-/// SortPreservingMergeExec                 ┐
-/// └─ SortExec                             │
-///    └─ AggregateExec: FinalPartitioned   │ // remainder: the part of the
-///       └─ RepartitionExec: Hash([k])     │ // plan not in any stage yet
-///          └─ AggregateExec: Partial      │
-///             └─ HashJoinExec             ┘ // <- stops, its inputs are pending
-///                ├─ Pending(Stage 1)
-///                └─ Pending(Stage 2)
+/// SortPreservingMergeExec                          ┐
+/// └─ SortExec                                      │
+///    └─ AggregateExec: FinalPartitioned            │ // remainder: the part of the
+///       └─ RepartitionExec: Hash([k])              │ // plan not in any stage yet
+///          └─ AggregateExec: Partial               │
+///             └─ HashJoinExec                      │ // <- stops, its inputs are pending
+///                ├─ RepartitionExec: Hash([ab.k])  │
+///                │  └─ HashJoinExec                ┘ // <- stops, its inputs are pending
+///                │     ├─ Pending(Stage 1)
+///                │     └─ Pending(Stage 2)
+///                └─ Pending(Stage 3)
 ///
-/// Pending(Stage 1) ── // building...
+/// Pending(Stage 1) ── // sending plan to remote workers... collecting samples...
 /// └─ RepartitionExec: Hash([a.k])
 ///    └─ DataSourceExec: a
 ///
-/// Pending(Stage 2) ── // building...
+/// Pending(Stage 2) ── // sending plan to remote workers... collecting samples...
 /// └─ RepartitionExec: Hash([b.k])
 ///    └─ DataSourceExec: b
+///
+/// Pending(Stage 3) ── // sending plan to remote workers... collecting samples...
+/// └─ RepartitionExec: Hash([c.k])
+///    └─ DataSourceExec: c
 /// ```
 ///
-/// The loop then waits until any pending stage is ready, swaps its pending node for its network
-/// boundary, and walks again. That boundary carries the task count the builder picked for the
-/// stage above it, which the next walk reconciles from. Once Stages 1 and 2 are both ready, a
-/// walk goes past the join and delimits Stage 3, and so on until a walk finds nothing pending.
-/// That last walk seals the task count of the head stage, which runs on the coordinator:
+/// **Walk 2.** The loop waits until any pending stage is ready. Say `b` is the smallest and Stage
+/// 2 finishes first. Its pending node is swapped for a real network boundary, which reads from the
+/// stage now running on its workers, and a new walk starts. Both joins still have a pending input,
+/// so this walk stops at the same places:
 ///
 /// ```text
-/// SortPreservingMergeExec                                  ── // head stage
-/// └─ [Stage 4] NetworkCoalesceExec                         ┐
-///    └─ SortExec                                           │ // Stage 4
-///       └─ AggregateExec: FinalPartitioned                 ┘
-///          └─ [Stage 3] NetworkShuffleExec                 ┐
-///             └─ RepartitionExec: Hash([k])                │
-///                └─ AggregateExec: Partial                 │ // Stage 3
-///                   └─ HashJoinExec                        ┘
-///                      ├─ [Stage 1] NetworkShuffleExec     ┐
-///                      │  └─ RepartitionExec: Hash([a.k])  │ // Stage 1
-///                      │     └─ DataSourceExec: a          ┘
-///                      └─ [Stage 2] NetworkShuffleExec     ┐
-///                         └─ RepartitionExec: Hash([b.k])  │ // Stage 2
-///                            └─ DataSourceExec: b          ┘
+/// SortPreservingMergeExec                               ┐
+/// └─ SortExec                                           │
+///    └─ AggregateExec: FinalPartitioned                 │ // remainder: the part of the
+///       └─ RepartitionExec: Hash([k])                   │ // plan not in any stage yet
+///          └─ AggregateExec: Partial                    │
+///             └─ HashJoinExec                           │ // <- stops, its inputs are pending
+///                ├─ RepartitionExec: Hash([ab.k])       │
+///                │  └─ HashJoinExec                     ┘ // <- still stops, Stage 1 is pending
+///                │     ├─ Pending(Stage 1)
+///                │     └─ [Stage 2] NetworkShuffleExec  ── // just formed, running on its workers
+///                │        └─ RepartitionExec: Hash([b.k])
+///                │           └─ DataSourceExec: b
+///                └─ Pending(Stage 3)
+///
+/// Pending(Stage 1) ── // collecting samples...
+/// └─ RepartitionExec: Hash([a.k])
+///    └─ DataSourceExec: a
+///
+/// Pending(Stage 3) ── // collecting samples...
+/// └─ RepartitionExec: Hash([c.k])
+///    └─ DataSourceExec: c
+/// ```
+///
+/// **Walk 3.** The loop waits again until any pending stage is ready. This time it's Stage 1,
+/// while `c` is big and Stage 3 is still sampling. Stage 1's pending node is swapped for a real
+/// network boundary just like Stage 2's was, and a new walk starts. Both inputs of `a ⋈ b` are
+/// real network boundaries now, so this walk goes past that join and delimits Stage 4 at the hash
+/// repartition above it, without waiting for Stage 3. Stage 4 reads from Stages 1 and 2, so its
+/// builder uses their sampled statistics to pick its own task count. The top join still has
+/// pending inputs on both sides:
+///
+/// ```text
+/// SortPreservingMergeExec                ┐
+/// └─ SortExec                            │
+///    └─ AggregateExec: FinalPartitioned  │ // remainder
+///       └─ RepartitionExec: Hash([k])    │
+///          └─ AggregateExec: Partial     │
+///             └─ HashJoinExec            ┘ // <- stops, its inputs are pending
+///                ├─ Pending(Stage 4)
+///                └─ Pending(Stage 3)
+///
+/// Pending(Stage 4) ── // reading runtime stats of Stages 1 and 2... sending plan to remote workers...
+/// └─ RepartitionExec: Hash([ab.k])
+///    └─ HashJoinExec
+///       ├─ [Stage 1] NetworkShuffleExec  ── // just formed, running on its workers
+///       │  └─ RepartitionExec: Hash([a.k])
+///       │     └─ DataSourceExec: a
+///       └─ [Stage 2] NetworkShuffleExec
+///          └─ RepartitionExec: Hash([b.k])
+///             └─ DataSourceExec: b
+///
+/// Pending(Stage 3) ── // still collecting samples...
+/// └─ RepartitionExec: Hash([c.k])
+///    └─ DataSourceExec: c
+/// ```
+///
+/// **Walk 4.** Once Stages 3 and 4 are both ready, the walk goes past the top join and delimits
+/// Stage 5 at the hash repartition above the partial aggregate. If one of them finishes well
+/// before the other, there's one more walk in between that stops at the top join again:
+///
+/// ```text
+/// SortPreservingMergeExec                ┐
+/// └─ SortExec                            │ // remainder
+///    └─ AggregateExec: FinalPartitioned  ┘ // <- stops, its input is pending
+///       └─ Pending(Stage 5)
+///
+/// Pending(Stage 5) ── // reading runtime stats of Stages 3 and 4... sending plan to remote workers...
+/// └─ RepartitionExec: Hash([k])
+///    └─ AggregateExec: Partial
+///       └─ HashJoinExec
+///          ├─ [Stage 4] NetworkShuffleExec
+///          │  └─ RepartitionExec: Hash([ab.k])
+///          │     └─ HashJoinExec
+///          │        ├─ [Stage 1] NetworkShuffleExec
+///          │        │  └─ RepartitionExec: Hash([a.k])
+///          │        │     └─ DataSourceExec: a
+///          │        └─ [Stage 2] NetworkShuffleExec
+///          │           └─ RepartitionExec: Hash([b.k])
+///          │              └─ DataSourceExec: b
+///          └─ [Stage 3] NetworkShuffleExec
+///             └─ RepartitionExec: Hash([c.k])
+///                └─ DataSourceExec: c
+/// ```
+///
+/// **Walks 5 and 6.** When Stage 5 is ready, the walk climbs to the `SortPreservingMergeExec` and
+/// delimits Stage 6 below it. When that one is ready, the last walk finds nothing pending, closes
+/// the head stage that runs on the coordinator, and the loop returns:
+///
+/// ```text
+/// SortPreservingMergeExec                                           ── // head stage
+/// └─ [Stage 6] NetworkCoalesceExec                                  ┐
+///    └─ SortExec                                                    │ // Stage 6
+///       └─ AggregateExec: FinalPartitioned                          ┘
+///          └─ [Stage 5] NetworkShuffleExec                          ┐
+///             └─ RepartitionExec: Hash([k])                         │
+///                └─ AggregateExec: Partial                          │ // Stage 5
+///                   └─ HashJoinExec                                 ┘
+///                      ├─ [Stage 4] NetworkShuffleExec              ┐
+///                      │  └─ RepartitionExec: Hash([ab.k])          │ // Stage 4
+///                      │     └─ HashJoinExec                        ┘
+///                      │        ├─ [Stage 1] NetworkShuffleExec     ┐
+///                      │        │  └─ RepartitionExec: Hash([a.k])  │ // Stage 1
+///                      │        │     └─ DataSourceExec: a          ┘
+///                      │        └─ [Stage 2] NetworkShuffleExec     ┐
+///                      │           └─ RepartitionExec: Hash([b.k])  │ // Stage 2
+///                      │              └─ DataSourceExec: b          ┘
+///                      └─ [Stage 3] NetworkShuffleExec              ┐
+///                         └─ RepartitionExec: Hash([c.k])           │ // Stage 3
+///                            └─ DataSourceExec: c                   ┘
 /// ```
 ///
 /// Builders that finish on their first poll, like the cardinality-based one used for static
