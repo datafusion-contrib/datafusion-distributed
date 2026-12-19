@@ -1,5 +1,6 @@
 mod channel_resolver;
 mod errors;
+mod flight_stream;
 mod generated;
 mod observability;
 mod spawn_select_all;
