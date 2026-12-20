@@ -3,19 +3,24 @@ mod tests {
     use datafusion::arrow::array::{AsArray, StringArray};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::arrow::util::pretty::pretty_format_batches;
+    use datafusion::common::internal_err;
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::error::DataFusionError;
-    use datafusion::execution::SessionState;
+    use datafusion::execution::{SessionState, TaskContext};
     use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
-    use datafusion::physical_plan::execute_stream;
+    use datafusion::physical_plan::{ExecutionPlan, execute_stream};
     use datafusion_distributed::test_utils::localhost::start_localhost_context;
     use datafusion_distributed::test_utils::metrics::node_metrics;
+    use datafusion_distributed::test_utils::routing::UrlEmitterRouteTaskHandler;
     use datafusion_distributed::test_utils::test_work_unit_feed::{
         RowGeneratorExec, TestWorkUnitFeedExecCodec, TestWorkUnitFeedFunction,
         row_generator_desired_task_count_handler, row_generator_scale_up_leaf_node_handler,
     };
     use datafusion_distributed::{
         DistributedExec, DistributedExt, WorkerQueryContext, assert_snapshot, display_plan_ascii,
+    };
+    use datafusion_proto::physical_plan::{
+        PhysicalExtensionCodec, PhysicalProtoConverterExtension,
     };
     use futures::TryStreamExt;
     use std::sync::Arc;
@@ -978,6 +983,47 @@ mod tests {
         Ok(())
     }
 
+    /// The plan sent to a remote worker must be encoded once. A codec may decode a feed node into
+    /// a form it cannot encode again, which [EncodeOnceCodec] models.
+    #[tokio::test]
+    async fn work_unit_feed_stage_encoded_once() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut ctx, _guard, _) = start_localhost_context(3, build_state).await;
+        ctx.set_distributed_work_unit_feed(|p: &RowGeneratorExec| Some(&p.feed));
+        ctx.set_distributed_user_codec(EncodeOnceCodec);
+        ctx.set_distributed_desired_task_count_handler(row_generator_desired_task_count_handler);
+        ctx.set_distributed_scale_up_leaf_node_handler(row_generator_scale_up_leaf_node_handler);
+        // Send every task to a remote worker, so each plan goes through the gRPC encoding.
+        ctx.set_distributed_route_task_handler(UrlEmitterRouteTaskHandler);
+        ctx.register_udtf("test_work_unit", Arc::new(TestWorkUnitFeedFunction));
+
+        let plan = ctx
+            .sql(
+                r#"
+                SELECT * FROM test_work_unit('source', 2, 'rows(1)', 'rows(1)', 'rows(1)', 'rows(1)')
+                ORDER BY task, partition
+                "#,
+            )
+            .await?
+            .create_physical_plan()
+            .await?;
+        let batches = execute_stream(plan, ctx.task_ctx())?
+            .try_collect::<Vec<_>>()
+            .await?;
+
+        let results = pretty_format_batches(&batches)?.to_string();
+        assert_snapshot!(results, @r"
+        +--------+------+-----------+--------+
+        | tag    | task | partition | letter |
+        +--------+------+-----------+--------+
+        | source | 0    | 0         | a      |
+        | source | 0    | 1         | a      |
+        | source | 1    | 0         | a      |
+        | source | 1    | 1         | a      |
+        +--------+------+-----------+--------+
+        ");
+        Ok(())
+    }
+
     async fn run_query(sql: &str) -> Result<(String, String), DataFusionError> {
         let (mut ctx, _guard, _) = start_localhost_context(3, build_state).await;
         ctx.set_distributed_work_unit_feed(|p: &RowGeneratorExec| Some(&p.feed));
@@ -1015,296 +1061,34 @@ mod tests {
             .build())
     }
 
-    /// A plan whose WorkUnitFeed node the codec decodes into a form it cannot encode must reach
-    /// remote workers encoded once, without being encoded again after a decode.
-    mod single_encode {
-        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
-        use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-        use datafusion::arrow::record_batch::RecordBatch;
-        use datafusion::arrow::util::pretty::pretty_format_batches;
-        use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-        use datafusion::common::{Result, internal_err};
-        use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
-        use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
-        use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-        use datafusion::physical_plan::{
-            DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, collect,
-        };
-        use datafusion::prelude::SessionContext;
-        use datafusion_distributed::test_utils::localhost::start_localhost_context;
-        use datafusion_distributed::test_utils::routing::UrlEmitterRouteTaskHandler;
-        use datafusion_distributed::test_utils::test_work_unit_feed::{
-            RowGeneratorExec, RowGeneratorFeedProvider, TestWorkUnitFeedExecCodec,
-            TestWorkUnitFeedFunction, WorkUnitOp, row_generator_desired_task_count_handler,
-            row_generator_scale_up_leaf_node_handler,
-        };
-        use datafusion_distributed::{
-            DistributedExt, DistributedTaskContext, WorkUnitFeed, WorkUnitFeedProto,
-            WorkerQueryContext, assert_snapshot,
-        };
-        use datafusion_proto::physical_plan::{
-            PhysicalExtensionCodec, PhysicalProtoConverterExtension,
-        };
-        use datafusion_proto::protobuf::proto_error;
-        use futures::StreamExt;
-        use prost::Message;
-        use std::fmt::Formatter;
-        use std::sync::Arc;
+    /// [TestWorkUnitFeedExecCodec] that refuses to encode a [RowGeneratorExec] produced by a
+    /// decode, which is the one whose feed is remote.
+    #[derive(Debug)]
+    struct EncodeOnceCodec;
 
-        #[tokio::test]
-        async fn feed_node_decoded_into_execution_only_form_on_remote_workers()
-        -> Result<(), Box<dyn std::error::Error>> {
-            let (mut ctx, _guard, _) = start_localhost_context(3, build_state).await;
-            ctx.set_distributed_work_unit_feed(|p: &RowGeneratorExec| Some(&p.feed));
-            ctx.set_distributed_work_unit_feed(|p: &FeedExec| Some(&p.feed));
-            ctx.set_distributed_user_codec(TestWorkUnitFeedExecCodec);
-            ctx.set_distributed_user_codec(FeedExecCodec);
-            ctx.set_distributed_desired_task_count_handler(
-                row_generator_desired_task_count_handler,
-            );
-            ctx.set_distributed_scale_up_leaf_node_handler(
-                row_generator_scale_up_leaf_node_handler,
-            );
-            // Tasks go to the workers in reverse order, so neither lands on the coordinator's.
-            ctx.set_distributed_route_task_handler(UrlEmitterRouteTaskHandler);
-            ctx.register_udtf("test_work_unit", Arc::new(TestWorkUnitFeedFunction));
-
-            let plan = feed_exec_plan(&ctx).await?;
-            let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
-
-            let results = pretty_format_batches(&batches)?.to_string();
-            assert_snapshot!(results, @r"
-            +-------+------+-----------+--------+
-            | tag   | task | partition | letter |
-            +-------+------+-----------+--------+
-            | outer | 0    | 0         | a      |
-            | outer | 0    | 1         | a      |
-            | outer | 0    | 1         | a      |
-            | outer | 1    | 0         | a      |
-            | outer | 1    | 1         | a      |
-            | outer | 1    | 1         | a      |
-            | outer | 1    | 1         | a      |
-            +-------+------+-----------+--------+
-            ");
-            assert_eq!(metric(&plan, "local_coordinator_channels"), 0);
-            assert_eq!(metric(&plan, "remote_coordinator_channels"), 2);
-            Ok(())
+    impl PhysicalExtensionCodec for EncodeOnceCodec {
+        fn try_decode(
+            &self,
+            buf: &[u8],
+            inputs: &[Arc<dyn ExecutionPlan>],
+            ctx: &TaskContext,
+            proto_converter: &dyn PhysicalProtoConverterExtension,
+        ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+            TestWorkUnitFeedExecCodec.try_decode(buf, inputs, ctx, proto_converter)
         }
 
-        /// Plans a stage of two tasks with two partitions each, then replaces its
-        /// `RowGeneratorExec` with an encodable `FeedExec` tagged `outer`, whose feed has 1, 2, 1
-        /// and 3 work units in its four partitions.
-        async fn feed_exec_plan(ctx: &SessionContext) -> Result<Arc<dyn ExecutionPlan>> {
-            let sql = "SELECT * FROM test_work_unit('placeholder', 2, 'rows(1)', 'rows(1)', \
-                       'rows(1)', 'rows(1)') ORDER BY tag, task, partition";
-            let plan = ctx.sql(sql).await?.create_physical_plan().await?;
-            let outer_ops = [1, 2, 1, 3]
-                .into_iter()
-                .map(|units| vec![WorkUnitOp::Rows(1); units])
-                .collect();
-            let outer_feed = WorkUnitFeed::new(RowGeneratorFeedProvider::new(2, outer_ops));
-
-            let mut replaced = 0;
-            let plan = plan
-                .transform_up(|node| {
-                    if node.downcast_ref::<RowGeneratorExec>().is_none() {
-                        return Ok(Transformed::no(node));
-                    }
-                    replaced += 1;
-                    let feed_exec = FeedExec::new("outer", outer_feed.clone(), 2, true);
-                    Ok(Transformed::yes(Arc::new(feed_exec) as _))
-                })?
-                .data;
-            assert_eq!(replaced, 1, "expected one RowGeneratorExec in the plan");
-            Ok(plan)
-        }
-
-        fn metric(plan: &Arc<dyn ExecutionPlan>, name: &str) -> usize {
-            plan.metrics()
-                .expect("DistributedExec has metrics")
-                .sum(|metric| metric.value().name() == name)
-                .map(|metric| metric.as_usize())
-                .unwrap_or_default()
-        }
-
-        async fn build_state(ctx: WorkerQueryContext) -> Result<SessionState> {
-            Ok(ctx
-                .builder
-                .with_distributed_user_codec(TestWorkUnitFeedExecCodec)
-                .with_distributed_user_codec(FeedExecCodec)
-                .build())
-        }
-
-        /// Same columns as `RowGeneratorExec`, so the nodes above it are unaffected.
-        fn row_schema() -> SchemaRef {
-            Arc::new(Schema::new(vec![
-                Field::new("tag", DataType::Utf8, false),
-                Field::new("task", DataType::Int64, false),
-                Field::new("partition", DataType::Int64, false),
-                Field::new("letter", DataType::Utf8, false),
-            ]))
-        }
-
-        fn row(
-            schema: &SchemaRef,
-            tag: &str,
-            task: usize,
-            partition: usize,
-        ) -> Result<RecordBatch> {
-            let columns: Vec<ArrayRef> = vec![
-                Arc::new(StringArray::from(vec![tag])),
-                Arc::new(Int64Array::from(vec![task as i64])),
-                Arc::new(Int64Array::from(vec![partition as i64])),
-                Arc::new(StringArray::from(vec!["a"])),
-            ];
-            Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
-        }
-
-        /// Emits one row per work unit its feed delivers. [FeedExecCodec] encodes only the
-        /// `encodable` form and decodes it into the execution-only one, like a worker-only
-        /// operator, so the plan must not be encoded again after a decode.
-        #[derive(Debug)]
-        struct FeedExec {
-            feed: WorkUnitFeed<RowGeneratorFeedProvider>,
-            tag: String,
-            encodable: bool,
-            properties: Arc<PlanProperties>,
-        }
-
-        impl FeedExec {
-            fn new(
-                tag: &str,
-                feed: WorkUnitFeed<RowGeneratorFeedProvider>,
-                partitions: usize,
-                encodable: bool,
-            ) -> Self {
-                Self {
-                    feed,
-                    tag: tag.to_string(),
-                    encodable,
-                    properties: Arc::new(PlanProperties::new(
-                        EquivalenceProperties::new(row_schema()),
-                        Partitioning::UnknownPartitioning(partitions),
-                        EmissionType::Incremental,
-                        Boundedness::Bounded,
-                    )),
-                }
+        fn try_encode(
+            &self,
+            node: Arc<dyn ExecutionPlan>,
+            buf: &mut Vec<u8>,
+            proto_converter: &dyn PhysicalProtoConverterExtension,
+        ) -> Result<(), DataFusionError> {
+            if let Some(exec) = node.downcast_ref::<RowGeneratorExec>()
+                && exec.feed.inner().is_none()
+            {
+                return internal_err!("RowGeneratorExec encoded again after a decode");
             }
-        }
-
-        impl DisplayAs for FeedExec {
-            fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
-                write!(
-                    f,
-                    "FeedExec: tag={}, encodable={}",
-                    self.tag, self.encodable
-                )
-            }
-        }
-
-        impl ExecutionPlan for FeedExec {
-            fn name(&self) -> &str {
-                "FeedExec"
-            }
-
-            fn properties(&self) -> &Arc<PlanProperties> {
-                &self.properties
-            }
-
-            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-                vec![]
-            }
-
-            fn apply_expressions(
-                &self,
-                _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
-            ) -> Result<TreeNodeRecursion> {
-                Ok(TreeNodeRecursion::Continue)
-            }
-
-            fn with_new_children(
-                self: Arc<Self>,
-                _: Vec<Arc<dyn ExecutionPlan>>,
-            ) -> Result<Arc<dyn ExecutionPlan>> {
-                Ok(self)
-            }
-
-            fn execute(
-                &self,
-                partition: usize,
-                context: Arc<TaskContext>,
-            ) -> Result<SendableRecordBatchStream> {
-                let units = self.feed.feed(partition, Arc::clone(&context))?;
-                let task = DistributedTaskContext::from_ctx(&context).task_index;
-                let schema = self.schema();
-                let rows = {
-                    let schema = Arc::clone(&schema);
-                    let tag = self.tag.clone();
-                    units.map(move |unit| {
-                        unit?;
-                        row(&schema, &tag, task, partition)
-                    })
-                };
-                Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rows)))
-            }
-        }
-
-        #[derive(Clone, PartialEq, ::prost::Message)]
-        struct FeedExecProto {
-            #[prost(uint64, tag = "1")]
-            partitions: u64,
-            #[prost(string, tag = "2")]
-            tag: String,
-            #[prost(message, optional, tag = "3")]
-            feed: Option<WorkUnitFeedProto>,
-        }
-
-        #[derive(Debug)]
-        struct FeedExecCodec;
-
-        impl PhysicalExtensionCodec for FeedExecCodec {
-            fn try_decode(
-                &self,
-                buf: &[u8],
-                _inputs: &[Arc<dyn ExecutionPlan>],
-                _ctx: &TaskContext,
-                _proto_converter: &dyn PhysicalProtoConverterExtension,
-            ) -> Result<Arc<dyn ExecutionPlan>> {
-                let proto = FeedExecProto::decode(buf)
-                    .map_err(|e| proto_error(format!("Failed to decode FeedExecProto: {e}")))?;
-                let Some(feed) = proto.feed else {
-                    return internal_err!("FeedExecProto without a feed");
-                };
-                Ok(Arc::new(FeedExec::new(
-                    &proto.tag,
-                    WorkUnitFeed::from_proto(feed)?,
-                    proto.partitions as usize,
-                    false,
-                )))
-            }
-
-            fn try_encode(
-                &self,
-                node: Arc<dyn ExecutionPlan>,
-                buf: &mut Vec<u8>,
-                _proto_converter: &dyn PhysicalProtoConverterExtension,
-            ) -> Result<()> {
-                let Some(exec) = node.downcast_ref::<FeedExec>() else {
-                    return internal_err!("FeedExecCodec cannot encode {}", node.name());
-                };
-                if !exec.encodable {
-                    return internal_err!("execution-only FeedExec has no protobuf form");
-                }
-                let proto = FeedExecProto {
-                    partitions: exec.properties.partitioning.partition_count() as u64,
-                    tag: exec.tag.clone(),
-                    feed: Some(exec.feed.to_proto()),
-                };
-                proto
-                    .encode(buf)
-                    .map_err(|e| proto_error(format!("Failed to encode FeedExecProto: {e}")))
-            }
+            TestWorkUnitFeedExecCodec.try_encode(node, buf, proto_converter)
         }
     }
 }
