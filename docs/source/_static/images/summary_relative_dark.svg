@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 430" role="img" aria-labelledby="title desc">
+  <title id="title">Relative query time compared to DataFusion Distributed</title>
+  <desc id="desc">Grouped bar chart comparing relative query times across TPC-H SF1, SF10, SF100 and TPC-DS SF1 for DataFusion Distributed (1.0x), Apache Spark, and Trino. Lower is better.</desc>
+  <style>
+    .chart { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .title { fill: #e6edf3; font-size: 16px; font-weight: 600; }
+    .subtitle { fill: #8b949e; font-size: 12.5px; font-weight: 400; }
+    .legend { fill: #e6edf3; font-size: 13px; font-weight: 500; }
+    .tick { fill: #8b949e; font-size: 12px; text-anchor: end; }
+    .cat { fill: #e6edf3; font-size: 13.5px; font-weight: 600; text-anchor: middle; }
+    .cat-sub { fill: #8b949e; font-size: 11.5px; text-anchor: middle; }
+    .val-df { fill: #e6edf3; font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .val { fill: #b1bac4; font-size: 12.5px; font-weight: 500; text-anchor: middle; }
+    .grid { stroke: #30363d; stroke-width: 1; }
+    .baseline-1x { stroke: #484f58; stroke-width: 1; stroke-dasharray: 4 4; }
+    .axis { stroke: #484f58; stroke-width: 1.25; }
+  </style>
+  <g class="chart">
+    <!-- Header -->
+    <text x="66" y="30" class="title">Relative query time vs. DataFusion Distributed</text>
+    <text x="66" y="50" class="subtitle">Normalized to df-dist = 1.0× (lower is better)</text>
+    <!-- Legend -->
+    <rect x="644" y="21" width="12" height="12" rx="3" fill="#f5c542"/>
+    <text x="662" y="31.5" class="legend">df-dist</text>
+    <rect x="728" y="21" width="12" height="12" rx="3" fill="#fb8c47"/>
+    <text x="746" y="31.5" class="legend">Spark</text>
+    <rect x="808" y="21" width="12" height="12" rx="3" fill="#f07ab0"/>
+    <text x="826" y="31.5" class="legend">Trino</text>
+    <!-- Gridlines & Y-axis ticks -->
+    <line x1="66" y1="372.0" x2="856" y2="372.0" class="axis"/>
+    <text x="56" y="376.0" class="tick">0×</text>
+    <line x1="66" y1="332.0" x2="856" y2="332.0" class="baseline-1x"/>
+    <text x="56" y="336.0" class="tick">1×</text>
+    <line x1="66" y1="292.0" x2="856" y2="292.0" class="grid"/>
+    <text x="56" y="296.0" class="tick">2×</text>
+    <line x1="66" y1="252.0" x2="856" y2="252.0" class="grid"/>
+    <text x="56" y="256.0" class="tick">3×</text>
+    <line x1="66" y1="212.0" x2="856" y2="212.0" class="grid"/>
+    <text x="56" y="216.0" class="tick">4×</text>
+    <line x1="66" y1="172.0" x2="856" y2="172.0" class="grid"/>
+    <text x="56" y="176.0" class="tick">5×</text>
+    <line x1="66" y1="132.0" x2="856" y2="132.0" class="grid"/>
+    <text x="56" y="136.0" class="tick">6×</text>
+    <line x1="66" y1="92.0" x2="856" y2="92.0" class="grid"/>
+    <text x="56" y="96.0" class="tick">7×</text>
+    <!-- Grouped bars -->
+    <path d="M93.8,372.0 L93.8,336.0 Q93.8,332.0 97.8,332.0 L131.8,332.0 Q135.8,332.0 135.8,336.0 L135.8,372.0 Z" fill="#f5c542"><title>TPC-H SF1 · df-dist: 1.0× (7s)</title></path>
+    <text x="114.8" y="324.0" class="val-df">1.0×</text>
+    <path d="M143.8,372.0 L143.8,204.0 Q143.8,200.0 147.8,200.0 L181.8,200.0 Q185.8,200.0 185.8,204.0 L185.8,372.0 Z" fill="#fb8c47"><title>TPC-H SF1 · Spark: 4.3× (30s)</title></path>
+    <text x="164.8" y="192.0" class="val">4.3×</text>
+    <path d="M193.8,372.0 L193.8,272.0 Q193.8,268.0 197.8,268.0 L231.8,268.0 Q235.8,268.0 235.8,272.0 L235.8,372.0 Z" fill="#f07ab0"><title>TPC-H SF1 · Trino: 2.6× (18s)</title></path>
+    <text x="214.8" y="260.0" class="val">2.6×</text>
+    <text x="164.8" y="396.0" class="cat">TPC-H SF1</text>
+    <text x="164.8" y="414.0" class="cat-sub">22 queries</text>
+    <path d="M291.2,372.0 L291.2,336.0 Q291.2,332.0 295.2,332.0 L329.2,332.0 Q333.2,332.0 333.2,336.0 L333.2,372.0 Z" fill="#f5c542"><title>TPC-H SF10 · df-dist: 1.0× (10s)</title></path>
+    <text x="312.2" y="324.0" class="val-df">1.0×</text>
+    <path d="M341.2,372.0 L341.2,172.0 Q341.2,168.0 345.2,168.0 L379.2,168.0 Q383.2,168.0 383.2,172.0 L383.2,372.0 Z" fill="#fb8c47"><title>TPC-H SF10 · Spark: 5.1× (51s)</title></path>
+    <text x="362.2" y="160.0" class="val">5.1×</text>
+    <path d="M391.2,372.0 L391.2,244.0 Q391.2,240.0 395.2,240.0 L429.2,240.0 Q433.2,240.0 433.2,244.0 L433.2,372.0 Z" fill="#f07ab0"><title>TPC-H SF10 · Trino: 3.3× (33s)</title></path>
+    <text x="412.2" y="232.0" class="val">3.3×</text>
+    <text x="362.2" y="396.0" class="cat">TPC-H SF10</text>
+    <text x="362.2" y="414.0" class="cat-sub">22 queries</text>
+    <path d="M488.8,372.0 L488.8,336.0 Q488.8,332.0 492.8,332.0 L526.8,332.0 Q530.8,332.0 530.8,336.0 L530.8,372.0 Z" fill="#f5c542"><title>TPC-H SF100 · df-dist: 1.0× (42s)</title></path>
+    <text x="509.8" y="324.0" class="val-df">1.0×</text>
+    <path d="M538.8,372.0 L538.8,128.0 Q538.8,124.0 542.8,124.0 L576.8,124.0 Q580.8,124.0 580.8,128.0 L580.8,372.0 Z" fill="#fb8c47"><title>TPC-H SF100 · Spark: 6.2× (261s)</title></path>
+    <text x="559.8" y="116.0" class="val">6.2×</text>
+    <path d="M588.8,372.0 L588.8,288.0 Q588.8,284.0 592.8,284.0 L626.8,284.0 Q630.8,284.0 630.8,288.0 L630.8,372.0 Z" fill="#f07ab0"><title>TPC-H SF100 · Trino: 2.2× (93s)</title></path>
+    <text x="609.8" y="276.0" class="val">2.2×</text>
+    <text x="559.8" y="396.0" class="cat">TPC-H SF100</text>
+    <text x="559.8" y="414.0" class="cat-sub">19 queries</text>
+    <path d="M686.2,372.0 L686.2,336.0 Q686.2,332.0 690.2,332.0 L724.2,332.0 Q728.2,332.0 728.2,336.0 L728.2,372.0 Z" fill="#f5c542"><title>TPC-DS SF1 · df-dist: 1.0× (29s)</title></path>
+    <text x="707.2" y="324.0" class="val-df">1.0×</text>
+    <path d="M736.2,372.0 L736.2,236.0 Q736.2,232.0 740.2,232.0 L774.2,232.0 Q778.2,232.0 778.2,236.0 L778.2,372.0 Z" fill="#fb8c47"><title>TPC-DS SF1 · Spark: 3.5× (101s)</title></path>
+    <text x="757.2" y="224.0" class="val">3.5×</text>
+    <path d="M786.2,372.0 L786.2,260.0 Q786.2,256.0 790.2,256.0 L824.2,256.0 Q828.2,256.0 828.2,260.0 L828.2,372.0 Z" fill="#f07ab0"><title>TPC-DS SF1 · Trino: 2.9× (85s)</title></path>
+    <text x="807.2" y="248.0" class="val">2.9×</text>
+    <text x="757.2" y="396.0" class="cat">TPC-DS SF1</text>
+    <text x="757.2" y="414.0" class="cat-sub">67 queries</text>
+  </g>
+</svg>

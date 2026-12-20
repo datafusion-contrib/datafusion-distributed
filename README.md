@@ -185,7 +185,11 @@ workloads and hardware described below. They are a historical snapshot, rather
 than a general performance ranking. The chart shows relative query times,
 normalized to DataFusion Distributed (lower is better):
 
-![How much slower than DataFusion Distributed?](./docs/source/_static/images/summary_relative.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/source/_static/images/summary_relative_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="./docs/source/_static/images/summary_relative_light.svg">
+  <img alt="Relative query time compared to DataFusion Distributed" src="./docs/source/_static/images/summary_relative_light.svg">
+</picture>
 
 <details>
 <summary>Per-dataset totals</summary>
