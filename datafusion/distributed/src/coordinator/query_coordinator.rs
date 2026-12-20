@@ -540,15 +540,7 @@ impl<'a> StageCoordinator<'a> {
                     id: wuf.id(),
                     partitions: plan.properties().partitioning.partition_count(),
                 });
-
-                // WorkUnitFeeds are transitioned to remote mode during proto conversion.
-                // Right now, there's no other way for a WorkUnitFeed to be transitioned to
-                // remote mode so that it can pull WorkUnits over the WorkerChannel.
-                //
-                // Doing this roundtrip here is not super clean, but it transitions the feed with
-                // very little specialized code.
-                let plan = roundtrip_pb(plan, self.task_ctx)?;
-                return Ok(Transformed::yes(plan));
+                return Ok(Transformed::no(plan));
             };
 
             if let Some(ciu) = plan.downcast_ref::<ChildrenIsolatorUnionExec>() {
@@ -708,6 +700,15 @@ impl CoordinatorToWorkerDialer for Dialer {
         let mut client = match LocalWorkerContext::from_ctx(&self.task_ctx) {
             Some(lw) if lw.self_url == url => {
                 self.metrics.local_coordinator_channels.add(1);
+                // The gRPC channel encodes the plan and the worker decodes it, which is what
+                // switches each WorkUnitFeed to its remote variant. The in-process channel skips
+                // serialization, so the feeds are switched here.
+                if !set_plan_request.work_unit_feed_declarations.is_empty() {
+                    let plan = set_plan_request.plan.try_decoded()?;
+                    set_plan_request.plan = MaybeEncoded::Decoded(
+                        switch_work_unit_feeds_to_remote(plan, &self.task_ctx)?,
+                    );
+                }
                 Ok(lw.to_worker_channel())
             }
             _ => {
@@ -731,6 +732,25 @@ impl CoordinatorToWorkerDialer for Dialer {
             worker_to_coordinator_stream,
         })
     }
+}
+
+/// Switches every [crate::WorkUnitFeed] in `plan` to its remote variant, as decoding the plan on a
+/// worker would, by round-tripping each node that carries a feed through protobuf.
+fn switch_work_unit_feeds_to_remote(
+    plan: Arc<dyn ExecutionPlan>,
+    task_ctx: &Arc<TaskContext>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let wuf_registry = task_ctx
+        .session_config()
+        .get_extension::<WorkUnitFeedRegistry>()
+        .unwrap_or_default();
+    let transformed = plan.transform_down(|plan| {
+        if wuf_registry.get_work_unit_feed(&plan).is_none() {
+            return Ok(Transformed::no(plan));
+        }
+        Ok(Transformed::yes(roundtrip_pb(plan, task_ctx)?))
+    })?;
+    Ok(transformed.data)
 }
 
 static URL_PLACEHOLDER: LazyLock<Url> = LazyLock::new(|| Url::parse("http://127.0.0.1").unwrap());
