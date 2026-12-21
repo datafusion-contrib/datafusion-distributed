@@ -31,8 +31,8 @@ that exercise the change answer most questions.
 ## Running
 
 ```shell
-cargo build -p datafusion-distributed-benchmarks --release
-DATASET=$(target/release/dfbench prepare-tpch --scale-factor 10)   # only the path goes to stdout
+cargo build -p datafusion-datasets -p datafusion-distributed-benchmarks --release
+DATASET=$(target/release/datafusion-datasets tpch --scale-factor 10)   # only the path goes to stdout
 target/release/dfbench run --dataset $DATASET --workers 8 -i 5 -q q1,q18
 ```
 
@@ -66,10 +66,10 @@ statistics. See `datafusion/distributed-benchmarks/README.md` for S3 output and 
 ## Things worth knowing
 
 - Datasets live in `testdata/<suite>_<format>/<key>=<value>/...` directories that record every
-  generation parameter; `prepare-*` prints the absolute path, and `--dataset` takes it absolute
-  or relative to the current directory. Generating a complete dataset again is a
+  generation parameter; `datafusion-datasets` prints the absolute path, and `--dataset` takes it
+  absolute or relative to the current directory. Generating a complete dataset again is a
   no-op; an interrupted one must be removed before regenerating. Layout options
-  (`--max-file-size`, `--dictionary`, `--sorted`) are listed in `datafusion/distributed-benchmarks/README.md`.
+  (`--max-file-size`, `--dictionary`, `--sorted`) are listed in `datafusion/datasets/README.md`.
 - DuckDB and Spark treat the `key=value` directories as Hive partitions and add them as columns;
   pass `hive_partitioning=false` when inspecting files with DuckDB.
 - Query ids are `q1`, `q18`, … (`-q q1,q18`). An unknown id silently runs nothing.

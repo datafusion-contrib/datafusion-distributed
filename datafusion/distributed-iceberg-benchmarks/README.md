@@ -7,7 +7,7 @@ depending on Iceberg.
 From the repository root:
 
 ```shell
-DATASET=$(cargo run -p datafusion-distributed-benchmarks --release -- prepare-tpch)
+DATASET=$(cargo run -p datafusion-datasets --release -- tpch)
 ICEBERG=$(cargo run -p datafusion-distributed-iceberg-benchmarks --release -- prepare \
   --input $DATASET)
 cargo run -p datafusion-distributed-iceberg-benchmarks --release -- run \

@@ -1,5 +1,8 @@
-use datafusion::common::{DataFusionError, internal_datafusion_err, internal_err};
+use datafusion::common::{
+    DataFusionError, Result, exec_datafusion_err, internal_datafusion_err, internal_err,
+};
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
+use indicatif::{ProgressBar, ProgressStyle};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
@@ -103,4 +106,14 @@ pub async fn register_tables(
         }
     }
     Ok(())
+}
+
+/// A progress bar on stderr over the `len` tables or files of a dataset, hidden when stderr is
+/// not a terminal so that it never mixes with the dataset path printed on stdout.
+pub(crate) fn dataset_progress(len: usize, unit: &str) -> Result<ProgressBar> {
+    let style = ProgressStyle::with_template(&format!(
+        "[{{elapsed_precise}}] {{bar:30}} {{pos}}/{{len}} {unit}  {{msg}}"
+    ))
+    .map_err(|e| exec_datafusion_err!("Invalid progress bar template: {e}"))?;
+    Ok(ProgressBar::new(len as u64).with_style(style))
 }

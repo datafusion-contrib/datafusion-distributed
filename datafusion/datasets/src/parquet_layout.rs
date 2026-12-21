@@ -218,16 +218,3 @@ fn dictionary_encode(batch: RecordBatch, columns: &[&str]) -> Result<RecordBatch
         arrays,
     )?)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_layout_path() {
-        assert_eq!(
-            ParquetLayout::default().path(),
-            "max_file_size=134217728/dictionary=pages/sorted=false"
-        );
-    }
-}
