@@ -1,6 +1,6 @@
+use crate::common::{self, dataset_progress};
+use crate::output::DatasetOutput;
 use crate::parquet_layout::{ParquetLayout, TableColumns, TableWriter};
-use crate::progress::dataset_progress;
-use crate::{common, output::DatasetOutput};
 use arrow::datatypes::{Field, Schema};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;

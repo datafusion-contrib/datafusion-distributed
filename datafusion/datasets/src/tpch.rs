@@ -1,6 +1,6 @@
+use crate::common::{self, dataset_progress};
+use crate::output::DatasetOutput;
 use crate::parquet_layout::{ParquetLayout, TableColumns, TableWriter};
-use crate::progress::dataset_progress;
-use crate::{common, output::DatasetOutput};
 use datafusion::common::{DataFusionError, Result, exec_err};
 use indicatif::HumanCount;
 use tpchgen::generators::{
