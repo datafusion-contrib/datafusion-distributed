@@ -16,22 +16,28 @@ mod tests {
         BinaryExpr, Column, DynamicFilterPhysicalExpr, lit,
     };
     use datafusion::physical_expr::projection::ProjectionExprs;
-    use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+    use datafusion::physical_expr::{
+        EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr,
+    };
+    use datafusion::physical_optimizer::{PhysicalOptimizerRule, filter_pushdown::FilterPushdown};
+    use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
     use datafusion::physical_plan::execution_plan::SchedulingType;
     use datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation;
     use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
     use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricValue, MetricsSet};
+    use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use datafusion::physical_plan::{DisplayFormatType, ExecutionPlan, collect};
+    use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
     use datafusion::prelude::{ParquetReadOptions, SessionContext};
     use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
     use datafusion_distributed::test_utils::localhost::start_localhost_context;
     use datafusion_distributed::{
         DefaultSessionBuilder, DistributedExec, DistributedExt, DistributedMetricsFormat,
-        DistributedTaskContext, MappedWorkerSessionBuilderExt, TaskFinishedEvent,
-        TaskFinishedEventResponse, TaskFinishedHandler, WorkerPlanRewriteEvent,
-        WorkerPlanRewriteEventResponse, rewrite_distributed_plan_with_dynamic_filters,
-        rewrite_distributed_plan_with_metrics,
+        DistributedTaskContext, MappedWorkerSessionBuilderExt, NetworkCoalesceExec,
+        TaskFinishedEvent, TaskFinishedEventResponse, TaskFinishedHandler, WorkerPlanRewriteEvent,
+        WorkerPlanRewriteEventResponse, create_distributed_plan,
+        rewrite_distributed_plan_with_dynamic_filters, rewrite_distributed_plan_with_metrics,
     };
     use delegate::delegate;
     use futures::{TryStreamExt, stream};
@@ -331,6 +337,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concatenating_partition_local_top_tens_keeps_both_results() -> Result<()> {
+        let observations = ScanObservations::default();
+        let recorder = observations.clone();
+        let ctx = start_in_memory_cluster(
+            2,
+            DefaultSessionBuilder.map(move |builder| {
+                Ok(builder
+                    .with_distributed_task_finished_handler(recorder.recorder())
+                    .build())
+            }),
+        )
+        .await;
+        ctx.sql("SET distributed.sibling_topk_filter_pushdown = true")
+            .await?;
+        ctx.state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .execution
+            .target_partitions = 1;
+        let _fixture = TopKFixture::register(&ctx, 512).await?;
+        let state = ctx.state();
+        let logical = ctx
+            .sql("SELECT row_id FROM topk_data")
+            .await?
+            .into_optimized_plan()?;
+        let scan = DefaultPhysicalPlanner::default()
+            .create_physical_plan(&logical, &state)
+            .await?;
+        let order =
+            LexOrdering::new([
+                PhysicalSortExpr::new_default(Arc::new(Column::new("row_id", 0))).desc(),
+            ])
+            .unwrap();
+        let sort = SortExec::new(order, scan)
+            .with_preserve_partitioning(true)
+            .with_fetch(Some(10));
+        let sort = FilterPushdown::new_post_optimization()
+            .optimize(Arc::new(sort), state.config_options())?;
+        let boundary = Arc::new(NetworkCoalesceExec::try_new(sort, 2, 1)?);
+        let plan = create_distributed_plan(Arc::new(CoalescePartitionsExec::new(boundary)), &state)
+            .await?;
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        let mut ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (502..512).chain(100_502..100_512).collect::<Vec<_>>());
+        let scans = observations.wait_for(2).await?;
+        assert_eq!(scans.len(), 2);
+        assert!(
+            scans
+                .iter()
+                .all(|scan| scan.local.len() == 1 && scan.remote.is_empty())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn single_task_stage_skips_sibling_filter_attachment() -> Result<()> {
         let observations = ScanObservations::default();
         let workers = DefaultSessionBuilder.map({
@@ -341,9 +416,9 @@ mod tests {
                     .build())
             }
         });
-        let ctx = start_in_memory_cluster(2, workers)
-            .await
-            .with_distributed_sibling_topk_filter_pushdown(true)?;
+        let ctx = start_in_memory_cluster(2, workers).await;
+        ctx.sql("SET distributed.sibling_topk_filter_pushdown = true")
+            .await?;
         ctx.state_ref()
             .write()
             .config_mut()
@@ -417,7 +492,11 @@ mod tests {
             }
         });
         let (ctx, _guard, _) = start_localhost_context(2, workers).await;
-        let ctx = ctx.with_distributed_sibling_topk_filter_pushdown(true)?;
+        ctx.sql("SET distributed.dynamic_task_count = true").await?;
+        ctx.sql("SET distributed.dynamic_bytes_per_partition = 1")
+            .await?;
+        ctx.sql("SET distributed.sibling_topk_filter_pushdown = true")
+            .await?;
         ctx.sql("SET distributed.file_scan_config_bytes_per_partition = 1")
             .await?;
         ctx.state_ref()

@@ -1,23 +1,25 @@
-use crate::DistributedConfig;
 use crate::dynamic_filtering::is_remote_dynamic_filtering_enabled;
+use crate::{DistributedConfig, NetworkBoundaryExt, NetworkCoalesceExec};
 use datafusion::arrow::compute::SortOptions;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{HashMap, HashSet, Result, ScalarValue, internal_err};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
-use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
-use datafusion::physical_expr::{Partitioning, PhysicalExpr};
+use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
+use datafusion::physical_expr::{LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::filter_pushdown::{
     ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase, PushedDown,
 };
+use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{ExecutionPlan, replace_children_if_necessary};
 use datafusion::prelude::SessionConfig;
-use datafusion_proto::protobuf::PhysicalExprNode;
 use datafusion_proto::protobuf::physical_expr_node::ExprType;
-use std::cmp::Ordering;
+use datafusion_proto::protobuf::{PhysicalDynamicFilterNode, PhysicalExprNode};
 use std::sync::Arc;
 
 pub(crate) type SiblingTopKConsumers = HashMap<u64, Arc<DynamicFilterPhysicalExpr>>;
@@ -33,11 +35,157 @@ pub(crate) fn sibling_topk_enabled(config: &SessionConfig) -> Result<bool> {
     )
 }
 
-/// Returns the sort options of `plan` when it is (or delegates to) a fetched [`SortExec`].
-pub(crate) fn fetched_sort_options(plan: &dyn ExecutionPlan) -> Option<Vec<SortOptions>> {
-    plan.downcast_ref::<SortExec>()
-        .filter(|sort| sort.fetch().is_some())
-        .map(|sort| sort.expr().iter().map(|expr| expr.options).collect())
+/// Identify local sorts whose candidates feed one global merge with the same ordering.
+/// Static plans already contain the coalesce boundary; adaptive plans acquire it later.
+pub(crate) fn global_topk_producers(plan: &dyn ExecutionPlan) -> HashSet<u64> {
+    struct GlobalMerge {
+        ordering: LexOrdering,
+        fetch: usize,
+    }
+
+    fn visit(
+        plan: &dyn ExecutionPlan,
+        tasks: usize,
+        merge: Option<&GlobalMerge>,
+        producers: &mut HashMap<u64, bool>,
+    ) {
+        if let Some(boundary) = plan.as_network_boundary() {
+            let stage = boundary.input_stage();
+            if let Some(input) = stage.local_plan() {
+                let merge = merge.filter(|_| plan.downcast_ref::<NetworkCoalesceExec>().is_some());
+                visit(input.as_ref(), stage.task_count(), merge, producers);
+            }
+            return;
+        }
+
+        let children = plan.children();
+        if delegates_to_child(plan, &children) {
+            for child in children {
+                visit(child.as_ref(), tasks, merge, producers);
+            }
+            return;
+        }
+
+        let eligible = merge
+            .zip(plan.downcast_ref::<SortExec>())
+            .is_some_and(|(merge, sort)| {
+                &merge.ordering == sort.expr()
+                    && sort.fetch().is_some_and(|local| merge.fetch <= local)
+            });
+        for producer in plan.dynamic_expressions_produced() {
+            if let Some(id) = producer.expression_id() {
+                producers
+                    .entry(id)
+                    .and_modify(|unique| *unique = false)
+                    .or_insert(eligible);
+            }
+        }
+        let owned_merge = if tasks == 1
+            && let Some(spm) = plan.downcast_ref::<SortPreservingMergeExec>()
+            && let Some(fetch) = spm.fetch()
+        {
+            Some(GlobalMerge {
+                ordering: spm.expr().clone(),
+                fetch,
+            })
+        } else if let Some(merge) = merge
+            && let Some(projection) = plan.downcast_ref::<ProjectionExec>()
+        {
+            unproject_ordering(&merge.ordering, projection).map(|ordering| GlobalMerge {
+                ordering,
+                fetch: merge.fetch,
+            })
+        } else {
+            None
+        };
+        let next_merge = owned_merge.as_ref().or_else(|| {
+            is_transparent_passthrough(plan, &children)
+                .then_some(merge)
+                .flatten()
+        });
+        for child in children {
+            visit(child.as_ref(), tasks, next_merge, producers);
+        }
+    }
+
+    let mut producers = HashMap::new();
+    visit(plan, 1, None, &mut producers);
+    producers
+        .into_iter()
+        .filter_map(|(id, eligible)| eligible.then_some(id))
+        .collect()
+}
+
+fn unproject_ordering(order: &LexOrdering, projection: &ProjectionExec) -> Option<LexOrdering> {
+    let proj_exprs = projection.expr();
+    let rewritten = order
+        .iter()
+        .map(|sort_expr| {
+            let expr = Arc::clone(&sort_expr.expr)
+                .transform_up(|node| {
+                    if let Some(col) = node.downcast_ref::<Column>() {
+                        match proj_exprs.get(col.index()) {
+                            Some(proj) if !is_volatile(&proj.expr) => {
+                                Ok(Transformed::yes(Arc::clone(&proj.expr)))
+                            }
+                            _ => internal_err!("cannot unproject column"),
+                        }
+                    } else {
+                        Ok(Transformed::no(node))
+                    }
+                })
+                .ok()?
+                .data;
+            Some(PhysicalSortExpr::new(expr, sort_expr.options))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    LexOrdering::new(rewritten)
+}
+
+fn delegates_to_child(plan: &dyn ExecutionPlan, children: &[&Arc<dyn ExecutionPlan>]) -> bool {
+    std::iter::successors(plan.downcast_delegate(), |inner| inner.downcast_delegate()).any(
+        |inner| {
+            children.iter().any(|child| {
+                std::ptr::eq(
+                    child.as_ref() as *const dyn ExecutionPlan as *const (),
+                    inner as *const dyn ExecutionPlan as *const (),
+                )
+            })
+        },
+    )
+}
+
+fn is_transparent_passthrough(
+    plan: &dyn ExecutionPlan,
+    children: &[&Arc<dyn ExecutionPlan>],
+) -> bool {
+    let [child] = children else {
+        return false;
+    };
+    if plan.downcast_ref::<GlobalLimitExec>().is_some()
+        || plan.downcast_ref::<LocalLimitExec>().is_some()
+        || !plan.dynamic_expressions_produced().is_empty()
+    {
+        return false;
+    }
+    let mut has_exprs = false;
+    if plan
+        .apply_expressions(&mut |_| {
+            has_exprs = true;
+            Ok(TreeNodeRecursion::Stop)
+        })
+        .is_err()
+        || has_exprs
+    {
+        return false;
+    }
+    plan.schema() == child.schema()
+        && same_partitioning(
+            &plan.properties().partitioning,
+            &child.properties().partitioning,
+        )
+        && plan.properties().output_ordering() == child.properties().output_ordering()
+        && plan.fetch() == child.fetch()
 }
 
 /// Give sibling updates their own state and runtime ID, leaving the local producer intact.
@@ -58,7 +206,9 @@ pub(crate) fn attach_sibling_topk_consumers(
     let mut seen_producers = HashSet::new();
     let mut eligible = HashSet::new();
     plan.apply(|node| {
-        let is_fetched = fetched_sort_options(node.as_ref()).is_some();
+        let is_fetched = node
+            .downcast_ref::<SortExec>()
+            .is_some_and(|sort| sort.fetch().is_some());
         for producer in node.dynamic_expressions_produced() {
             if !producer.is::<DynamicFilterPhysicalExpr>() {
                 continue;
@@ -185,17 +335,7 @@ fn attach_to_sources(
             .collect()
     };
     // A wrapper that exposes its delegate as a child will visit that delegate directly.
-    let delegates_to_child =
-        std::iter::successors(plan.downcast_delegate(), |inner| inner.downcast_delegate()).any(
-            |inner| {
-                children.iter().any(|child| {
-                    std::ptr::eq(
-                        child.as_ref() as *const dyn ExecutionPlan as *const (),
-                        inner as *const dyn ExecutionPlan as *const (),
-                    )
-                })
-            },
-        );
+    let delegates_to_child = delegates_to_child(plan.as_ref(), &children);
     if !delegates_to_child && let Some(sort) = plan.downcast_ref::<SortExec>() {
         for producer in sort.dynamic_expressions_produced() {
             if producer.is::<DynamicFilterPhysicalExpr>()
@@ -262,62 +402,28 @@ pub(crate) fn is_literal_true(expr: &PhysicalExprNode) -> bool {
     extract_scalar(expr).is_some_and(|scalar| matches!(scalar, ScalarValue::Boolean(Some(true))))
 }
 
-/// Selects the single tightest Top-K predicate when every input predicate matches DataFusion's
-/// `TopK::build_filter_expression` shape for `sort_options` over identical sort key expressions.
-///
-/// Returns `None` if any predicate has an unrecognized shape, nested/incomparable values (such as
-/// `NaN`), or mismatched sort key expressions, so callers can safely fall back to `AND` merging.
-pub(crate) fn select_tightest_topk_predicate<'a>(
-    predicates: &[&'a PhysicalExprNode],
+/// Decode a standard Top-K cutoff once, checking its keys against the producer's sort keys.
+pub(crate) fn topk_threshold(
+    filter: &PhysicalDynamicFilterNode,
     sort_options: &[SortOptions],
-) -> Option<&'a PhysicalExprNode> {
-    if predicates.is_empty() || sort_options.is_empty() {
+) -> Option<Arc<[ScalarValue]>> {
+    if sort_options.is_empty() || sort_options.len() != filter.children.len() {
         return None;
     }
-    let mut best_expr = predicates[0];
-    let (mut best_keys, mut best_values) = extract_topk_threshold(best_expr, sort_options)?;
-    for &expr in &predicates[1..] {
-        let (keys, values) = extract_topk_threshold(expr, sort_options)?;
-        if !compatible_key_exprs(&best_keys, &keys) {
-            return None;
-        }
-        let ordering = compare_topk_thresholds(&values, &best_values, sort_options)?;
-        if ordering == Ordering::Less {
-            best_expr = expr;
-            best_keys = keys;
-            best_values = values;
-        } else {
-            for (best_key, key) in best_keys.iter_mut().zip(keys) {
-                if best_key.is_none() {
-                    *best_key = key;
-                }
-            }
-        }
-    }
-    Some(best_expr)
-}
-
-type ExtractedThreshold<'a> = (Vec<Option<&'a PhysicalExprNode>>, Vec<ScalarValue>);
-
-fn extract_topk_threshold<'a>(
-    expr: &'a PhysicalExprNode,
-    sort_options: &[SortOptions],
-) -> Option<ExtractedThreshold<'a>> {
     let mut disjuncts = Vec::new();
-    flatten_binary(expr, "Or", &mut disjuncts);
-    let mut pos = 0;
-    let mut keys = Vec::with_capacity(sort_options.len());
+    flatten_binary(filter.inner_expr.as_deref()?, "Or", &mut disjuncts);
+    let (first_key, first_val, consumed) = parse_leading_comparison(&disjuncts, sort_options[0])?;
+    if first_key.is_some_and(|key| key != &filter.children[0]) {
+        return None;
+    }
+    let remaining = &disjuncts[consumed..];
+    if remaining.len() != sort_options.len() - 1 {
+        return None;
+    }
     let mut values = Vec::with_capacity(sort_options.len());
-
-    let (first_key, first_val, consumed) =
-        parse_leading_comparison(&disjuncts[pos..], sort_options[0])?;
-    pos += consumed;
-    keys.push(first_key);
     values.push(first_val);
-
-    for (col_idx, &opts) in sort_options.iter().enumerate().skip(1) {
-        let branch = *disjuncts.get(pos)?;
-        pos += 1;
+    for (branch, &opts) in remaining.iter().zip(&sort_options[1..]) {
+        let col_idx = values.len();
         let mut conjuncts = Vec::new();
         flatten_binary(branch, "And", &mut conjuncts);
         if conjuncts.len() != col_idx + 1 {
@@ -325,21 +431,18 @@ fn extract_topk_threshold<'a>(
         }
         for prev_idx in 0..col_idx {
             let eq_key = parse_equality_branch(conjuncts[prev_idx], &values[prev_idx])?;
-            match keys[prev_idx] {
-                Some(existing) if existing != eq_key => return None,
-                None => keys[prev_idx] = Some(eq_key),
-                Some(_) => {}
+            if eq_key != &filter.children[prev_idx] {
+                return None;
             }
         }
         let (key, val) = parse_comparison_with_null(conjuncts[col_idx], opts)?;
-        keys.push(key);
+        if key.is_some_and(|key| key != &filter.children[col_idx]) {
+            return None;
+        }
         values.push(val);
     }
 
-    if pos != disjuncts.len() {
-        return None;
-    }
-    Some((keys, values))
+    Some(values.into())
 }
 
 fn parse_leading_comparison<'a>(
@@ -498,78 +601,12 @@ fn extract_scalar(expr: &PhysicalExprNode) -> Option<ScalarValue> {
         Some(ExprType::LiteralWithMetadata(node)) => node.value.as_ref()?,
         _ => return None,
     };
-    ScalarValue::try_from(scalar_proto).ok()
-}
-
-fn compatible_key_exprs(
-    left: &[Option<&PhysicalExprNode>],
-    right: &[Option<&PhysicalExprNode>],
-) -> bool {
-    left.len() == right.len()
-        && left.iter().zip(right.iter()).all(|(l, r)| match (l, r) {
-            (Some(l), Some(r)) => l == r,
-            _ => true,
-        })
-}
-
-fn compare_topk_thresholds(
-    left: &[ScalarValue],
-    right: &[ScalarValue],
-    sort_options: &[SortOptions],
-) -> Option<Ordering> {
-    if left.len() != right.len() || left.len() != sort_options.len() {
-        return None;
-    }
-    for ((l, r), opts) in left.iter().zip(right.iter()).zip(sort_options.iter()) {
-        let ord = match (l.is_null(), r.is_null()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => {
-                if opts.nulls_first {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                }
-            }
-            (false, true) => {
-                if opts.nulls_first {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                }
-            }
-            (false, false) => {
-                let raw = compare_non_null_scalar(l, r)?;
-                if opts.descending { raw.reverse() } else { raw }
-            }
-        };
-        if ord != Ordering::Equal {
-            return Some(ord);
-        }
-    }
-    Some(Ordering::Equal)
-}
-
-fn compare_non_null_scalar(left: &ScalarValue, right: &ScalarValue) -> Option<Ordering> {
-    match (left, right) {
-        (ScalarValue::Float16(Some(l)), ScalarValue::Float16(Some(r))) => {
-            if l.is_nan() || r.is_nan() {
-                return None;
-            }
-            l.partial_cmp(r)
-        }
-        (ScalarValue::Float32(Some(l)), ScalarValue::Float32(Some(r))) => {
-            if l.is_nan() || r.is_nan() {
-                return None;
-            }
-            l.partial_cmp(r)
-        }
-        (ScalarValue::Float64(Some(l)), ScalarValue::Float64(Some(r))) => {
-            if l.is_nan() || r.is_nan() {
-                return None;
-            }
-            l.partial_cmp(r)
-        }
-        _ => left.partial_cmp(right),
+    let value = ScalarValue::try_from(scalar_proto).ok()?;
+    match &value {
+        ScalarValue::Float16(Some(value)) if value.is_nan() => None,
+        ScalarValue::Float32(Some(value)) if value.is_nan() => None,
+        ScalarValue::Float64(Some(value)) if value.is_nan() => None,
+        _ => Some(value),
     }
 }
 
@@ -587,12 +624,12 @@ mod tests {
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion::logical_expr::Operator;
-    use datafusion::physical_expr::expressions::{BinaryExpr, Column};
-    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+    use datafusion::physical_expr::expressions::BinaryExpr;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::filter_pushdown::{
         FilterDescription, FilterPushdownPropagation,
     };
+    use datafusion::physical_plan::projection::ProjectionExpr;
     use datafusion::physical_plan::{
         ChildrenPropertiesMode, DisplayAs, DisplayFormatType, PlanProperties,
         ReplaceChildrenOptions, SendableRecordBatchStream,
@@ -601,6 +638,138 @@ mod tests {
     use prost::Message;
     use std::any::Any;
     use std::fmt::Formatter;
+
+    #[test]
+    fn global_fetch_cannot_exceed_the_local_heap_size() {
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int32, false)]));
+        let key = PhysicalSortExpr::new_default(Arc::new(Column::new("key", 0)));
+        let order = LexOrdering::new([key]).unwrap();
+        let sort =
+            SortExec::new(order.clone(), Arc::new(EmptyExec::new(schema))).with_fetch(Some(5));
+        let id = sort.dynamic_expressions_produced()[0]
+            .expression_id()
+            .unwrap();
+        let merge = SortPreservingMergeExec::new(order, Arc::new(sort));
+        assert_eq!(
+            global_topk_producers(&merge.clone().with_fetch(Some(5))),
+            HashSet::from_iter([id])
+        );
+        assert!(global_topk_producers(&merge.with_fetch(Some(10))).is_empty());
+    }
+
+    #[test]
+    fn global_topk_producers_traverses_transparent_and_passthrough_wrappers() {
+        let key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("key", 0));
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int32, true)]));
+        let order = LexOrdering::new(vec![PhysicalSortExpr::new_default(key)]).unwrap();
+        let sort =
+            SortExec::new(order.clone(), Arc::new(EmptyExec::new(schema))).with_fetch(Some(5));
+        let id = sort.dynamic_expressions_produced()[0]
+            .expression_id()
+            .unwrap();
+        let sort: Arc<dyn ExecutionPlan> = Arc::new(sort);
+
+        // Delegating wrapper hiding its child (`TransparentWrapper`)
+        let transparent_merge = TransparentWrapper(Arc::new(
+            SortPreservingMergeExec::new(order.clone(), Arc::new(TransparentWrapper(sort.clone())))
+                .with_fetch(Some(5)),
+        ));
+        assert_eq!(
+            global_topk_producers(&transparent_merge),
+            HashSet::from_iter([id])
+        );
+
+        // Child-exposing delegating wrapper (`SortWrapper`)
+        let child_delegated =
+            SortPreservingMergeExec::new(order.clone(), Arc::new(SortWrapper(sort.clone())))
+                .with_fetch(Some(5));
+        assert_eq!(
+            global_topk_producers(&child_delegated),
+            HashSet::from_iter([id])
+        );
+
+        // Non-delegating transparent passthrough (e.g. operator tracing decorator)
+        let traced = SortPreservingMergeExec::new(order, Arc::new(PassthroughWrapper(sort)))
+            .with_fetch(Some(5));
+        assert_eq!(global_topk_producers(&traced), HashSet::from_iter([id]));
+    }
+
+    #[test]
+    fn global_topk_producers_unprojects_column_reordering_projections() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, true),
+            Field::new("severity", DataType::Int32, true),
+        ]));
+        let sort_order = LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::new(
+            Column::new("ts", 0),
+        ))])
+        .unwrap();
+        let sort: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(sort_order, Arc::new(EmptyExec::new(schema))).with_fetch(Some(5)),
+        );
+        let id = sort.dynamic_expressions_produced()[0]
+            .expression_id()
+            .unwrap();
+        let projected = Arc::new(ProjectionExec::try_new(
+            vec![
+                ProjectionExpr::new(Arc::new(Column::new("severity", 1)), "severity"),
+                ProjectionExpr::new(Arc::new(Column::new("ts", 0)), "ts"),
+            ],
+            Arc::new(PassthroughWrapper(sort)),
+        )?);
+        let merge_order = LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::new(
+            Column::new("ts", 1),
+        ))])
+        .unwrap();
+        let merge =
+            SortPreservingMergeExec::new(merge_order, Arc::new(PassthroughWrapper(projected)))
+                .with_fetch(Some(5));
+        assert_eq!(global_topk_producers(&merge), HashSet::from_iter([id]));
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct PassthroughWrapper(Arc<dyn ExecutionPlan>);
+
+    impl DisplayAs for PassthroughWrapper {
+        fn fmt_as(&self, format: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
+            self.0.fmt_as(format, f)
+        }
+    }
+
+    impl ExecutionPlan for PassthroughWrapper {
+        fn name(&self) -> &str {
+            "PassthroughWrapper"
+        }
+        fn properties(&self) -> &Arc<PlanProperties> {
+            self.0.properties()
+        }
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![&self.0]
+        }
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(Self(children[0].clone())))
+        }
+        fn execute(
+            &self,
+            partition: usize,
+            context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            self.0.execute(partition, context)
+        }
+        fn fetch(&self) -> Option<usize> {
+            self.0.fetch()
+        }
+    }
 
     #[test]
     fn sharing_requires_remote_and_both_dynamic_filter_pushdown_settings() -> Result<()> {
@@ -995,12 +1164,22 @@ mod tests {
     }
 
     #[test]
-    fn selects_tightest_topk_predicate_for_single_and_multi_column_orders() -> Result<()> {
+    fn extracts_null_and_compound_cutoffs_only_for_declared_sort_keys() -> Result<()> {
         let ctx = TaskContext::default();
         let k1: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k1", 0));
         let k2: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k2", 1));
-
-        // Single column DESC NULLS LAST: higher value is tighter; NULL is weakest.
+        let threshold =
+            |expr, keys: &[Arc<dyn PhysicalExpr>], options: &[SortOptions]| -> Result<_> {
+                let filter = PhysicalDynamicFilterNode {
+                    children: keys
+                        .iter()
+                        .map(|key| encode_physical_expr(key, &ctx))
+                        .collect::<Result<_>>()?,
+                    inner_expr: Some(Box::new(expr)),
+                    ..Default::default()
+                };
+                Ok(topk_threshold(&filter, options))
+            };
         let desc_nl = vec![SortOptions {
             descending: true,
             nulls_first: false,
@@ -1009,19 +1188,9 @@ mod tests {
             &datafusion::physical_expr::expressions::is_not_null(k1.clone())?,
             &ctx,
         )?;
-        let p_50 = encode_physical_expr(
-            &(Arc::new(BinaryExpr::new(k1.clone(), Operator::Gt, lit(50_i32)))
-                as Arc<dyn PhysicalExpr>),
-            &ctx,
-        )?;
-        let p_100 = encode_physical_expr(
-            &(Arc::new(BinaryExpr::new(k1.clone(), Operator::Gt, lit(100_i32)))
-                as Arc<dyn PhysicalExpr>),
-            &ctx,
-        )?;
         assert_eq!(
-            select_tightest_topk_predicate(&[&p_null, &p_50, &p_100], &desc_nl),
-            Some(&p_100)
+            threshold(p_null, std::slice::from_ref(&k1), &desc_nl)?.as_deref(),
+            Some([ScalarValue::Null].as_slice())
         );
 
         // Single column ASC NULLS FIRST: lit(false) (NULL threshold) beats any finite threshold.
@@ -1030,17 +1199,9 @@ mod tests {
             nulls_first: true,
         }];
         let p_false = encode_physical_expr(&lit(false), &ctx)?;
-        let p_nf_5 = encode_physical_expr(
-            &(Arc::new(BinaryExpr::new(
-                datafusion::physical_expr::expressions::is_null(k1.clone())?,
-                Operator::Or,
-                Arc::new(BinaryExpr::new(k1.clone(), Operator::Lt, lit(5_i32))),
-            )) as Arc<dyn PhysicalExpr>),
-            &ctx,
-        )?;
         assert_eq!(
-            select_tightest_topk_predicate(&[&p_nf_5, &p_false], &asc_nf),
-            Some(&p_false)
+            threshold(p_false, std::slice::from_ref(&k1), &asc_nf)?.as_deref(),
+            Some([ScalarValue::Null].as_slice())
         );
 
         // Multi-column: k1 DESC NULLS LAST, k2 ASC NULLS FIRST.
@@ -1068,13 +1229,12 @@ mod tests {
             let expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(f0, Operator::Or, f1));
             encode_physical_expr(&expr, &ctx)
         };
-        let p_100_5 = build_multi(100, 5)?;
         let p_100_1 = build_multi(100, 1)?;
-        let p_90_0 = build_multi(90, 0)?;
         assert_eq!(
-            select_tightest_topk_predicate(&[&p_90_0, &p_100_5, &p_100_1], &multi),
-            Some(&p_100_1)
+            threshold(p_100_1.clone(), &[k1.clone(), k2.clone()], &multi)?.as_deref(),
+            Some([ScalarValue::from(100), ScalarValue::from(1)].as_slice())
         );
+        assert!(threshold(p_100_1, &[k2, k1.clone()], &multi)?.is_none());
 
         // NaN or unrecognized predicates fall back to None (AND merge).
         let p_nan = encode_physical_expr(
@@ -1082,16 +1242,7 @@ mod tests {
                 as Arc<dyn PhysicalExpr>),
             &ctx,
         )?;
-        let p_1 = encode_physical_expr(
-            &(Arc::new(BinaryExpr::new(k1, Operator::Gt, lit(1.0_f64))) as Arc<dyn PhysicalExpr>),
-            &ctx,
-        )?;
-        assert_eq!(
-            select_tightest_topk_predicate(&[&p_1, &p_nan], &desc_nl),
-            None
-        );
-        assert!(is_literal_true(&encode_physical_expr(&lit(true), &ctx)?));
-        assert!(!is_literal_true(&p_false));
+        assert!(threshold(p_nan, &[k1], &desc_nl)?.is_none());
         Ok(())
     }
 

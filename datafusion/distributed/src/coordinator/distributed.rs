@@ -231,7 +231,8 @@ impl ExecutionPlan for DistributedExec {
             self.metrics_store.clone(),
             self.completed_dynamic_filter_store.clone(),
             &mut builder,
-        ));
+            base_plan.as_ref(),
+        )?);
         // Capture the guard before spawning so even an unpolled execution future cancels on drop.
         let guard = query_coordinator.spawner.end_query_guard();
         builder.spawn(async move {

@@ -1,7 +1,6 @@
 # Sharing Top-K bounds between tasks
 
-Set `distributed.sibling_topk_filter_pushdown` (or call
-`with_distributed_sibling_topk_filter_pushdown(true)`) to share dynamic bounds
+Set `distributed.sibling_topk_filter_pushdown` to share dynamic bounds
 between sibling tasks executing the same fetched sort. It is disabled by default
 and uses the existing distributed configuration propagation to workers.
 
@@ -18,8 +17,12 @@ Sharing also requires `distributed.remote_dynamic_filters`,
 `datafusion.optimizer.enable_dynamic_filter_pushdown`, and
 `datafusion.optimizer.enable_topk_dynamic_filter_pushdown`. These settings are
 enabled by default. A stage must execute more than one task and the sort must
-already have a dynamic filter consumed within its task. Additional bounds follow
-the plan's existing filter-routing hooks and are offered to data sources through
+already have a dynamic filter consumed within its task. Its candidates must feed
+a single fetched `SortPreservingMergeExec` with the same ordering and a limit
+no larger than the local fetch, directly or across a coalesce boundary.
+Plain concatenation and unrecognized plan shapes keep partition-local results.
+Additional bounds follow the plan's existing filter-routing hooks and are offered
+to data sources through
 `ExecutionPlan::handle_child_pushdown_result` (which forwards to
 `DataSource::try_pushdown_filters`). Unsupported paths keep their existing local
 filtering. Sharing does not insert filter operators or change plan topology.
