@@ -10,7 +10,7 @@ async fn main() -> Result<()> {
     let ctx = start_in_memory_cluster(2, DefaultSessionBuilder).await;
     ctx.sql("SET distributed.file_scan_config_bytes_per_partition = 1")
         .await?;
-    ctx.sql("SET distributed.enable_sibling_topk_filter_pushdown = true")
+    ctx.sql("SET distributed.sibling_topk_filter_pushdown = true")
         .await?;
     ctx.register_parquet("weather", "testdata/weather", ParquetReadOptions::default())
         .await?;

@@ -1,11 +1,13 @@
 use crate::dynamic_filtering::{
     DiscoveredDynamicFilter, apply_dynamic_filter_update, discover_dynamic_filter_consumers,
-    dynamic_filter_producer_schema,
+    dynamic_filter_producer_schema, fetched_sort_options, is_literal_true,
+    select_tightest_topk_predicate,
 };
 use crate::{
     ApplyDynamicFilter, CoordinatorToWorkerMsg, MaybeEncoded, NetworkBoundaryExt,
     ProducedDynamicFilter, TaskKey,
 };
+use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{HashMap, HashSet, Result, exec_err, internal_err};
@@ -78,6 +80,8 @@ pub(super) struct PlannedDynamicFilter {
     local_delivered: bool,
     /// Eligible producers receive updates through independent remote filter state.
     sibling_tasks: HashSet<TaskKey>,
+    /// Sort key options for fetched `SortExec` producers so compatible bounds collapse to one.
+    sort_options: Option<Vec<SortOptions>>,
 
     /// Populated upon task registration when a producer is found.
     ///
@@ -237,13 +241,17 @@ impl DynamicFilterRegistry {
                 .collect::<Result<_>>()?;
             if !produced_ids.is_empty() {
                 let schema = dynamic_filter_producer_schema(node.as_ref())?;
-                let sibling_topk = share_sibling_topk
-                    && node
-                        .downcast_ref::<SortExec>()
-                        .is_some_and(|sort| sort.fetch().is_some());
+                let sort_options = fetched_sort_options(node.as_ref());
+                let sibling_topk = share_sibling_topk && sort_options.is_some();
                 producers.extend(produced_ids.iter().map(|id| {
                     let share = sibling_topk && consumers.iter().any(|consumer| consumer.id == *id);
-                    (*id, merge_mode, Arc::clone(&schema), share)
+                    (
+                        *id,
+                        merge_mode,
+                        Arc::clone(&schema),
+                        sort_options.clone(),
+                        share,
+                    )
                 }));
             }
             Ok(TreeNodeRecursion::Continue)
@@ -251,7 +259,7 @@ impl DynamicFilterRegistry {
 
         let mut state = self.state.lock().expect("dynamic filter registry poisoned");
         let mut remote_producer_ids = vec![];
-        for (id, merge_mode, producer_schema, share) in producers {
+        for (id, merge_mode, producer_schema, sort_options, share) in producers {
             let filter = state.filters.entry(id).or_default();
             if let Some(existing) = &filter.producer_schema
                 && existing != &producer_schema
@@ -259,6 +267,9 @@ impl DynamicFilterRegistry {
                 return internal_err!("Dynamic filter {id} has conflicting producer schemas");
             }
             filter.producer_schema.get_or_insert(producer_schema);
+            if let Some(sort_options) = sort_options {
+                filter.sort_options.get_or_insert(sort_options);
+            }
             if share {
                 filter.sibling_tasks.insert(task_key);
             }
@@ -272,13 +283,17 @@ impl DynamicFilterRegistry {
                 Some(existing) => existing,
                 None => merge_mode,
             });
-            filter.producers.entry(task_key).or_insert(None);
             let has_remote_worker_consumer = filter
                 .consumer_tasks
                 .iter()
                 .any(|consumer| consumer.stage_id != task_key.stage_id);
             let needs_local_consumer_delivery = !is_head_stage && filter.local_consumer.is_some();
-            if share || has_remote_worker_consumer || needs_local_consumer_delivery {
+            let streams_remotely =
+                share || has_remote_worker_consumer || needs_local_consumer_delivery;
+            if is_head_stage || streams_remotely {
+                filter.producers.entry(task_key).or_insert(None);
+            }
+            if streams_remotely {
                 remote_producer_ids.push(id);
             }
         }
@@ -320,7 +335,7 @@ impl DynamicFilterRegistry {
         state.sealed_stages.insert(stage_id);
         let ids = state.filters.keys().copied().collect::<Vec<_>>();
         for id in ids {
-            if Self::merge(&mut state, id) {
+            if Self::merge(&mut state, id, None) {
                 self.dispatch(&mut state, id, task_ctx)?;
             }
         }
@@ -385,7 +400,7 @@ impl DynamicFilterRegistry {
             proto: *dynamic_filter,
             decoded,
         });
-        if Self::merge(&mut state, report.expression_id) {
+        if Self::merge(&mut state, report.expression_id, Some(task_key)) {
             self.dispatch(&mut state, report.expression_id, task_ctx)?;
         }
         Ok(())
@@ -393,7 +408,7 @@ impl DynamicFilterRegistry {
 
     /// Merges partial dynamic filters together for the provided dynamic filter
     /// id only if there are enough updates present.
-    fn merge(state: &mut DynamicFilterRegistryState, id: u64) -> bool {
+    fn merge(state: &mut DynamicFilterRegistryState, id: u64, updated_by: Option<TaskKey>) -> bool {
         let Some(filter) = state.filters.get_mut(&id) else {
             return false;
         };
@@ -457,14 +472,26 @@ impl DynamicFilterRegistry {
                 let Some((_, template)) = reports.first() else {
                     return false;
                 };
-                let inner_expr = merge_predicates(
-                    reports
-                        .iter()
-                        .filter_map(|(_, report)| report.proto.inner_expr.as_deref().cloned())
-                        .collect(),
-                    "And",
-                )
-                .map(Box::new);
+                let all_predicates: Vec<&PhysicalExprNode> = reports
+                    .iter()
+                    .filter_map(|(_, report)| report.proto.inner_expr.as_deref())
+                    .collect();
+                let non_trivial: Vec<&PhysicalExprNode> = all_predicates
+                    .iter()
+                    .copied()
+                    .filter(|expr| !is_literal_true(expr))
+                    .collect();
+                let inner_expr = if non_trivial.is_empty() {
+                    all_predicates.first().copied().cloned().map(Box::new)
+                } else if let Some(sort_options) = filter.sort_options.as_deref()
+                    && let Some(tightest) =
+                        select_tightest_topk_predicate(&non_trivial, sort_options)
+                {
+                    Some(Box::new(tightest.clone()))
+                } else {
+                    merge_predicates(non_trivial.into_iter().cloned().collect(), "And")
+                        .map(Box::new)
+                };
                 let decoded = match reports.as_slice() {
                     [(task, report)]
                         if filter.producers.len() == 1
@@ -501,9 +528,11 @@ impl DynamicFilterRegistry {
         });
         filter.merged = Some(merged);
         filter.local_delivered = false;
+        let preserve_sender =
+            updated_by.filter(|task| !is_complete && filter.sibling_tasks.contains(task));
         state
             .delivered
-            .retain(|(expression_id, _)| *expression_id != id);
+            .retain(|(expression_id, task)| *expression_id != id || preserve_sender == Some(*task));
         true
     }
 
@@ -522,6 +551,9 @@ impl DynamicFilterRegistry {
             return Ok(());
         };
         let Some(expression) = &filter.merged_expression else {
+            return Ok(());
+        };
+        let Some(merged) = &filter.merged else {
             return Ok(());
         };
         let Some(producer_schema) = &filter.producer_schema else {
@@ -545,10 +577,18 @@ impl DynamicFilterRegistry {
         }
         for &task_key in &filter.consumer_tasks {
             // Ordinary task-local consumers are already updated directly by their producer.
-            // Eligible Top-K producers instead receive into separate remote state; their
-            // own older cutoff in the merged bound is redundant with the live local bound.
-            if (filter.producers.contains_key(&task_key)
-                && !filter.sibling_tasks.contains(&task_key))
+            // Eligible Top-K producers receive into separate remote state, skipping updates
+            // that are identical to their own latest report until completion.
+            let is_sibling = filter.sibling_tasks.contains(&task_key);
+            let redundant_with_own_report = !merged.is_complete
+                && is_sibling
+                && filter
+                    .producers
+                    .get(&task_key)
+                    .and_then(|report| report.as_ref())
+                    .is_some_and(|report| report.proto.inner_expr == merged.inner_expr);
+            if (filter.producers.contains_key(&task_key) && !is_sibling)
+                || redundant_with_own_report
                 || state.delivered.contains(&(id, task_key))
             {
                 continue;
@@ -792,25 +832,117 @@ mod tests {
         let (sender, mut ineligible_updates) = unbounded_channel();
         registry.register_sender(ineligible, sender, &TaskContext::default())?;
 
+        // Incomplete self-updates are not echoed back to the sole reporting sibling.
         registry.record_dynamic_filter_update(
             eligible,
             report(id, false, false)?,
             &TaskContext::default(),
         )?;
         assert!(ineligible_updates.try_recv().is_err());
-        assert_eq!(
-            receive(&mut eligible_updates)?.inner_expr,
-            report_predicate(false)?
-        );
+        assert!(eligible_updates.try_recv().is_err());
+
+        // Ineligible task never streamed, so eligible completion still completes the filter.
         registry.record_dynamic_filter_update(
-            ineligible,
-            report(id, true, true)?,
+            eligible,
+            report(id, false, true)?,
             &TaskContext::default(),
         )?;
 
         let update = receive(&mut eligible_updates)?;
-        assert!(!update.is_complete);
+        assert!(update.is_complete);
         assert!(ineligible_updates.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sibling_topk_keeps_tightest_bound_skips_self_echo_and_strips_literal_true() -> Result<()> {
+        let registry =
+            DynamicFilterRegistry::new(&ExecutionPlanMetricsSet::new(), CancellationToken::new());
+        let ctx = TaskContext::default();
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int32, true)]));
+        let key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("key", 0));
+        let input = Arc::new(EmptyExec::new(schema));
+        let order = LexOrdering::new(vec![PhysicalSortExpr::new(
+            key.clone(),
+            SortOptions {
+                descending: true,
+                nulls_first: false,
+            },
+        )])
+        .unwrap();
+        let sort = Arc::new(SortExec::new(order, input.clone()).with_fetch(Some(1)));
+        let dynamic = sort.dynamic_expressions_produced().pop().unwrap();
+        let id = dynamic.expression_id().unwrap();
+        let input = Arc::new(FilterExec::try_new(dynamic, input)?);
+        let plan = sort.replace_children(
+            vec![input],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
+        let query_id = Uuid::new_v4();
+        let task0 = TaskKey {
+            query_id,
+            stage_id: 1,
+            task_number: 0,
+        };
+        let task1 = TaskKey {
+            task_number: 1,
+            ..task0
+        };
+        assert_eq!(registry.register_task(&plan, task0, true)?, vec![id]);
+        assert_eq!(registry.register_task(&plan, task1, true)?, vec![id]);
+        registry.seal_stage(1, &ctx)?;
+        let (tx0, mut rx0) = unbounded_channel();
+        let (tx1, mut rx1) = unbounded_channel();
+        registry.register_sender(task0, tx0, &ctx)?;
+        registry.register_sender(task1, tx1, &ctx)?;
+
+        let gt = |val: i32| -> Result<Arc<dyn PhysicalExpr>> {
+            Ok(Arc::new(
+                datafusion::physical_expr::expressions::BinaryExpr::new(
+                    key.clone(),
+                    datafusion::logical_expr::Operator::Gt,
+                    lit(val),
+                ),
+            ))
+        };
+        let report_expr =
+            |expr: Arc<dyn PhysicalExpr>, complete: bool| -> Result<ProducedDynamicFilter> {
+                let df = Arc::new(DynamicFilterPhysicalExpr::new(vec![key.clone()], expr));
+                if complete {
+                    df.mark_complete();
+                }
+                let mut proto = encode_physical_expr(&(df as Arc<dyn PhysicalExpr>), &ctx)?;
+                proto.expr_id = Some(id);
+                Ok(ProducedDynamicFilter {
+                    expression_id: id,
+                    expression: MaybeEncoded::Encoded(proto.encode_to_vec()),
+                })
+            };
+
+        // Task 0 reports key > 100: only Task 1 receives it (no self-echo to Task 0).
+        registry.record_dynamic_filter_update(task0, report_expr(gt(100)?, false)?, &ctx)?;
+        assert!(rx0.try_recv().is_err());
+        let expected_100 = Some(Box::new(encode_physical_expr(&gt(100)?, &ctx)?));
+        assert_eq!(receive(&mut rx1)?.inner_expr, expected_100);
+
+        // Task 1 reports weaker key > 50: tightest bound stays key > 100 -> zero broadcasts.
+        registry.record_dynamic_filter_update(task1, report_expr(gt(50)?, false)?, &ctx)?;
+        assert!(rx0.try_recv().is_err());
+        assert!(rx1.try_recv().is_err());
+
+        // Task 1 completes with lit(true): stripped from AND -> zero broadcasts while Task 0 runs.
+        registry.record_dynamic_filter_update(task1, report_expr(lit(true), true)?, &ctx)?;
+        assert!(rx0.try_recv().is_err());
+        assert!(rx1.try_recv().is_err());
+
+        // Task 0 completes with key > 200: both tasks receive completion with single tightest bound.
+        registry.record_dynamic_filter_update(task0, report_expr(gt(200)?, true)?, &ctx)?;
+        let expected_200 = Some(Box::new(encode_physical_expr(&gt(200)?, &ctx)?));
+        let final0 = receive(&mut rx0)?;
+        let final1 = receive(&mut rx1)?;
+        assert!(final0.is_complete && final1.is_complete);
+        assert_eq!(final0.inner_expr, expected_200);
+        assert_eq!(final1.inner_expr, expected_200);
         Ok(())
     }
 
@@ -841,13 +973,6 @@ mod tests {
             expression_id: id,
             expression: MaybeEncoded::Encoded(proto.encode_to_vec()),
         })
-    }
-
-    fn report_predicate(value: bool) -> Result<Option<Box<PhysicalExprNode>>> {
-        Ok(Some(Box::new(encode_physical_expr(
-            &lit(value),
-            &TaskContext::default(),
-        )?)))
     }
 
     fn receive(

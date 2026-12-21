@@ -25,11 +25,13 @@ mod tests {
     use datafusion::physical_plan::{DisplayFormatType, ExecutionPlan, collect};
     use datafusion::prelude::{ParquetReadOptions, SessionContext};
     use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
+    use datafusion_distributed::test_utils::localhost::start_localhost_context;
     use datafusion_distributed::{
         DefaultSessionBuilder, DistributedExec, DistributedExt, DistributedMetricsFormat,
         DistributedTaskContext, MappedWorkerSessionBuilderExt, TaskFinishedEvent,
         TaskFinishedEventResponse, TaskFinishedHandler, WorkerPlanRewriteEvent,
-        WorkerPlanRewriteEventResponse, rewrite_distributed_plan_with_metrics,
+        WorkerPlanRewriteEventResponse, rewrite_distributed_plan_with_dynamic_filters,
+        rewrite_distributed_plan_with_metrics,
     };
     use delegate::delegate;
     use futures::{TryStreamExt, stream};
@@ -64,7 +66,7 @@ mod tests {
         let ctx = start_in_memory_cluster(2, workers).await;
         ctx.sql("SET distributed.file_scan_config_bytes_per_partition = 1")
             .await?;
-        ctx.sql("SET distributed.enable_sibling_topk_filter_pushdown = true")
+        ctx.sql("SET distributed.sibling_topk_filter_pushdown = true")
             .await?;
         ctx.state_ref()
             .write()
@@ -204,7 +206,7 @@ mod tests {
             .with_distributed_broadcast_joins(false)?;
         ctx.sql("SET distributed.file_scan_config_bytes_per_partition = 1")
             .await?;
-        ctx.sql("SET distributed.enable_sibling_topk_filter_pushdown = true")
+        ctx.sql("SET distributed.sibling_topk_filter_pushdown = true")
             .await?;
         {
             let state = ctx.state_ref();
@@ -254,7 +256,7 @@ mod tests {
         let ctx = start_in_memory_cluster(2, workers).await;
         ctx.sql("SET distributed.file_scan_config_bytes_per_partition = 1")
             .await?;
-        ctx.sql("SET distributed.enable_sibling_topk_filter_pushdown = true")
+        ctx.sql("SET distributed.sibling_topk_filter_pushdown = true")
             .await?;
         ctx.state_ref()
             .write()
@@ -301,7 +303,7 @@ mod tests {
         let ctx = start_in_memory_cluster(2, workers).await;
         ctx.sql("SET distributed.file_scan_config_bytes_per_partition = 1")
             .await?;
-        ctx.sql("SET distributed.enable_sibling_topk_filter_pushdown = true")
+        ctx.sql("SET distributed.sibling_topk_filter_pushdown = true")
             .await?;
         ctx.state_ref()
             .write()
@@ -328,10 +330,141 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn single_task_stage_skips_sibling_filter_attachment() -> Result<()> {
+        let observations = ScanObservations::default();
+        let workers = DefaultSessionBuilder.map({
+            let observations = observations.clone();
+            move |builder| {
+                Ok(builder
+                    .with_distributed_task_finished_handler(observations.recorder())
+                    .build())
+            }
+        });
+        let ctx = start_in_memory_cluster(2, workers)
+            .await
+            .with_distributed_sibling_topk_filter_pushdown(true)?;
+        ctx.state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .execution
+            .target_partitions = 2;
+        let small = TopKFixture::register_named(&ctx, "small_topk", 32).await?;
+        let big = TopKFixture::register_named(&ctx, "big_topk", 1024).await?;
+        let small_bytes = std::fs::metadata(small.0.join("left.parquet"))?.len()
+            + std::fs::metadata(small.0.join("right.parquet"))?.len();
+        ctx.sql(&format!(
+            "SET distributed.file_scan_config_bytes_per_partition = {}",
+            small_bytes + 1
+        ))
+        .await?;
+        let sql = "SELECT a.key, COUNT(*) AS cnt FROM (
+                SELECT rank_key AS key FROM small_topk ORDER BY key DESC NULLS LAST LIMIT 10
+            ) a JOIN big_topk b ON a.key = b.rank_key
+            GROUP BY a.key ORDER BY a.key DESC NULLS LAST";
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        assert!(plan.is::<DistributedExec>());
+        let actual = collect(plan, ctx.task_ctx()).await?;
+        let local_ctx = SessionContext::new();
+        local_ctx
+            .register_parquet(
+                "small_topk",
+                small.0.to_str().unwrap(),
+                ParquetReadOptions::default(),
+            )
+            .await?;
+        local_ctx
+            .register_parquet(
+                "big_topk",
+                big.0.to_str().unwrap(),
+                ParquetReadOptions::default(),
+            )
+            .await?;
+        let expected =
+            pretty_format_batches(&local_ctx.sql(sql).await?.collect().await?)?.to_string();
+        assert_eq!(pretty_format_batches(&actual)?.to_string(), expected);
+        // Two tasks scan `big_topk` and one task scans `small_topk` (single-task Top-K stage).
+        let scans = observations.wait_for(3).await?;
+        let small_dir = small.0.file_name().unwrap().to_str().unwrap();
+        let topk_scans: Vec<_> = scans
+            .iter()
+            .filter(|scan| scan.files.iter().any(|file| file.path.contains(small_dir)))
+            .collect();
+        assert_eq!(topk_scans.len(), 1);
+        assert_eq!(
+            topk_scans[0].local.len(),
+            1,
+            "local Top-K dynamic filter remains intact"
+        );
+        assert!(
+            topk_scans[0].remote.is_empty(),
+            "single-task Top-K stage must not attach a sibling receiver"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sibling_topk_prunes_over_grpc_and_rewrites_display_dynamic_filters() -> Result<()> {
+        let observations = ScanObservations::default();
+        let workers = DefaultSessionBuilder.map({
+            let observations = observations.clone();
+            move |builder| {
+                Ok(builder
+                    .with_distributed_worker_plan_rewrite_handler(gate_second_task_scan)
+                    .with_distributed_task_finished_handler(observations.recorder())
+                    .build())
+            }
+        });
+        let (ctx, _guard, _) = start_localhost_context(2, workers).await;
+        let ctx = ctx.with_distributed_sibling_topk_filter_pushdown(true)?;
+        ctx.sql("SET distributed.file_scan_config_bytes_per_partition = 1")
+            .await?;
+        ctx.state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .execution
+            .target_partitions = 2;
+        let fixture = TopKFixture::register(&ctx, 512).await?;
+
+        let plan = ctx.sql(TOPK).await?.create_physical_plan().await?;
+        assert!(plan.is::<DistributedExec>());
+        let actual = timeout(
+            Duration::from_secs(30),
+            collect(Arc::clone(&plan), ctx.task_ctx()),
+        )
+        .await
+        .map_err(|error| internal_datafusion_err!("gRPC Top-K query did not finish: {error}"))??;
+        assert_eq!(
+            pretty_format_batches(&actual)?.to_string(),
+            fixture.local_query(TOPK).await?
+        );
+        let rewritten =
+            rewrite_distributed_plan_with_dynamic_filters(plan, &ctx.task_ctx()).await?;
+        assert!(rewritten.is::<DistributedExec>());
+
+        let scans = observations.wait_for(2).await?;
+        let low = scans.iter().find(|scan| scan.task == 1).unwrap();
+        assert_eq!(low.remote.len(), 1);
+        assert!(!low.remote[0].initial);
+        assert_eq!(low.output_rows, 0);
+        assert!(low.pruned_row_groups > 0);
+        Ok(())
+    }
+
     struct TopKFixture(PathBuf);
 
     impl TopKFixture {
         async fn register(ctx: &SessionContext, rows_per_file: i64) -> Result<Self> {
+            Self::register_named(ctx, "topk_data", rows_per_file).await
+        }
+
+        async fn register_named(
+            ctx: &SessionContext,
+            table_name: &str,
+            rows_per_file: i64,
+        ) -> Result<Self> {
             let directory =
                 std::env::temp_dir().join(format!("sibling_topk_{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&directory)?;
@@ -373,7 +506,7 @@ mod tests {
                 std::fs::metadata(fixture.0.join("right.parquet"))?.len()
             );
             ctx.register_parquet(
-                "topk_data",
+                table_name,
                 fixture.0.to_str().unwrap(),
                 ParquetReadOptions::default(),
             )

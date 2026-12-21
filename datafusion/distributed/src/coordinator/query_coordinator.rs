@@ -281,7 +281,7 @@ impl<'a> StageCoordinator<'a> {
                 self.dynamic_filter_registry.register_task(
                     &task_specialized_plan,
                     task_key,
-                    sibling_topk_enabled(session_config)?,
+                    self.task_count > 1 && sibling_topk_enabled(session_config)?,
                 )?
             } else {
                 vec![]
