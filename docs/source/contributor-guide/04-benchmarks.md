@@ -25,7 +25,7 @@ there are no performance regressions.
 First, a TPCH dataset must be generated:
 
 ```bash
-DATASET=$(cargo run -p datafusion-distributed-benchmarks --release -- prepare-tpch --scale-factor 10)
+DATASET=$(cargo run -p datafusion-datasets --release -- tpch --scale-factor 10)
 ```
 
 This might take a while. It prints the dataset's path under `testdata/`, which records every

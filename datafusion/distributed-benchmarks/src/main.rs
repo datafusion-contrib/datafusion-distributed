@@ -1,7 +1,6 @@
 //! DataFusion Distributed benchmark runner
 
 use datafusion::error::Result;
-use datafusion_datasets::{prepare_clickbench, prepare_tpcds, prepare_tpch};
 use datafusion_distributed_benchmarks::{
     backend::ParquetBenchmarkBackend, compare, dial9_telemetry, run,
 };
@@ -28,9 +27,6 @@ enum Options {
         #[structopt(long)]
         dataset: Option<String>,
     },
-    PrepareTpch(prepare_tpch::PrepareTpchOpt),
-    PrepareTpcds(prepare_tpcds::PrepareTpcdsOpt),
-    PrepareClickbench(prepare_clickbench::PrepareClickBenchOpt),
 }
 
 // Main benchmark runner entrypoint
@@ -53,9 +49,6 @@ pub async fn main() -> Result<()> {
         Options::Compare { states, dataset } => {
             compare::run(compare::parse_comparison_args(states, dataset)?)?
         }
-        Options::PrepareTpch(opt) => opt.run().await?,
-        Options::PrepareTpcds(opt) => opt.run().await?,
-        Options::PrepareClickbench(opt) => opt.run().await?,
     };
     Ok(())
 }

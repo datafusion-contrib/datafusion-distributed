@@ -3,13 +3,13 @@ use crate::{common, output::DatasetOutput};
 use arrow::array::Array;
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, Schema};
-use datafusion::common::{DataFusionError, exec_datafusion_err};
+use datafusion::common::{DataFusionError, Result, exec_datafusion_err, exec_err};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::arrow_writer::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 
 const URL: &str =
@@ -45,10 +45,7 @@ pub fn get_query(id: &str) -> Result<String, DataFusionError> {
 }
 
 /// Downloads one source ClickBench partition.
-async fn download_benchmark(
-    dest_path: PathBuf,
-    i: usize,
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn download_benchmark(dest_path: &Path, i: usize) -> Result<()> {
     if dest_path.exists() {
         return Ok(());
     }
@@ -59,11 +56,18 @@ async fn download_benchmark(
     }
 
     // Download the file
-    let response = reqwest::get(URL.replace("{}", &i.to_string())).await?;
-    let bytes = response.error_for_status()?.bytes().await?;
+    let response = reqwest::get(URL.replace("{}", &i.to_string()))
+        .await
+        .map_err(|e| exec_datafusion_err!("Failed to download ClickBench partition {i}: {e}"))?;
+    let bytes = response
+        .error_for_status()
+        .map_err(|e| exec_datafusion_err!("Failed to download ClickBench partition {i}: {e}"))?
+        .bytes()
+        .await
+        .map_err(|e| exec_datafusion_err!("Failed to read ClickBench partition {i}: {e}"))?;
 
     // Write to file
-    let mut file = fs::File::create(&dest_path)?;
+    let mut file = fs::File::create(dest_path)?;
     file.write_all(&bytes)?;
 
     Ok(())
@@ -74,7 +78,7 @@ async fn download_benchmark(
 /// literals like `'2013-07-01'` work correctly at planning time.
 ///
 /// The function is idempotent: files whose `EventDate` column is already `Date32` are skipped.
-async fn fix_event_dates(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+fn fix_event_dates(path: &Path) -> Result<()> {
     let hits_dir = path.join("hits");
 
     for entry in fs::read_dir(&hits_dir)? {
@@ -152,13 +156,10 @@ async fn fix_event_dates(path: PathBuf) -> Result<(), Box<dyn std::error::Error>
 
 /// Prepares and uploads one source partition at a time, bounding temporary disk usage, unless
 /// the output already holds the complete dataset.
-pub async fn generate_data(spec: &ClickBenchSpec) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn generate_data(spec: &ClickBenchSpec) -> Result<()> {
     let range = spec.partition_start..spec.partition_end;
     if range.is_empty() || range.end > 100 {
-        return Err(exec_datafusion_err!(
-            "ClickBench requires a non-empty partition range within 0..100"
-        )
-        .into());
+        return exec_err!("ClickBench requires a non-empty partition range within 0..100");
     }
     let output = DatasetOutput::new(&spec.dataset()).await?;
     eprintln!("Preparing {}", output.location());
@@ -169,14 +170,13 @@ pub async fn generate_data(spec: &ClickBenchSpec) -> Result<(), Box<dyn std::err
     for part in range {
         let relative = format!("hits/{part}.parquet");
         let staging = tempfile::tempdir()?;
+        let staged_file = staging.path().join(&relative);
         progress.set_message(format!("{relative}: downloading"));
-        download_benchmark(staging.path().join(&relative), part).await?;
+        download_benchmark(&staged_file, part).await?;
         progress.set_message(format!("{relative}: fixing EventDate"));
-        fix_event_dates(staging.path().to_path_buf()).await?;
+        fix_event_dates(staging.path())?;
         progress.set_message(format!("{relative}: uploading"));
-        output
-            .copy_file(&relative, &staging.path().join(&relative))
-            .await?;
+        output.copy_file(&relative, &staged_file).await?;
         progress.inc(1);
     }
     progress.finish_with_message("done");

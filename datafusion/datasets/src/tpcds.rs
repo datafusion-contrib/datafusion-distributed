@@ -4,7 +4,7 @@ use crate::{common, output::DatasetOutput};
 use arrow::datatypes::{Field, Schema};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
-use datafusion::common::exec_datafusion_err;
+use datafusion::common::{Result, exec_datafusion_err, exec_err};
 use datafusion::error::DataFusionError;
 use indicatif::{HumanCount, ProgressBar};
 use std::sync::Arc;
@@ -94,9 +94,9 @@ async fn generate_table<A>(
     output: &DatasetOutput,
     spec: &TpcdsSpec,
     progress: &ProgressBar,
-) -> Result<(), Box<dyn std::error::Error>>
+) -> Result<()>
 where
-    A: Iterator<Item = Result<RecordBatch, ArrowError>>,
+    A: Iterator<Item = std::result::Result<RecordBatch, ArrowError>>,
 {
     let mut writer = TableWriter::new(output, &spec.layout, table_name, table_columns(table_name));
     let mut rows = 0;
@@ -152,9 +152,9 @@ fn canonical_column_name<'a>(table_name: &str, column_name: &'a str) -> &'a str 
 
 /// Streams generated TPC-DS Parquet files directly to the destination, unless it already holds
 /// the complete dataset.
-pub async fn generate_data(spec: &TpcdsSpec) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn generate_data(spec: &TpcdsSpec) -> Result<()> {
     if !spec.scale_factor.is_finite() || spec.scale_factor <= 0.0 {
-        return Err(exec_datafusion_err!("scale factor must be positive").into());
+        return exec_err!("scale factor must be positive");
     }
     let output = &DatasetOutput::new(&spec.dataset()).await?;
     eprintln!("Generating {}", output.location());
@@ -163,7 +163,8 @@ pub async fn generate_data(spec: &TpcdsSpec) -> Result<(), Box<dyn std::error::E
     }
     let session = SessionBuilder::new()
         .with_scale_factor(spec.scale_factor)
-        .build()?;
+        .build()
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
 
     // One step per generated table below.
     let progress = dataset_progress(24, "tables")?;

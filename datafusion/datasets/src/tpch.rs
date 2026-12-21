@@ -1,7 +1,7 @@
 use crate::parquet_layout::{ParquetLayout, TableColumns, TableWriter};
 use crate::progress::dataset_progress;
 use crate::{common, output::DatasetOutput};
-use datafusion::common::{DataFusionError, exec_datafusion_err};
+use datafusion::common::{DataFusionError, Result, exec_err};
 use indicatif::HumanCount;
 use tpchgen::generators::{
     CustomerGenerator, LineItemGenerator, NationGenerator, OrderGenerator, PartGenerator,
@@ -73,10 +73,10 @@ pub fn get_query(id: &str) -> Result<String, DataFusionError> {
 
 /// Streams TPC-H Parquet files to a local directory or S3 prefix, unless it already holds the
 /// complete dataset.
-pub async fn generate_data(spec: &TpchSpec) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn generate_data(spec: &TpchSpec) -> Result<()> {
     let sf = spec.scale_factor;
     if !sf.is_finite() || sf <= 0.0 {
-        return Err(exec_datafusion_err!("scale factor must be positive").into());
+        return exec_err!("scale factor must be positive");
     }
     let output = &DatasetOutput::new(&spec.dataset()).await?;
     eprintln!("Generating {}", output.location());

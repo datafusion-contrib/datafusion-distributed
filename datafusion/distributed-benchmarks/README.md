@@ -2,29 +2,28 @@
 
 ### Generating Benchmarking data
 
-The `dfbench prepare-*` commands generate datasets under `--root` (by default
-the repository's
-`testdata/`), in a directory whose path records every parameter the dataset was
-generated with, in a fixed order:
+The `datafusion-datasets` CLI generates datasets under `--root` (by default the
+repository's `testdata/`), in a directory whose path records every parameter the
+dataset was generated with, in a fixed order:
 
 ```
 testdata/tpch_parquet/scale_factor=1/max_file_size=134217728/dictionary=pages/sorted=false/
 ```
 
 `run --dataset` and `compare` take the dataset's directory, absolute or relative
-to the current directory, such as the absolute path that each `prepare-*` command
+to the current directory, such as the absolute path that `datafusion-datasets`
 prints when it finishes. That path is the only output on stdout (progress goes to
 stderr), so it can be captured:
 
 ```shell
 # TPC-H (default: --scale-factor 1)
-DATASET=$(cargo run -p datafusion-distributed-benchmarks --release -- prepare-tpch)
+DATASET=$(cargo run -p datafusion-datasets --release -- tpch)
 
 # TPC-DS (default: --scale-factor 1)
-cargo run -p datafusion-distributed-benchmarks --release -- prepare-tpcds
+cargo run -p datafusion-datasets --release -- tpcds
 
 # ClickBench (defaults: --partition-start 0 --partition-end 100)
-cargo run -p datafusion-distributed-benchmarks --release -- prepare-clickbench
+cargo run -p datafusion-datasets --release -- clickbench
 ```
 
 Each table is generated as one ordered stream, split into `<table>/1.parquet`,
@@ -33,31 +32,32 @@ determines how many files a table has and every file covers a contiguous range
 of the generation order. TPC-H and TPC-DS accept the same Parquet layout
 options:
 
-| Option            | Path key        | Default               | Meaning                                                                                                                                      |
-|-------------------|-----------------|-----------------------|----------------------------------------------------------------------------------------------------------------------------------------------|
-| `--scale-factor`  | `scale_factor`  | `1`                   | Scale factor. Use a small value such as `0.01` for a cheap smoke generation                                                                  |
-| `--max-file-size` | `max_file_size` | `134217728` (128 MiB) | Approximate maximum bytes per file; a file can exceed it by up to one batch                                                                  |
-| `--dictionary`    | `dictionary`    | `pages`               | `none` disables Parquet dictionary pages, `pages` keeps them, `arrow` also stores low-cardinality string columns as Arrow `Dictionary` types |
-| `--sorted`        | `sorted`        | `false`               | Write Parquet `sorting_columns` metadata for the columns the generator already emits in order                                                |
+| Option                         | Path key        | Default               | Meaning                                                                                                                                      |
+|--------------------------------|-----------------|-----------------------|----------------------------------------------------------------------------------------------------------------------------------------------|
+| `-s`, `--scale-factor`, `--sf` | `scale_factor`  | `1`                   | Scale factor. Use a small value such as `0.01` for a cheap smoke generation                                                                  |
+| `--max-file-size`              | `max_file_size` | `134217728` (128 MiB) | Approximate maximum bytes per file; a file can exceed it by up to one batch                                                                  |
+| `--dictionary`                 | `dictionary`    | `pages`               | `none` disables Parquet dictionary pages, `pages` keeps them, `arrow` also stores low-cardinality string columns as Arrow `Dictionary` types |
+| `--sorted`                     | `sorted`        | `false`               | Write Parquet `sorting_columns` metadata for the columns the generator already emits in order                                                |
 
 With `--sorted`, the sort keys declared for each table are listed in
 `table_columns` in
-`../datasets/src/tpch.rs` and `tpcds.rs`.
+`../datasets/src/tpch.rs` and `tpcds.rs`. See
+[`../datasets/README.md`](../datasets/README.md) for full CLI details.
 
-`_SUCCESS` is written once every table is complete, and rerunning a `prepare-*`
-command for a complete dataset does nothing. Any other non-empty destination,
-such as one left by an interrupted run, is rejected: remove it and generate
-again.
+`_SUCCESS` is written once every table is complete, and rerunning a dataset
+generation command for a complete dataset does nothing. Any other non-empty
+destination, such as one left by an interrupted run, is rejected: remove it and
+generate again.
 
 ### Writing datasets to S3
 
-Pass `--root` to a `prepare-*` command to create the dataset path under another
+Pass `--root` to `datafusion-datasets` to create the dataset path under another
 local directory or an S3 prefix:
 
 ```shell
-cargo run -p datafusion-distributed-benchmarks --release -- prepare-tpch --root s3://my-bucket
-cargo run -p datafusion-distributed-benchmarks --release -- prepare-tpcds --root s3://my-bucket
-cargo run -p datafusion-distributed-benchmarks --release -- prepare-clickbench --partition-end 1 \
+cargo run -p datafusion-datasets --release -- tpch --root s3://my-bucket
+cargo run -p datafusion-datasets --release -- tpcds --root s3://my-bucket
+cargo run -p datafusion-datasets --release -- clickbench --partition-end 1 \
   --root s3://my-bucket
 ```
 
@@ -97,7 +97,7 @@ After generating the data with the command above, the benchmarks can be run with
 the dataset path it printed:
 
 ```shell
-DATASET=$(cargo run -p datafusion-distributed-benchmarks --release -- prepare-tpch)
+DATASET=$(cargo run -p datafusion-datasets --release -- tpch)
 cargo run -p datafusion-distributed-benchmarks --release -- run --dataset $DATASET
 ```
 
@@ -148,7 +148,7 @@ crate used by the root integration tests does not depend on Iceberg. Prepare the
 Parquet input, then convert it:
 
 ```shell
-DATASET=$(cargo run -p datafusion-distributed-benchmarks --release -- prepare-tpch)
+DATASET=$(cargo run -p datafusion-datasets --release -- tpch)
 ICEBERG=$(cargo run -p datafusion-distributed-iceberg-benchmarks --release -- prepare \
   --input $DATASET)
 
@@ -169,7 +169,7 @@ testdata/tpch_iceberg/scale_factor=1/.../sorted=false/target_file_size=109951162
 It streams one source file at a time into unpartitioned, append-only Iceberg
 tables. Source file boundaries are preserved unless `--target-file-size`
 requests rolling. As with
-`prepare-*`, `_SUCCESS` is written last, converting into a complete dataset does
+`datafusion-datasets`, `_SUCCESS` is written last, converting into a complete dataset does
 nothing, and any other non-empty destination is rejected. An existing Iceberg
 copy is therefore not updated when the Parquet source is regenerated: remove it
 and convert again. When choosing `--output`, keep the
