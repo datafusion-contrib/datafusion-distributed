@@ -41,7 +41,7 @@ use std::sync::Arc;
 ///
 /// 2. **Boundary injection.** [inject_network_boundaries] walks the plan, computes a task count
 ///    for each node, and inserts `NetworkShuffleExec` / `NetworkBroadcastExec` /
-///    `NetworkCoalesceExec` above the nodes that delimit a stage (hash `RepartitionExec`s,
+///    `NetworkCoalesceExec` above the nodes that delimit a stage (hash/range `RepartitionExec`s,
 ///    build-side `BroadcastExec`s, and any node sitting under a `CoalescePartitionsExec` /
 ///    `SortPreservingMergeExec`).
 ///
