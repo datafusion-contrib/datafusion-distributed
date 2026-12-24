@@ -9,7 +9,7 @@ use futures::TryStreamExt;
 use iceberg::scan::{FileScanTask, FileScanTaskColumnStats, TableScan};
 use iceberg::spec::{Datum, PrimitiveLiteral};
 
-use crate::common::df_err;
+use crate::common::{df_err, scan_config::estimated_output_bytes};
 
 /// File work retained by a query after manifest planning and before execution.
 /// Shared by task-local sources so their descriptors and reservation have one owner.
@@ -26,9 +26,6 @@ impl PlannedFiles {
 
     /// Summarize selected file work; predicates and deletes can reduce output rows.
     pub(crate) fn statistics(&self, schema: &SchemaRef, may_filter_rows: bool) -> Statistics {
-        let bytes = self.tasks.iter().fold(0usize, |bytes, task| {
-            bytes.saturating_add(task.length() as usize)
-        });
         let rows = self.tasks.iter().try_fold(0usize, |rows, task| {
             rows.checked_add(usize::try_from(task.record_count()?).ok()?)
         });
@@ -39,11 +36,7 @@ impl PlannedFiles {
             Some(rows) => Precision::Inexact(rows),
             None => Precision::Absent,
         };
-        statistics.total_byte_size = if may_filter_rows {
-            Precision::Inexact(bytes)
-        } else {
-            Precision::Exact(bytes)
-        };
+        statistics.total_byte_size = estimated_output_bytes(schema, statistics.num_rows);
         statistics
     }
 
