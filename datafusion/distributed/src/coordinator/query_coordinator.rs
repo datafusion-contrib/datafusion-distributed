@@ -59,8 +59,8 @@ const WORK_UNIT_FEED_CHUNK_SIZE: usize = 256;
 /// [StageCoordinator] scoped to each individual stage.
 pub(super) struct QueryCoordinator {
     task_ctx: Arc<TaskContext>,
-    metrics: ExecutionPlanMetricsSet,
-    coordinator_to_worker_metrics: CoordinatorToWorkerMetrics,
+    pub(super) metrics: ExecutionPlanMetricsSet,
+    pub(super) coordinator_to_worker_metrics: CoordinatorToWorkerMetrics,
     metrics_store: Option<Arc<Store<TaskMetrics>>>,
     completed_dynamic_filter_store: Option<Arc<Store<TaskCompletedDynamicFilters>>>,
     dynamic_filter_registry: Arc<DynamicFilterRegistry>,
