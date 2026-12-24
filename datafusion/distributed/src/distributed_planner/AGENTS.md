@@ -14,9 +14,9 @@ configuration, and planning statistics.
 While contributing to this part of the codebase, the following should be taken
 into account:
 
-### No topology modifications inside [inject_network_boundaries.rs](./inject_network_boundaries.rs)
+### No topology modifications inside [fragmentation_loop.rs](./fragmenter/fragmentation_loop.rs)
 
-The `inject_network_boundaries` should only be in charge of injecting 
+The `fragmentation_loop` should only be in charge of injecting
 network boundaries, it should never change the shape or topology of the plan,
 and it should never perform replacement of some nodes by their distributed
 variants.

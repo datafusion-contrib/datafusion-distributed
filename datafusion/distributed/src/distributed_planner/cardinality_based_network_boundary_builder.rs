@@ -1,9 +1,11 @@
+use crate::distributed_planner::PendingNetworkBoundaryContext;
 use crate::distributed_planner::fragmenter::{
-    InjectNetworkBoundaryContext, NetworkBoundaryBuilder, NetworkBoundaryBuilderResult,
+    AnnotationHashMap, NetworkBoundaryBuilder, NetworkBoundaryBuilderResult, seal_task_counts,
 };
-use crate::events::TaskCountAnnotation;
 use crate::stage::LocalStage;
-use crate::{DistributedConfig, NetworkBoundaryExt, NetworkCoalesceExec, Stage};
+use crate::{
+    DistributedConfig, NetworkBoundaryExt, NetworkCoalesceExec, Stage, TaskCountAnnotation,
+};
 use async_trait::async_trait;
 use datafusion::common::Result;
 use datafusion::physical_plan::ExecutionPlan;
@@ -12,7 +14,7 @@ use std::any::TypeId;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-/// Propagates the reconciled task count with [propagate_task_count_until_network_boundaries] and
+/// Propagates the reconciled task count with [seal_task_counts] and
 /// returns a multiplicative factor describing how the data volume changes between the bottom of
 /// `plan` (at a network boundary or a leaf) and `plan` itself. The walk descends into `plan`'s
 /// children, stops at any node that is itself a network boundary (returning `1.0` there — that
@@ -52,21 +54,38 @@ pub(crate) struct CardinalityBasedNetworkBoundaryBuilder;
 
 #[async_trait]
 impl NetworkBoundaryBuilder for CardinalityBasedNetworkBoundaryBuilder {
-    async fn build<'a>(
-        &'a self,
-        mut input_stage: LocalStage,
-        nb_type: TypeId,
-        nb_ctx: &'a InjectNetworkBoundaryContext<'a>,
+    async fn build(
+        &self,
+        ctx: PendingNetworkBoundaryContext,
     ) -> Result<NetworkBoundaryBuilderResult> {
-        let tc = nb_ctx.task_count(&input_stage.plan)?;
-        input_stage.plan =
-            nb_ctx.propagate_task_count_until_network_boundaries(&input_stage.plan, tc)?;
-        let input_properties = Arc::clone(input_stage.plan.properties());
+        // Propagate the final task_count that was agreed while walking the plan up.
+        // Here is where leaf nodes are scaled up by ScaleUpLeafNodeHandler, and the
+        // plan is finally left ready for distribution.
+        let mut annotations = AnnotationHashMap::default();
+        let transformed = seal_task_counts(
+            ctx.plan,
+            ctx.propagated_task_count,
+            &mut annotations,
+            &ctx.session_config,
+        )?;
+        let plan = transformed.data;
 
-        if nb_type == TypeId::of::<NetworkCoalesceExec>() {
+        let input_properties = Arc::clone(plan.properties());
+
+        if ctx.nb_type == TypeId::of::<NetworkCoalesceExec>() {
             return Ok(NetworkBoundaryBuilderResult {
-                consumer_task_count: TaskCountAnnotation::exact(NonZeroUsize::MIN, tc.soft),
-                input_stage: Stage::Local(input_stage),
+                consumer_task_count: TaskCountAnnotation::exact(
+                    NonZeroUsize::MIN,
+                    ctx.propagated_task_count.soft,
+                ),
+                annotations,
+                input_stage: Stage::Local(LocalStage {
+                    query_id: ctx.query_id,
+                    num: ctx.stage_id,
+                    plan,
+                    tasks: ctx.propagated_task_count.as_usize(),
+                    metrics_set: Default::default(),
+                }),
                 input_properties,
             });
         }
@@ -91,15 +110,26 @@ impl NetworkBoundaryBuilder for CardinalityBasedNetworkBoundaryBuilder {
                 _ => sf,
             }
         }
+        let d_cfg = DistributedConfig::from_session_config(&ctx.session_config)?;
 
-        let f = calculate_scale_factor(&input_stage.plan, nb_ctx.d_cfg);
+        let f = calculate_scale_factor(&plan, d_cfg);
         // Scaling the rounded-up task count would turn a fractional producer load into a full
         // task per boundary, so unions of tiny shuffled children would add up to several tasks.
-        let producer_soft_count = tc.soft.min(input_stage.tasks as f64);
+        let producer_soft_count = ctx
+            .propagated_task_count
+            .soft
+            .min(ctx.propagated_task_count.as_usize() as f64);
 
         Ok(NetworkBoundaryBuilderResult {
             consumer_task_count: TaskCountAnnotation::soft(producer_soft_count * f),
-            input_stage: Stage::Local(input_stage),
+            annotations,
+            input_stage: Stage::Local(LocalStage {
+                query_id: ctx.query_id,
+                num: ctx.stage_id,
+                plan,
+                tasks: ctx.propagated_task_count.as_usize(),
+                metrics_set: Default::default(),
+            }),
             input_properties,
         })
     }
