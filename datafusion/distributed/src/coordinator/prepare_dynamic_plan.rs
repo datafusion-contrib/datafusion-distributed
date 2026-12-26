@@ -10,14 +10,14 @@ use crate::execution_plans::SamplerExec;
 use crate::stage::{LocalStage, RemoteStage, RemoteStageCoordinatorInfo};
 use crate::statistics::SamplingTopology;
 use crate::{
-    BytesCounterMetric, DistributedConfig, NetworkBoundaryExt, NetworkCoalesceExec,
-    RuntimeStatistics, Stage, TaskCountAnnotation,
+    DistributedConfig, NetworkBoundaryExt, NetworkCoalesceExec, RuntimeStatistics, Stage,
+    TaskCountAnnotation,
 };
 use async_trait::async_trait;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, plan_err};
 use datafusion::physical_expr::Partitioning;
-use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, StatisticsArgs, StatisticsContext,
 };
@@ -95,18 +95,19 @@ impl NetworkBoundaryBuilder for DynamicPlanBuilder {
         // - Network boundaries contain statistics collected from runtime information, gathered
         //   by the SamplerExec injected by this same function.
         let cost = calculate_cost(&ctx.plan)?;
-        metrics.register(BytesCounterMetric::new_metric(
-            "cpu_cost",
-            *cost.cpu.get_value().unwrap_or(&0),
-        ));
-        metrics.register(BytesCounterMetric::new_metric(
-            "memory_cost",
-            *cost.memory.get_value().unwrap_or(&0),
-        ));
-        metrics.register(BytesCounterMetric::new_metric(
-            "network_cost",
-            *cost.network.get_value().unwrap_or(&0),
-        ));
+        let bdr = || MetricBuilder::new(&metrics);
+        bdr()
+            .global_bytes_counter("cpu_cost")
+            .add(*cost.cpu.get_value().unwrap_or(&0));
+
+        bdr()
+            .global_bytes_counter("memory_cost")
+            .add(*cost.memory.get_value().unwrap_or(&0));
+
+        bdr()
+            .global_bytes_counter("network_cost")
+            .add(*cost.network.get_value().unwrap_or(&0));
+
         let d_cfg = DistributedConfig::from_session_config(&ctx.session_config)?;
         let compute_based_task_count = *cost.cpu.get_value().unwrap_or(&0) as f64
             / d_cfg.dynamic_bytes_per_partition.max(1) as f64
