@@ -11,6 +11,7 @@ message Label {
 message Metric {
   repeated Label labels = 1;
   optional uint64 partition = 2;
+  optional string category = 3;
   oneof value {
     OutputRows output_rows = 10;
     ElapsedCompute elapsed_compute = 11;

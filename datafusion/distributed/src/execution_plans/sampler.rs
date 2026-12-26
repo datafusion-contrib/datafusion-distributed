@@ -2,8 +2,7 @@ use crate::common::{
     TreeNodeExt, array_slice_size, record_batch_slice_size, require_one_child, vec_cast,
 };
 use crate::{
-    BytesCounterMetric, BytesMetricExt, GaugeMetricExt, LatencyMetricExt, LoadInfo, MaxGaugeMetric,
-    MaxLatencyMetric, P50LatencyMetric,
+    GaugeMetricExt, LatencyMetricExt, LoadInfo, MaxGaugeMetric, MaxLatencyMetric, P50LatencyMetric,
 };
 use datafusion::arrow::array::Array;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -16,7 +15,7 @@ use datafusion::common::{
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr_common::metrics::{Gauge, MetricValue, MetricsSet};
+use datafusion::physical_expr_common::metrics::{Count, Gauge, MetricValue, MetricsSet};
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::metrics::MetricValue::PeakMemoryUsage;
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, Time};
@@ -72,7 +71,7 @@ pub(crate) struct SamplerExecMetrics {
     /// Peak memory accumulated by any partition sampler during the sampling phase.
     max_mem_used: Gauge,
     /// Bytes ready at the moment of reporting load info.
-    bytes_ready: BytesCounterMetric,
+    bytes_ready: Count,
     /// Elapsed compute while sampling.
     elapsed_compute: Time,
 }
@@ -96,7 +95,7 @@ impl SamplerExecMetrics {
                 });
                 gauge
             },
-            bytes_ready: BytesMetricExt::bytes_counter(bdr(), "bytes_ready"),
+            bytes_ready: bdr().global_bytes_counter("bytes_ready"),
             elapsed_compute: {
                 let time = Time::new();
                 bdr().build(MetricValue::ElapsedCompute(time.clone()));
@@ -351,7 +350,7 @@ struct LoadInfoDropHandler {
     plan: Arc<dyn ExecutionPlan>,
 
     load_info: LoadInfo,
-    bytes_ready_metric: BytesCounterMetric,
+    bytes_ready_metric: Count,
     sampling_tx: Option<oneshot::Sender<LoadInfo>>,
     load_info_sent_at: Arc<OnceLock<Instant>>,
 }
@@ -370,7 +369,7 @@ impl LoadInfoDropHandler {
 
     fn set_per_col_bytes_ready(&mut self, bytes_ready: Vec<usize>) {
         self.load_info.per_column_bytes_ready = vec_cast(&bytes_ready);
-        self.bytes_ready_metric.add_bytes(bytes_ready.iter().sum());
+        self.bytes_ready_metric.add(bytes_ready.iter().sum());
     }
 
     fn set_rows_ready(&mut self, rows_ready: usize) {

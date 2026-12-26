@@ -1,12 +1,12 @@
 use crate::common::{element_wise_sum, vec_div, vec_mul};
-use crate::{BytesCounterMetric, LoadInfo, MaxGaugeMetric};
+use crate::{LoadInfo, MaxGaugeMetric};
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::stats::Precision;
 use datafusion::common::{
     ColumnStatistics, Statistics, assert_or_internal_err, exec_err, internal_err,
 };
 use datafusion::error::{DataFusionError, Result, SharedResult};
-use datafusion::physical_expr_common::metrics::ExecutionPlanMetricsSet;
+use datafusion::physical_expr_common::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
 use futures::future::BoxFuture;
 use futures::{Stream, StreamExt};
 use std::ops::Deref;
@@ -200,10 +200,9 @@ impl RuntimeStatistics {
             let per_col_byte_size = vec_mul(per_col_bytes_ready, 1. / estimated_pct_sampled);
             let total_byte_size: usize = per_col_byte_size.iter().sum();
 
-            metrics.register(BytesCounterMetric::new_metric(
-                ESTIMATED_OUTPUT_BYTES_METRIC,
-                total_byte_size,
-            ));
+            MetricBuilder::new(&metrics)
+                .global_bytes_counter(ESTIMATED_OUTPUT_BYTES_METRIC)
+                .add(total_byte_size);
 
             let scale = total_num_rows as f64 / sampled_rows.max(1) as f64;
 

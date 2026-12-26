@@ -125,7 +125,7 @@ fn metric_family(value: &MetricValue) -> (Discriminant<MetricValue>, &str, Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metrics::{BytesCounterMetric, MaxGaugeMetric};
+    use crate::metrics::{FirstLatencyMetric, MaxGaugeMetric};
     use datafusion::arrow::datatypes::Schema;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::metrics::{Count, Metric};
@@ -184,7 +184,13 @@ mod tests {
             },
             None,
         )));
-        local.push(BytesCounterMetric::new_metric("custom", 1));
+        local.push(Arc::new(Metric::new(
+            MetricValue::Custom {
+                name: "custom".into(),
+                value: Arc::new(FirstLatencyMetric::from_nanos(1)),
+            },
+            None,
+        )));
         let mut snapshot = counters(1);
         snapshot.push(MaxGaugeMetric::new_metric("custom", 1));
         let metrics = wrapper(local.clone(), snapshot).metrics().unwrap();

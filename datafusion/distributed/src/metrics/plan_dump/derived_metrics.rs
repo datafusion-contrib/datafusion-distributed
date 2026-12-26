@@ -2,9 +2,9 @@
 //! displayed, like the CPU time of a whole stage. Their names start with `stage_`, so that they
 //! are not mistaken for the metrics of the nodes they are derived from.
 
-use crate::BytesCounterMetric;
 use crate::metrics::plan_dump::plan_dump_display::{DecodedPlan, DecodedStage};
 use crate::statistics::ESTIMATED_OUTPUT_BYTES_METRIC;
+use datafusion::common::format::MetricCategory;
 use datafusion::physical_expr_common::metrics::{CustomMetricValue, MetricValue};
 use datafusion::physical_plan::metrics::{Count, Metric, MetricsSet};
 use std::any::Any;
@@ -80,7 +80,13 @@ fn stage_output_bytes(
 ) -> Vec<Arc<Metric>> {
     (stage_output(stage, boundary_metrics, "output_bytes").into_iter())
         .map(|metric| {
-            BytesCounterMetric::new_metric("stage_output_bytes", metric.value().as_usize())
+            let count = Count::new();
+            count.add(metric.value().as_usize());
+            let name = "stage_output_bytes".into();
+            Arc::new(
+                Metric::new(MetricValue::Count { name, count }, None)
+                    .with_category(MetricCategory::Bytes),
+            )
         })
         .collect()
 }
