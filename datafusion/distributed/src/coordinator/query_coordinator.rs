@@ -7,10 +7,10 @@ use crate::coordinator::dynamic_filter_registry::HEAD_TASK_KEY;
 use crate::coordinator::latency_metric::LatencyMetric;
 use crate::coordinator::spawner::Spawner;
 use crate::dynamic_filtering::{
-    discover_dynamic_filter_consumers, is_local_dynamic_filtering_enabled,
+    discover_dynamic_filter_consumers, global_topk_producers, is_local_dynamic_filtering_enabled,
     is_remote_dynamic_filtering_enabled,
     maybe_roundtrip_plan_to_sever_in_memory_dynamic_filter_relationships,
-    produced_dynamic_filter_streams,
+    produced_dynamic_filter_streams, sibling_topk_enabled,
 };
 use crate::events::{RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandlers};
 use crate::execution_plans::{ChildrenIsolatorUnionExec, DistributedLeafExec, SamplerExec};
@@ -75,9 +75,15 @@ impl QueryCoordinator {
         metrics_store: Option<Arc<Store<TaskMetrics>>>,
         completed_dynamic_filter_store: Option<Arc<Store<TaskCompletedDynamicFilters>>>,
         output: &mut RecordBatchReceiverStreamBuilder,
-    ) -> Self {
+        plan: &dyn ExecutionPlan,
+    ) -> Result<Self> {
         let spawner = Spawner::new(output);
-        Self {
+        let global_topks = if sibling_topk_enabled(task_ctx.session_config())? {
+            global_topk_producers(plan)
+        } else {
+            HashSet::new()
+        };
+        Ok(Self {
             task_ctx,
             metrics: metrics_set.clone(),
             metrics_store,
@@ -85,10 +91,11 @@ impl QueryCoordinator {
             dynamic_filter_registry: Arc::new(DynamicFilterRegistry::new(
                 metrics_set,
                 spawner.query_finished(),
+                global_topks,
             )),
             coordinator_to_worker_metrics: CoordinatorToWorkerMetrics::new(metrics_set),
             spawner,
-        }
+        })
     }
 
     /// Builds a new [StageCoordinator] that will manage coordinator-worker connections for the given
@@ -278,8 +285,11 @@ impl<'a> StageCoordinator<'a> {
 
         let dynamic_filter_remote_producer_ids =
             if is_remote_dynamic_filtering_enabled(session_config)? {
-                self.dynamic_filter_registry
-                    .register_task(&task_specialized_plan, task_key)?
+                self.dynamic_filter_registry.register_task(
+                    &task_specialized_plan,
+                    task_key,
+                    self.task_count > 1,
+                )?
             } else {
                 vec![]
             };
