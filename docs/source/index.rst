@@ -89,6 +89,7 @@ Consider using Ballista instead of this project if:
    advanced/07-worker-versioning
    advanced/08-adaptive-query-execution
    advanced/09-plan-dumps
+   advanced/10-sibling-topk
 
 .. toctree::
    :maxdepth: 1
