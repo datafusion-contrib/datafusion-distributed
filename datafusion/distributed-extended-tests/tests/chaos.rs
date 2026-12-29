@@ -40,6 +40,7 @@ mod tests {
     const CONCURRENT_CLIENTS: usize = 10;
     const TPCH_SCALE_FACTOR: f64 = 0.1;
     const TPCH_MAX_FILE_SIZE: usize = 2_000_000;
+    const TPCH_MAX_ROW_GROUP_ROWS: usize = 8_192;
 
     fn seed() -> u64 {
         env::var("CHAOS_SEED").map_or_else(
@@ -337,6 +338,7 @@ mod tests {
             scale_factor: TPCH_SCALE_FACTOR,
             layout: ParquetLayout {
                 max_file_size: TPCH_MAX_FILE_SIZE,
+                max_row_group_rows: TPCH_MAX_ROW_GROUP_ROWS,
                 ..ParquetLayout::default()
             },
         };

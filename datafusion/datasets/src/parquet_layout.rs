@@ -29,6 +29,10 @@ pub struct ParquetLayout {
     /// Write Parquet sorting_columns metadata for the columns the generator emits in order
     #[arg(long)]
     pub sorted: bool,
+
+    /// Maximum rows per Parquet row group
+    #[arg(long, default_value = "1048576")]
+    pub max_row_group_rows: usize,
 }
 
 impl Default for ParquetLayout {
@@ -38,6 +42,7 @@ impl Default for ParquetLayout {
             max_file_size: 134_217_728,
             dictionary: Dictionary::Pages,
             sorted: false,
+            max_row_group_rows: 1_048_576,
         }
     }
 }
@@ -46,14 +51,15 @@ impl ParquetLayout {
     /// The `key=value` path segments describing this layout, in their fixed order.
     pub fn path(&self) -> String {
         format!(
-            "max_file_size={}/dictionary={}/sorted={}",
-            self.max_file_size, self.dictionary, self.sorted,
+            "max_file_size={}/dictionary={}/sorted={}/max_row_group_rows={}",
+            self.max_file_size, self.dictionary, self.sorted, self.max_row_group_rows,
         )
     }
 
     fn writer_properties(&self, schema: &Schema, sort_keys: &[&str]) -> Result<WriterProperties> {
-        let mut builder =
-            WriterProperties::builder().set_dictionary_enabled(self.dictionary != Dictionary::None);
+        let mut builder = WriterProperties::builder()
+            .set_dictionary_enabled(self.dictionary != Dictionary::None)
+            .set_max_row_group_row_count(Some(self.max_row_group_rows));
         if self.sorted && !sort_keys.is_empty() {
             let sorting_columns = sort_keys
                 .iter()

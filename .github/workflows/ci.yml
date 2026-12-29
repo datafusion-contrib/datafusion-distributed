@@ -85,12 +85,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [ "01", "02", "03", "04", "05", "06", "07", "08", "09", "10" ]
         planning_mode: [ "adaptive", "static" ]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
-      - run: cargo test -p datafusion-distributed-extended-tests --test extended_tests tpcds_correctness_test::tests::test_tpcds_shard${{ matrix.shard }}
+      - run: "cargo test -p datafusion-distributed-extended-tests --test extended_tests tpcds_correctness_test::"
         env:
           ADAPTIVE: ${{ matrix.planning_mode == 'adaptive' }}
 
