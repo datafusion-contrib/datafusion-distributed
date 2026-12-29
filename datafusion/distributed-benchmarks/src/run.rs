@@ -22,6 +22,7 @@ use crate::dial9_telemetry::{
 use crate::local_workers::LocalWorkers;
 use crate::results::{BenchResult, BenchmarkRun, QueryIter, dataset_path};
 use crate::stats::stats_estimation_q_error;
+use clap::Args;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::instant::Instant;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -49,7 +50,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use structopt::StructOpt;
 use url::Url;
 
 /// Run the tpch benchmark.
@@ -61,46 +61,45 @@ use url::Url;
 /// [1]: http://www.tpc.org/tpch/
 /// [2]: https://github.com/databricks/tpch-dbgen.git
 /// [2.17.1]: https://www.tpc.org/tpc_documents_current_versions/pdf/tpc-h_v2.17.1.pdf
-#[derive(Debug, StructOpt, Clone)]
-#[structopt(verbatim_doc_comment)]
+#[derive(Debug, Args, Clone)]
 pub struct RunOpt {
     /// Query number. If not specified, runs all queries
-    #[structopt(short, long, alias = "query", use_delimiter = true)]
+    #[arg(short, long, alias = "query", value_delimiter = ',')]
     pub queries: Vec<String>,
 
     /// Path to data files
-    #[structopt(long)]
+    #[arg(long)]
     dataset: String,
 
     /// Number of localhost workers to start in this same process, on the same Tokio runtime as
     /// the benchmark runner. Use 0 for running the benchmarks in single-node mode.
-    #[structopt(long, default_value = "0")]
+    #[arg(long, default_value = "0")]
     workers: usize,
 
     /// Number of iterations of each test run
-    #[structopt(short = "i", long = "iterations")]
+    #[arg(short = 'i', long = "iterations")]
     iterations: Option<usize>,
 
     /// Activate debug mode to see more details
-    #[structopt(short, long)]
+    #[arg(short, long)]
     debug: bool,
 
     /// Replace each `FileScanConfig` data source with a `WorkUnitFileScanConfig`
     /// that streams its `FileGroup`s through the work-unit feed pipeline. Used
     /// to measure the latency overhead introduced by that path.
-    #[structopt(long = "work-unit-file-scan")]
+    #[arg(long = "work-unit-file-scan")]
     work_unit_file_scan: bool,
 
     /// YAML file with DataFusion and distributed config options as flat `key: value` pairs, such
     /// as `datafusion.execution.target_partitions: 8` or `distributed.broadcast_joins: true`.
     /// Defaults to `.df-bench.yaml` in the current directory, which is skipped if it doesn't exist.
-    #[structopt(long)]
+    #[arg(long)]
     config_path: Option<PathBuf>,
 
     /// A DataFusion or distributed config option as `key=value`, such as
     /// `-c distributed.dynamic_task_count=true`. Can be repeated, and takes precedence over the
     /// values in the config file.
-    #[structopt(short = "c", long = "config", parse(try_from_str = parse_config_entry))]
+    #[arg(short = 'c', long = "config", value_parser = parse_config_entry)]
     config: Vec<(String, String)>,
 }
 

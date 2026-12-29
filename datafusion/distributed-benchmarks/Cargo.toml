@@ -14,7 +14,7 @@ datafusion-distributed = { path = "../distributed", features = [
 ] }
 tokio = { version = "1.48", features = ["full"] }
 parquet = { version = "60" }
-structopt = { version = "0.3.26" }
+clap = { version = "4", features = ["derive"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.141"
 serde_yaml_ng = "0.10"

@@ -5,6 +5,7 @@ use crate::dial9_telemetry::{
 };
 use async_trait::async_trait;
 use axum::{Json, Router, extract::Query, http::StatusCode, routing::get};
+use clap::Parser;
 use datafusion::catalog::memory::DataSourceExec;
 use datafusion::common::DataFusionError;
 use datafusion::common::instant::Instant;
@@ -36,7 +37,6 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use structopt::StructOpt;
 use tonic::transport::Server;
 use url::Url;
 
@@ -56,15 +56,15 @@ static GLOBAL: Dial9Allocator<mimalloc::MiMalloc> = Dial9Allocator::new(mimalloc
 static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Network and object-store options for the remote benchmark worker.
-#[derive(Debug, StructOpt, Clone)]
-#[structopt(about = "worker spawn command")]
+#[derive(Debug, Parser, Clone)]
+#[command(about = "worker spawn command")]
 struct RemoteWorkerOpt {
     /// The bucket name.
-    #[structopt(long, default_value = "datafusion-distributed-benchmarks")]
+    #[arg(long, default_value = "datafusion-distributed-benchmarks")]
     bucket: String,
 
     /// The headless worker service used for worker discovery.
-    #[structopt(
+    #[arg(
         long,
         default_value = "datafusion-workers.benchmark-datafusion.svc.cluster.local"
     )]
@@ -81,7 +81,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .parse_default_env()
         .init();
 
-    let cmd = RemoteWorkerOpt::from_args();
+    let cmd = RemoteWorkerOpt::parse();
 
     const LISTENER_ADDR: &str = "0.0.0.0:9000";
     const WORKER_ADDR: &str = "0.0.0.0:9001";

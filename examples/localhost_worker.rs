@@ -1,20 +1,20 @@
+use clap::Parser;
 use datafusion_distributed::Worker;
 use datafusion_distributed::grpc::ServerExt;
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use structopt::StructOpt;
 use tonic::transport::Server;
 
-#[derive(StructOpt)]
-#[structopt(name = "localhost_worker", about = "A localhost DataFusion worker")]
+#[derive(Parser)]
+#[command(name = "localhost_worker", about = "A localhost DataFusion worker")]
 struct Args {
-    #[structopt(default_value = "8080")]
+    #[arg(default_value = "8080")]
     port: u16,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let args = Args::from_args();
+    let args = Args::parse();
 
     Server::builder()
         .with_distributed_datafusion_defaults()

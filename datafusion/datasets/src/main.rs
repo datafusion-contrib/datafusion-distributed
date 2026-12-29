@@ -1,13 +1,13 @@
+use clap::{Args, Parser};
 use datafusion::common::Result;
 use datafusion_datasets::clickbench::{self, ClickBenchSpec};
 use datafusion_datasets::output::TESTDATA_ROOT;
 use datafusion_datasets::parquet_layout::ParquetLayout;
 use datafusion_datasets::tpcds::{self, TpcdsSpec};
 use datafusion_datasets::tpch::{self, TpchSpec};
-use structopt::StructOpt;
 
-#[derive(Debug, StructOpt, PartialEq)]
-#[structopt(
+#[derive(Debug, Parser, PartialEq)]
+#[command(
     name = "datafusion-datasets",
     about = "Generate benchmark datasets (TPC-H, TPC-DS, ClickBench)"
 )]
@@ -21,50 +21,50 @@ enum Options {
 }
 
 /// Generate TPC-H Parquet files
-#[derive(Debug, StructOpt, PartialEq)]
+#[derive(Debug, Args, PartialEq)]
 struct TpchOpt {
     /// Local directory or s3://bucket/prefix under which the dataset path is created
-    #[structopt(long, default_value = TESTDATA_ROOT.as_str())]
+    #[arg(long, default_value = TESTDATA_ROOT.as_str())]
     root: String,
 
     /// Scale factor (e.g. 1, 10, 100)
-    #[structopt(short = "s", long = "scale-factor", alias = "sf", default_value = "1")]
+    #[arg(short = 's', long = "scale-factor", alias = "sf", default_value = "1")]
     scale_factor: f64,
 
-    #[structopt(flatten)]
+    #[command(flatten)]
     layout: ParquetLayout,
 }
 
 /// Generate TPC-DS Parquet files
-#[derive(Debug, StructOpt, PartialEq)]
+#[derive(Debug, Args, PartialEq)]
 struct TpcdsOpt {
     /// Local directory or s3://bucket/prefix under which the dataset path is created
-    #[structopt(long, default_value = TESTDATA_ROOT.as_str())]
+    #[arg(long, default_value = TESTDATA_ROOT.as_str())]
     root: String,
 
     /// Scale factor (e.g. 1, 10, 100)
-    #[structopt(short = "s", long = "scale-factor", alias = "sf", default_value = "1")]
+    #[arg(short = 's', long = "scale-factor", alias = "sf", default_value = "1")]
     scale_factor: f64,
 
-    #[structopt(flatten)]
+    #[command(flatten)]
     layout: ParquetLayout,
 }
 
 /// Download and prepare ClickBench Parquet files
-#[derive(Debug, StructOpt, PartialEq)]
+#[derive(Debug, Args, PartialEq)]
 struct ClickBenchOpt {
     /// Local directory or s3://bucket/prefix under which the dataset path is created
-    #[structopt(long, default_value = TESTDATA_ROOT.as_str())]
+    #[arg(long, default_value = TESTDATA_ROOT.as_str())]
     root: String,
 
     /// ClickBench dataset is partitioned in 100 files. You may not want to use all the files for
     /// the benchmark, so this allows setting from which file partition to start.
-    #[structopt(long, default_value = "0")]
+    #[arg(long, default_value = "0")]
     partition_start: usize,
 
     /// ClickBench dataset is partitioned in 100 files. You may not want to use all the files for
     /// the benchmark, so this allows setting a maximum in the file partition index.
-    #[structopt(long, default_value = "100")]
+    #[arg(long, default_value = "100")]
     partition_end: usize,
 }
 
@@ -112,7 +112,7 @@ impl ClickBenchOpt {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    match Options::from_args() {
+    match Options::parse() {
         Options::Tpch(opt) => opt.run().await?,
         Options::Tpcds(opt) => opt.run().await?,
         Options::Clickbench(opt) => opt.run().await?,
@@ -127,7 +127,7 @@ mod tests {
 
     #[test]
     fn parse_tpch_defaults() {
-        let opts = Options::from_iter_safe(["datafusion-datasets", "tpch"]).unwrap();
+        let opts = Options::try_parse_from(["datafusion-datasets", "tpch"]).unwrap();
         assert_eq!(
             opts,
             Options::Tpch(TpchOpt {
@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn parse_tpch_flags_and_alias() {
-        let opts = Options::from_iter_safe([
+        let opts = Options::try_parse_from([
             "datafusion-datasets",
             "tpch",
             "--root",
@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn parse_tpcds_flags() {
-        let opts = Options::from_iter_safe([
+        let opts = Options::try_parse_from([
             "datafusion-datasets",
             "tpcds",
             "--scale-factor",
@@ -194,7 +194,7 @@ mod tests {
 
     #[test]
     fn parse_clickbench_flags() {
-        let opts = Options::from_iter_safe([
+        let opts = Options::try_parse_from([
             "datafusion-datasets",
             "clickbench",
             "--root",

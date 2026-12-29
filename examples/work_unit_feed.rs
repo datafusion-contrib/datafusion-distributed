@@ -16,6 +16,7 @@ use arrow::array::{ArrayRef, Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::util::pretty::pretty_format_batches;
 use async_trait::async_trait;
+use clap::Parser;
 use datafusion::catalog::{Session, TableFunctionImpl};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result, ScalarValue, plan_err};
@@ -43,7 +44,6 @@ use prost::Message;
 use std::fmt::Formatter;
 use std::sync::Arc;
 use std::time::Duration;
-use structopt::StructOpt;
 
 /// The work unit streamed from coordinator to worker. Any `prost` message is a valid `WorkUnit`.
 /// In a real connector this might carry a file URL, an object-store key, or a page token.
@@ -365,20 +365,20 @@ impl TableProvider for ScanTableProvider {
     }
 }
 
-#[derive(StructOpt)]
-#[structopt(name = "work_unit_feed", about = "Work unit feed example")]
+#[derive(Parser)]
+#[command(name = "work_unit_feed", about = "Work unit feed example")]
 struct Args {
     /// The SQL query to run.
     query: String,
 
     /// Render the distributed plan instead of executing the query.
-    #[structopt(long)]
+    #[arg(long)]
     show_distributed_plan: bool,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::from_args();
+    let args = Args::parse();
 
     // The worker session must know how to deserialize `RemoteScanExec` (and so its remote feed),
     // so the codec is registered on both the coordinator and the worker session builder.

@@ -43,6 +43,7 @@ path = "work_unit_feed.rs"
 [dependencies]
 arrow = "60"
 async-trait = "0.1.89"
+clap = { version = "4", features = ["derive"] }
 dashmap = "6.0.1"
 datafusion = { workspace = true, features = ["parquet", "sql"] }
 datafusion-distributed = { path = "../datafusion/distributed", features = ["integration"] }
@@ -50,7 +51,6 @@ datafusion-proto = { workspace = true, features = ["parquet"] }
 futures = "0.3.31"
 hyper-util = "0.1.16"
 prost = "0.14.1"
-structopt = "0.3"
 tokio = { version = "1.48", features = ["full"] }
 tokio-stream = { version = "0.1.17", features = ["sync"] }
 tonic = { version = "0.14.9", features = ["transport"] }

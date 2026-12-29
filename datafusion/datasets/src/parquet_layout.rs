@@ -2,6 +2,7 @@ use crate::output::DatasetOutput;
 use arrow::array::RecordBatch;
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, Schema};
+use clap::Args;
 use datafusion::common::Result;
 use datafusion::object_store::buffered::BufWriter;
 use parquet::arrow::AsyncArrowWriter;
@@ -10,31 +11,34 @@ use parquet::file::properties::WriterProperties;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
-use structopt::StructOpt;
 
 /// How generated tables are laid out in Parquet files, parsed from command line flags.
 ///
 /// Every field is part of the dataset path, so datasets generated with different layouts never
 /// share a directory.
-#[derive(Debug, Clone, PartialEq, StructOpt)]
+#[derive(Debug, Clone, PartialEq, Args)]
 pub struct ParquetLayout {
     /// Approximate maximum bytes per file. A file can exceed it by up to one batch
-    #[structopt(long, default_value = "134217728")]
+    #[arg(long, default_value = "134217728")]
     pub max_file_size: usize,
 
     /// Dictionary encoding: none, pages or arrow
-    #[structopt(long, default_value = "pages")]
+    #[arg(long, default_value = "pages")]
     pub dictionary: Dictionary,
 
     /// Write Parquet sorting_columns metadata for the columns the generator emits in order
-    #[structopt(long)]
+    #[arg(long)]
     pub sorted: bool,
 }
 
 impl Default for ParquetLayout {
     /// The layout the command line flags default to.
     fn default() -> Self {
-        Self::from_iter(["parquet-layout"])
+        Self {
+            max_file_size: 134_217_728,
+            dictionary: Dictionary::Pages,
+            sorted: false,
+        }
     }
 }
 

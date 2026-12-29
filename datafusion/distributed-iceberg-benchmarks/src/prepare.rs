@@ -1,24 +1,24 @@
 use std::path::PathBuf;
 
 use super::dataset::{convert_parquet_to_iceberg, output_path};
+use clap::Args;
 use datafusion::common::{Result, exec_datafusion_err};
 use datafusion_datasets::output::DatasetOutput;
-use structopt::StructOpt;
 
 /// Convert local Parquet tables into an Iceberg dataset.
-#[derive(Debug, StructOpt)]
+#[derive(Debug, Args)]
 pub struct PrepareIcebergOpt {
     /// Existing Parquet dataset directory.
-    #[structopt(parse(from_os_str), long = "input")]
+    #[arg(long = "input")]
     input_path: PathBuf,
 
     /// Local directory or s3://bucket/prefix. Defaults to the `<benchmark>_iceberg` dataset
     /// mirroring the input's parameters, with `target_file_size` appended.
-    #[structopt(short = "o", long = "output")]
+    #[arg(short = 'o', long = "output")]
     output: Option<String>,
 
     /// Rolling threshold in bytes. The default preserves source file boundaries.
-    #[structopt(long, default_value = "1099511627776")]
+    #[arg(long, default_value = "1099511627776")]
     target_file_size: usize,
 }
 
