@@ -1,4 +1,3 @@
-#[cfg(all(feature = "integration", feature = "clickbench", test))]
 mod tests {
     use datafusion::arrow::array::RecordBatch;
     use datafusion::common::plan_err;

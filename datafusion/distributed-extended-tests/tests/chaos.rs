@@ -1,4 +1,3 @@
-#[cfg(all(feature = "tpch", feature = "chaos-tests", test))]
 mod tests {
     use arrow::util::pretty::pretty_format_batches;
     use datafusion::common::Result;

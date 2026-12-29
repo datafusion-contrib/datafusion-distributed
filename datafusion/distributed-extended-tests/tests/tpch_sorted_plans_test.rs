@@ -1,4 +1,3 @@
-#[cfg(all(feature = "integration", feature = "tpch", test))]
 mod tests {
     use datafusion_datasets::{
         output::TESTDATA_ROOT, parquet_layout::ParquetLayout, register_tables, tpch,

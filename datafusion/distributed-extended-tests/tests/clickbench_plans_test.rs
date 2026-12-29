@@ -1,4 +1,3 @@
-#[cfg(all(feature = "integration", feature = "clickbench", test))]
 mod tests {
     use datafusion::error::Result;
     use datafusion_datasets::{clickbench, output::TESTDATA_ROOT, register_tables};

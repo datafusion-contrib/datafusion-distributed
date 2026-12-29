@@ -1,4 +1,3 @@
-#[cfg(all(feature = "integration", feature = "tpcds", test))]
 mod tests {
     use datafusion::error::Result;
     use datafusion_datasets::{

@@ -39,6 +39,9 @@ about a user's networking or deployment stack.
 - `datafusion/cost-model/`: CPU, memory and network cost model for physical
   plans. It must not depend on `datafusion-distributed`; the core library teaches
   it about its own nodes through `CostModelExtension`.
+- `datafusion/distributed-extended-tests/`: long-running extended tests (TPC-H,
+  TPC-DS, ClickBench, and chaos) that are too slow for a short inner iteration
+  loop and are reserved for final verification after iterating or CI.
 - `datafusion/distributed-iceberg/`: Iceberg integration crate.
 - `datafusion/distributed-iceberg-test-tools/`: shared Iceberg test fixtures.
 - `datafusion/distributed-console/`: terminal console for observing a cluster.
@@ -195,9 +198,11 @@ that test before considering it ready for review.
 
 ## Validation
 
-Run the narrowest relevant check first. Use the repository's standard format,
-lint, test, and documentation commands as appropriate; the contributor guide
-documents the full validation matrix.
+Run the narrowest relevant check first. Reserve
+`datafusion-distributed-extended-tests` for final verification after iterating
+or for CI — do not run it in a short edit-test loop. Use the repository's
+standard format, lint, test, and documentation commands as appropriate; the
+contributor guide documents the full validation matrix.
 
 ## Code review
 

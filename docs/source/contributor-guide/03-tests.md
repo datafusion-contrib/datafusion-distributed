@@ -84,20 +84,25 @@ cargo test --features integration
 cargo test --features integration --test integration udfs::
 ```
 
-## Running Benchmark Tests
+## Running Extended Tests
 
-These tests are slower but provide good coverage, prefer using them just at the
-latest stages of the development cycle, as they are slow.
+Extended tests (TPC-H, TPC-DS, ClickBench, and chaos tests) live in the
+`datafusion-distributed-extended-tests` workspace crate so that running them
+does not recompile `datafusion-distributed` or pull dataset generators into
+normal `cargo test` runs.
 
 ```bash
-# Run TPCH integration tests
-cargo test --features tpch
+# Run TPC-H extended tests
+cargo test -p datafusion-distributed-extended-tests tpch_
 
-# Run TPC-DS integration tests
-cargo test --features tpcds
+# Run TPC-DS extended tests
+cargo test -p datafusion-distributed-extended-tests tpcds_
 
-# Run ClickBench integration tests
-cargo test --features clickbench
+# Run ClickBench extended tests
+cargo test -p datafusion-distributed-extended-tests clickbench_
+
+# Run chaos tests
+cargo test -p datafusion-distributed-extended-tests chaos::
 ```
 
 ## Resources
