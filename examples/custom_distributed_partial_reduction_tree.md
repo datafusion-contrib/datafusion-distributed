@@ -50,7 +50,7 @@ Run it from the repo root so the `testdata/weather` files resolve.
 
 ```bash
 cargo run \
-  --features integration \
+  -p datafusion-distributed-examples \
   --example custom_distributed_partial_reduction_tree \
   'SELECT "RainToday", count(*) FROM weather GROUP BY "RainToday"' \
   --show-distributed-plan
@@ -80,7 +80,7 @@ Stage 2 gathers 3 → 2 and partially reduces again; the root gathers 2 → 1 an
 Running it produces the answer:
 
 ```bash
-cargo run --features integration --example custom_distributed_partial_reduction_tree \
+cargo run -p datafusion-distributed-examples --example custom_distributed_partial_reduction_tree \
   'SELECT "RainToday", count(*) FROM weather GROUP BY "RainToday"'
 ```
 
@@ -97,7 +97,7 @@ The width of the tree is configurable, and a stateful aggregate works too:
 
 ```bash
 cargo run \
-  --features integration \
+  -p datafusion-distributed-examples \
   --example custom_distributed_partial_reduction_tree \
   'SELECT "RainToday", avg("MinTemp") FROM weather GROUP BY "RainToday"' \
   --leaf-tasks 3 --mid-tasks 2

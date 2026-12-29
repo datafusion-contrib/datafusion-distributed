@@ -41,11 +41,11 @@ This prevents committing invalid code and catches linting issues early, so you d
 
 ```bash
 # In-memory cluster example
-cargo run --example in_memory_cluster -- 'SELECT * FROM weather LIMIT 10'
+cargo run -p datafusion-distributed-examples --example in_memory_cluster -- 'SELECT * FROM weather LIMIT 10'
 
 # Localhost workers (requires starting workers first in separate terminals)
-cargo run --example localhost_worker -- 8080 --cluster-ports 8080,8081
-cargo run --example localhost_run -- 'SELECT * FROM weather LIMIT 10' --cluster-ports 8080,8081
+cargo run -p datafusion-distributed-examples --example localhost_worker -- 8080 --cluster-ports 8080,8081
+cargo run -p datafusion-distributed-examples --example localhost_run -- 'SELECT * FROM weather LIMIT 10' --cluster-ports 8080,8081
 ```
 
 ## Resources

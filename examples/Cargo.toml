@@ -1,0 +1,58 @@
+[package]
+name = "datafusion-distributed-examples"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[example]]
+name = "custom_distributed_partial_reduction_tree"
+path = "custom_distributed_partial_reduction_tree.rs"
+
+[[example]]
+name = "custom_execution_plan"
+path = "custom_execution_plan.rs"
+
+[[example]]
+name = "custom_worker_url_routing"
+path = "custom_worker_url_routing.rs"
+
+[[example]]
+name = "in_memory_cluster"
+path = "in_memory_cluster.rs"
+
+[[example]]
+name = "localhost_run"
+path = "localhost_run.rs"
+
+[[example]]
+name = "localhost_versioned_run"
+path = "localhost_versioned_run.rs"
+
+[[example]]
+name = "localhost_versioned_worker"
+path = "localhost_versioned_worker.rs"
+
+[[example]]
+name = "localhost_worker"
+path = "localhost_worker.rs"
+
+[[example]]
+name = "work_unit_feed"
+path = "work_unit_feed.rs"
+
+[dependencies]
+arrow = "60"
+async-trait = "0.1.89"
+dashmap = "6.0.1"
+datafusion = { workspace = true, features = ["parquet", "sql"] }
+datafusion-distributed = { path = "../datafusion/distributed", features = ["integration"] }
+datafusion-proto = { workspace = true, features = ["parquet"] }
+futures = "0.3.31"
+hyper-util = "0.1.16"
+prost = "0.14.1"
+structopt = "0.3"
+tokio = { version = "1.48", features = ["full"] }
+tokio-stream = { version = "0.1.17", features = ["sync"] }
+tonic = { version = "0.14.9", features = ["transport"] }
+tower = "0.5.2"
+url = "2.5.7"

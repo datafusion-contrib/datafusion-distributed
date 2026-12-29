@@ -50,8 +50,8 @@ about a user's networking or deployment stack.
   `datafusion/distributed-remote-worker/`: local benchmark crates, remote
   benchmark worker, and microbenchmarks; do not change benchmark behavior as an
   incidental part of a library change.
-- `examples/`: runnable usage examples for the core library (wired into
-  `datafusion/distributed/Cargo.toml` as `[[example]]` targets).
+- `examples/`: runnable usage examples for the core library (workspace member
+  `datafusion-distributed-examples`).
 - `testdata/`: datasets and queries shared by all crates.
 - `docs/`: Sphinx documentation. Contributor documentation is in
   `docs/source/contributor-guide/`.

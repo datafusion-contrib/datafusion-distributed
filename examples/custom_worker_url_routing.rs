@@ -15,9 +15,9 @@
 //! in-memory cache stays warm on repeat queries.
 //!
 //! ```bash
-//! cargo run --features integration --example custom_worker_url_routing \
+//! cargo run -p datafusion-distributed-examples --example custom_worker_url_routing \
 //!     'SELECT "RainToday", COUNT(*) AS days, AVG("Rainfall") AS avg_mm FROM weather GROUP BY "RainToday"'
-//! cargo run --features integration --example custom_worker_url_routing \
+//! cargo run -p datafusion-distributed-examples --example custom_worker_url_routing \
 //!     'SELECT "RainToday", COUNT(*) AS days, AVG("Rainfall") AS avg_mm FROM weather GROUP BY "RainToday"' \
 //!     --show-distributed-plan
 //! ```

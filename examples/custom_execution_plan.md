@@ -29,7 +29,7 @@ the query, for example:
 
 ```bash
 cargo run \
-  --features integration \
+  -p datafusion-distributed-examples \
   --example custom_execution_plan \
   "SELECT DISTINCT number FROM numbers(0, 10) ORDER BY number" \
   --show-distributed-plan
@@ -54,7 +54,7 @@ However, if we try to query 11 numbers:
 
 ```bash
 cargo run \
-  --features integration \
+  -p datafusion-distributed-examples \
   --example custom_execution_plan \
   "SELECT DISTINCT number FROM numbers(0, 11) ORDER BY number" \
   --show-distributed-plan
@@ -85,7 +85,7 @@ Note that the parallelism in the plan has an upper threshold, so for example, if
 
 ```bash
 cargo run \
-  --features integration \
+  -p datafusion-distributed-examples \
   --example custom_execution_plan \
   "SELECT DISTINCT number FROM numbers(0, 100) ORDER BY number" \
   --show-distributed-plan
@@ -115,7 +115,7 @@ simulate a 4-worker cluster. If we increase the worker count, we get a highly di
 
 ```bash
 cargo run \
-  --features integration \
+  -p datafusion-distributed-examples \
   --example custom_execution_plan \
   "SELECT DISTINCT number FROM numbers(0, 100) ORDER BY number" \
   --workers 10 \

@@ -55,7 +55,7 @@ from the `integration` feature.
 
 ```bash
 cargo run \
-  --features integration \
+  -p datafusion-distributed-examples \
   --example custom_worker_url_routing \
   'SELECT "RainToday", COUNT(*) AS days, AVG("Rainfall") AS avg_mm FROM weather GROUP BY "RainToday"'
 ```
@@ -85,7 +85,7 @@ the hash-based slot assignment is stable.
 To inspect the distributed plan:
 
 ```bash
-cargo run --features integration --example custom_worker_url_routing \
+cargo run -p datafusion-distributed-examples --example custom_worker_url_routing \
     'SELECT "RainToday", COUNT(*) AS days, AVG("Rainfall") AS avg_mm FROM weather GROUP BY "RainToday"' \
     --show-distributed-plan
 ```

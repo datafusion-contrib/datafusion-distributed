@@ -16,44 +16,6 @@ name = "integration"
 path = "tests/main.rs"
 required-features = ["integration"]
 
-# The examples live at the repository root (`examples/`), outside this package directory.
-
-[[example]]
-name = "custom_distributed_partial_reduction_tree"
-path = "../../examples/custom_distributed_partial_reduction_tree.rs"
-
-[[example]]
-name = "custom_execution_plan"
-path = "../../examples/custom_execution_plan.rs"
-
-[[example]]
-name = "custom_worker_url_routing"
-path = "../../examples/custom_worker_url_routing.rs"
-
-[[example]]
-name = "in_memory_cluster"
-path = "../../examples/in_memory_cluster.rs"
-
-[[example]]
-name = "localhost_run"
-path = "../../examples/localhost_run.rs"
-
-[[example]]
-name = "localhost_versioned_run"
-path = "../../examples/localhost_versioned_run.rs"
-
-[[example]]
-name = "localhost_versioned_worker"
-path = "../../examples/localhost_versioned_worker.rs"
-
-[[example]]
-name = "localhost_worker"
-path = "../../examples/localhost_worker.rs"
-
-[[example]]
-name = "work_unit_feed"
-path = "../../examples/work_unit_feed.rs"
-
 [dependencies]
 chrono = { version = "0.4.44" }
 datafusion = { workspace = true, features = [
@@ -135,7 +97,6 @@ datafusion-datasets = { path = "../datasets" }
 # `--no-default-features` test runs compiling without forcing either on library consumers.
 datafusion = { workspace = true, features = ["parquet", "sql"] }
 datafusion-proto = { workspace = true, features = ["parquet"] }
-structopt = "0.3"
 insta = { version = "1.46.0", features = ["filters"] }
 parquet = "60"
 arrow = { version = "60", features = ["test_utils"] }
