@@ -1,38 +1,33 @@
 use crate::ExecuteTaskRequest;
 use crate::common::catch_panic_stream;
 use crate::worker::worker_service::Worker;
-use datafusion::common::exec_datafusion_err;
-use datafusion::common::{Result, exec_err};
-use datafusion::error::DataFusionError;
+use datafusion::common::{Result, exec_datafusion_err, exec_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use std::sync::Arc;
-use std::time::Duration;
-
-const WAIT_PLAN_TIMEOUT_SECS: u64 = 10;
 
 /// Builds several per-partition streams by retrieving the appropriate entry from [TaskDataEntries]
 /// based on the task key extracted from [ExecuteTaskRequest].
 ///
-/// This method is async mainly for the key retrieval operation from [TaskDataEntries], but it does
-/// not start polling any stream, it just instantiates them.
+/// This method does not start polling any stream; it just instantiates them.
 impl Worker {
     pub async fn execute_task(
         &self,
         request: ExecuteTaskRequest,
     ) -> Result<(Vec<SendableRecordBatchStream>, Arc<TaskContext>)> {
-        let entry = self
+        let task_data = self
             .task_data_entries
-            .get_with(request.task_key, async { Default::default() })
-            .await;
-
-        // Other request is responsible for writing the plan that belongs to this TaskKey, so
-        // we'll resolve immediately if it was already there, or wait until it's ready.
-        let task_data = entry
-            .read(Duration::from_secs(WAIT_PLAN_TIMEOUT_SECS))
-            .await
-            .map_err(|e| exec_datafusion_err!("Worker::execute_task timed-out while waiting for the plan to be set by the coordinator. ({e})"))?
-            .map_err(DataFusionError::Shared)?;
+            .get(&request.task_key)
+            .map(|entry| {
+                entry.mark_read_started();
+                entry.data.clone()
+            })
+            .ok_or_else(|| {
+                exec_datafusion_err!(
+                    "Worker::execute_task called for unknown or closed task {:?}",
+                    request.task_key
+                )
+            })?;
         task_data.task_data_metrics.mark_execution_started_once();
 
         let plan = task_data.plan(request.producer_head)?;

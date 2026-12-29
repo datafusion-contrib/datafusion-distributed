@@ -1,5 +1,6 @@
 use crate::config_extension_ext::set_distributed_option_extension;
 use crate::grpc::{BoxCloneSyncChannel, EndpointExt, ServerExt};
+use crate::worker::TaskEntry;
 use crate::worker::task_data::TaskDataMetrics;
 use crate::{DistributedConfig, DistributedExt, TaskData, TaskKey, Worker};
 use arrow_ipc::CompressionType;
@@ -205,14 +206,11 @@ pub async fn register_plan_on_worker(
     plan: Arc<dyn ExecutionPlan>,
     task_key: TaskKey,
 ) {
-    let swmr_task_data = worker
-        .task_data_entries
-        .get_with(task_key, async { Default::default() })
-        .await;
     let (metrics_tx, _metrics_rx) = tokio::sync::oneshot::channel();
     let (dynamic_filters_tx, _dynamic_filters_rx) = tokio::sync::oneshot::channel();
-    swmr_task_data
-        .write(Ok(TaskData {
+    worker.task_data_entries.insert(
+        task_key,
+        TaskEntry::new(TaskData {
             task_ctx,
             base_plan: plan,
             final_plan: Default::default(),
@@ -220,6 +218,6 @@ pub async fn register_plan_on_worker(
             completed_dynamic_filters_tx: Arc::new(std::sync::Mutex::new(Some(dynamic_filters_tx))),
             task_data_metrics: Arc::new(TaskDataMetrics::new(0)),
             outcome_tracker: Default::default(),
-        }))
-        .expect("failed to write to task data");
+        }),
+    );
 }

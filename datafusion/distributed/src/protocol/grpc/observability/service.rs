@@ -5,11 +5,9 @@ use super::{
 use crate::common::serialize_uuid;
 use crate::grpc::{GetClusterWorkersRequest, GetClusterWorkersResponse};
 use crate::protocol::grpc::generated::worker as worker_pb;
-use crate::worker::{SingleWriteMultiRead, TaskData};
+use crate::worker::TaskDataEntries;
 use crate::{TaskKey, WorkerResolver};
-use datafusion::error::DataFusionError;
 use datafusion::physical_plan::ExecutionPlan;
-use moka::future::Cache;
 use std::sync::Arc;
 #[cfg(feature = "system-metrics")]
 use std::time::Duration;
@@ -19,18 +17,16 @@ use sysinfo::{Pid, ProcessRefreshKind};
 use tokio::sync::watch;
 use tonic::{Request, Response, Status};
 
-type ResultTaskData = Result<TaskData, Arc<DataFusionError>>;
-
 pub struct ObservabilityServiceImpl {
-    task_data_entries: Arc<Cache<TaskKey, Arc<SingleWriteMultiRead<ResultTaskData>>>>,
+    task_data_entries: Arc<TaskDataEntries>,
     worker_resolver: Arc<dyn WorkerResolver + Send + Sync>,
     #[cfg(feature = "system-metrics")]
     system: watch::Receiver<WorkerMetrics>,
 }
 
 impl ObservabilityServiceImpl {
-    pub fn new(
-        task_data_entries: Arc<Cache<TaskKey, Arc<SingleWriteMultiRead<ResultTaskData>>>>,
+    pub(crate) fn new(
+        task_data_entries: Arc<TaskDataEntries>,
         worker_resolver: Arc<dyn WorkerResolver + Send + Sync>,
     ) -> Self {
         #[cfg(feature = "system-metrics")]
@@ -91,18 +87,13 @@ impl ObservabilityService for ObservabilityServiceImpl {
         let mut tasks = Vec::new();
 
         for entry in self.task_data_entries.iter() {
-            let (internal_key, task_data_cell) = entry;
+            let output_rows = output_rows_from_plan(&entry.value().data.base_plan);
 
-            // Only include initialized tasks
-            if let Some(Ok(task_data)) = task_data_cell.read_now() {
-                let output_rows = output_rows_from_plan(&task_data.base_plan);
-
-                tasks.push(TaskProgress {
-                    task_key: Some(task_key_to_proto(&internal_key)),
-                    status: TaskStatus::Running as i32,
-                    output_rows,
-                });
-            }
+            tasks.push(TaskProgress {
+                task_key: Some(task_key_to_proto(entry.key())),
+                status: TaskStatus::Running as i32,
+                output_rows,
+            });
         }
 
         let worker_metrics = Some(self.collect_worker_metrics());

@@ -1,6 +1,6 @@
-use crate::common::TreeNodeExt;
 #[cfg(feature = "integration")]
 use crate::common::on_drop_stream;
+use crate::common::{OnceLockResult, TreeNodeExt};
 use crate::dynamic_filtering::{
     apply_dynamic_filter_update, discover_dynamic_filter_consumers, produced_dynamic_filter_streams,
 };
@@ -10,15 +10,15 @@ use crate::metrics::aggregate_by_name;
 use crate::protocol::LocalWorkerContext;
 use crate::work_unit_feed::{RemoteWorkUnitFeedRegistry, set_work_unit_received_time};
 use crate::worker::task_data::TaskDataMetrics;
+use crate::worker::{TaskDataEntries, TaskEntry};
 use crate::{
     CoordinatorToWorkerMsg, DistributedConfig, DistributedExt, DistributedTaskContext,
     MaybeEncoded, SetPlanRequest, TaskCompletedDynamicFilters, TaskData, TaskDynamicFilter,
-    TaskMetrics, Worker, WorkerQueryContext, WorkerToCoordinatorMsg,
+    TaskKey, TaskMetrics, Worker, WorkerQueryContext, WorkerToCoordinatorMsg,
 };
+use dashmap::mapref::entry::Entry;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{
-    DataFusionError, HashMap, Result, exec_datafusion_err, internal_datafusion_err,
-};
+use datafusion::common::{DataFusionError, HashMap, Result, exec_err, internal_datafusion_err};
 use datafusion::execution::{SessionStateBuilder, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
@@ -52,11 +52,6 @@ impl Worker {
         stream: BoxStream<'static, Result<CoordinatorToWorkerMsg>>,
     ) -> Result<CoordinatorChannelResult> {
         let key = request.task_key;
-
-        let entry = self
-            .task_data_entries
-            .get_with(key, async { Default::default() })
-            .await;
 
         let mut remote_work_unit_feed_registry = RemoteWorkUnitFeedRegistry::default();
         for decl in request.work_unit_feed_declarations {
@@ -126,13 +121,7 @@ impl Worker {
             })
         };
 
-        let task_data_result = task_data().await.map_err(Arc::new);
-
-        entry
-            .write(task_data_result.clone())
-            .map_err(|e| exec_datafusion_err!("{e}"))?;
-
-        let task_data = task_data_result.map_err(DataFusionError::Shared)?;
+        let task_data = task_data().await?;
         let mut sampler_gate = SamplerExec::gate_for_first_sampler(
             Arc::clone(&task_data.base_plan),
             Arc::clone(&task_data.task_ctx),
@@ -160,6 +149,25 @@ impl Worker {
         let d_cfg = DistributedConfig::from_session_config(task_data.task_ctx.session_config())?;
         let aggregate_metrics = d_cfg.aggregate_metrics_on_workers_before_collection;
 
+        // Register the task only after all fallible/async setup has succeeded so failed or
+        // cancelled setup requests never leave entries behind.
+        match self.task_data_entries.entry(key) {
+            Entry::Occupied(mut occupied) => {
+                if occupied.get().is_read_started() {
+                    return exec_err!("Task {key:?} already started executing");
+                }
+                occupied.insert(TaskEntry::new(task_data.clone()));
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(TaskEntry::new(task_data.clone()));
+            }
+        }
+        let cleanup_guard = TaskEntryCleanupGuard {
+            entries: task_data_entries,
+            key,
+            final_plan: Arc::clone(&task_data.final_plan),
+        };
+
         // This tokio task takes ownership of the final-report senders that keep the
         // worker->coordinator stream alive. As soon as this task ends, the runtime metrics and
         // final dynamic filters are sent back and the worker->coordinator stream ends. The flow
@@ -174,6 +182,7 @@ impl Worker {
         //    channel, and then that channel is closed.
         #[allow(clippy::disallowed_methods)]
         tokio::spawn(async move {
+            let _cleanup_guard = cleanup_guard;
             let mut stream = stream.map_ok(set_work_unit_received_time);
             while let Some(Ok(msg)) = stream.next().await {
                 match msg {
@@ -292,22 +301,6 @@ impl Worker {
                     let _ = dynamic_filters_tx.send(dynamic_filters);
                 }
             }
-            // A terminal error releases cached resources even if the slot remains cached.
-            // Empty means setup is pending: readers would wait and writers could refill it.
-            // Match this setup so an older channel cannot finalize its replacement.
-            if entry.seal_with_value_if(
-                |current| {
-                    current.as_ref().is_ok_and(|current| {
-                        // Each setup creates a fresh final_plan Arc; its TaskData clones share it.
-                        Arc::ptr_eq(&current.final_plan, &task_data.final_plan)
-                    })
-                },
-                Err(Arc::new(exec_datafusion_err!(
-                    "Coordinator channel closed for task {key:?}"
-                ))),
-            ) {
-                task_data_entries.invalidate(&key).await;
-            }
         });
 
         let load_info_stream = FuturesUnordered::from_iter(load_info_rxs)
@@ -373,6 +366,23 @@ impl Worker {
     }
 }
 
+/// Removes the task entry owned by this coordinator channel when the channel's background task
+/// terminates, without disturbing a newer replacement installed by a retry.
+struct TaskEntryCleanupGuard {
+    entries: Arc<TaskDataEntries>,
+    key: TaskKey,
+    final_plan: Arc<OnceLockResult<Arc<dyn ExecutionPlan>>>,
+}
+
+impl Drop for TaskEntryCleanupGuard {
+    fn drop(&mut self) {
+        self.entries.remove_if(&self.key, |_, current| {
+            // Each setup creates a fresh final_plan Arc; its TaskData clones share it.
+            Arc::ptr_eq(&current.data.final_plan, &self.final_plan)
+        });
+    }
+}
+
 /// Finds all consumed dynamic filters for the completed task report.
 ///
 /// Note that it's possible that a dynamic filter is consumed by the leaf, updated by
@@ -401,7 +411,7 @@ fn build_task_completed_dynamic_filters(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TaskKey;
+    use crate::{ExecuteTaskRequest, ProducerHead, TaskKey};
     use datafusion::arrow::datatypes::Schema;
     use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
     use std::time::Duration;
@@ -411,21 +421,11 @@ mod tests {
     #[tokio::test]
     async fn coordinator_eos_releases_unexecuted_task() -> Result<()> {
         let worker = Worker::default();
-        let request = SetPlanRequest {
-            task_key: TaskKey {
-                query_id: Uuid::nil(),
-                stage_id: 0,
-                task_number: 0,
-            },
-            task_count: 1,
-            plan: MaybeEncoded::Decoded(Arc::new(PlaceholderRowExec::new(Arc::new(
-                Schema::empty(),
-            )))),
-            dynamic_filter_remote_producer_ids: vec![],
-            work_unit_feed_declarations: vec![],
-            target_worker_url: Url::parse("http://worker.test").unwrap(),
-            query_start_time_ns: 0,
-        };
+        let request = test_set_plan_request(TaskKey {
+            query_id: Uuid::nil(),
+            stage_id: 0,
+            task_number: 0,
+        });
         let (control, incoming) = channel(1);
         let response = worker
             .coordinator_channel(
@@ -448,5 +448,177 @@ mod tests {
         })
         .await
         .expect("completed task retained its context without cache maintenance")
+    }
+
+    #[tokio::test]
+    async fn late_execute_task_after_eos_fails_without_retaining_entry() -> Result<()> {
+        let worker = Worker::default();
+        let task_key = TaskKey {
+            query_id: Uuid::nil(),
+            stage_id: 0,
+            task_number: 0,
+        };
+        let (control, incoming) = channel(1);
+        let response = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                test_set_plan_request(task_key),
+                ReceiverStream::new(incoming).boxed(),
+            )
+            .await?;
+        assert_eq!(worker.tasks_running().await, 1);
+
+        drop(control);
+        response.stream.try_for_each(|_| async { Ok(()) }).await?;
+        wait_for_tasks_running(&worker, 0).await;
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            worker.execute_task(test_execute_task_request(task_key)),
+        )
+        .await
+        .expect("late execute_task must fail promptly rather than waiting for a plan");
+        assert!(result.is_err());
+        assert_eq!(worker.tasks_running().await, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_before_execute_replaces_task_and_old_eos_preserves_replacement() -> Result<()> {
+        let worker = Worker::default();
+        let task_key = TaskKey {
+            query_id: Uuid::nil(),
+            stage_id: 0,
+            task_number: 0,
+        };
+
+        let (control_1, incoming_1) = channel(1);
+        let response_1 = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                test_set_plan_request(task_key),
+                ReceiverStream::new(incoming_1).boxed(),
+            )
+            .await?;
+
+        let (control_2, incoming_2) = channel(1);
+        let response_2 = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                test_set_plan_request(task_key),
+                ReceiverStream::new(incoming_2).boxed(),
+            )
+            .await?;
+        assert_eq!(worker.tasks_running().await, 1);
+
+        // Closing the superseded channel must not evict the replacement entry.
+        drop(control_1);
+        response_1.stream.try_for_each(|_| async { Ok(()) }).await?;
+        assert_eq!(worker.tasks_running().await, 1);
+
+        let (streams, _) = worker
+            .execute_task(test_execute_task_request(task_key))
+            .await?;
+        assert_eq!(streams.len(), 1);
+
+        drop(control_2);
+        response_2.stream.try_for_each(|_| async { Ok(()) }).await?;
+        wait_for_tasks_running(&worker, 0).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn second_coordinator_channel_after_execute_fails_and_preserves_active_task() -> Result<()>
+    {
+        let worker = Worker::default();
+        let task_key = TaskKey {
+            query_id: Uuid::nil(),
+            stage_id: 0,
+            task_number: 0,
+        };
+
+        let (control_1, incoming_1) = channel(1);
+        let response_1 = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                test_set_plan_request(task_key),
+                ReceiverStream::new(incoming_1).boxed(),
+            )
+            .await?;
+        let (_streams, _) = worker
+            .execute_task(test_execute_task_request(task_key))
+            .await?;
+
+        let (_control_2, incoming_2) = channel(1);
+        let result = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                test_set_plan_request(task_key),
+                ReceiverStream::new(incoming_2).boxed(),
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(worker.tasks_running().await, 1);
+
+        drop(control_1);
+        response_1.stream.try_for_each(|_| async { Ok(()) }).await?;
+        wait_for_tasks_running(&worker, 0).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_setup_does_not_leave_task_entry() {
+        let worker = Worker::from_session_builder(|_ctx: WorkerQueryContext| async {
+            exec_err!("session setup failed")
+        });
+        let task_key = TaskKey {
+            query_id: Uuid::nil(),
+            stage_id: 0,
+            task_number: 0,
+        };
+
+        let (_control, incoming) = channel(1);
+        let result = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                test_set_plan_request(task_key),
+                ReceiverStream::new(incoming).boxed(),
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(worker.tasks_running().await, 0);
+    }
+
+    fn test_set_plan_request(task_key: TaskKey) -> SetPlanRequest {
+        SetPlanRequest {
+            task_key,
+            task_count: 1,
+            plan: MaybeEncoded::Decoded(Arc::new(PlaceholderRowExec::new(Arc::new(
+                Schema::empty(),
+            )))),
+            dynamic_filter_remote_producer_ids: vec![],
+            work_unit_feed_declarations: vec![],
+            target_worker_url: Url::parse("http://worker.test").unwrap(),
+            query_start_time_ns: 0,
+        }
+    }
+
+    fn test_execute_task_request(task_key: TaskKey) -> ExecuteTaskRequest {
+        ExecuteTaskRequest {
+            task_key,
+            target_partition_start: 0,
+            target_partition_end: 1,
+            producer_head: ProducerHead::None,
+        }
+    }
+
+    async fn wait_for_tasks_running(worker: &Worker, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while worker.tasks_running().await != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker did not reach expected task count in time");
     }
 }

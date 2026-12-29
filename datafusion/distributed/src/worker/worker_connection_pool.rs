@@ -120,12 +120,8 @@ impl WorkerConnectionPool {
             let metrics = self.metrics.clone();
             let ctx = Arc::clone(ctx);
 
-            // The relevant entry from `task_data_entries` needs to be eagerly retrieved, it cannot be
-            // left for until someone decides to start polling the returned `BoxStream`, otherwise,
-            // there's risk that the entry is evicted by Moka's TTL, and by the time the returned stream
-            // is polled, the entry might not be there.
-            //
-            // Note that this does not start polling the returned streams, it just instantiates them.
+            // Instantiate the worker streams eagerly without polling them so the partition slots
+            // are populated before consumers start pulling.
             let streams_task = SpawnedTask::spawn(async move {
                 let request = ExecuteTaskRequest {
                     task_key,

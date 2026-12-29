@@ -1,27 +1,44 @@
 use crate::protocol::LocalWorkerContext;
-use crate::worker::{SingleWriteMultiRead, WorkerSessionBuilder};
+use crate::worker::WorkerSessionBuilder;
 use crate::{DefaultSessionBuilder, TaskData, TaskKey};
-use datafusion::common::DataFusionError;
+use dashmap::DashMap;
 use datafusion::execution::runtime_env::RuntimeEnv;
-use moka::future::Cache;
 use std::borrow::Cow;
 use std::sync::Arc;
 #[cfg(feature = "integration")]
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use url::Url;
 
-const TASK_CACHE_TTI: Duration = Duration::from_mins(10);
+pub(crate) struct TaskEntry {
+    pub(crate) data: TaskData,
+    read_started: AtomicBool,
+}
 
-pub(crate) type ResultTaskData = Result<TaskData, Arc<DataFusionError>>;
-pub(crate) type TaskDataEntries = Cache<TaskKey, Arc<SingleWriteMultiRead<ResultTaskData>>>;
+impl TaskEntry {
+    pub(crate) fn new(data: TaskData) -> Self {
+        Self {
+            data,
+            read_started: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn mark_read_started(&self) {
+        self.read_started.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_read_started(&self) -> bool {
+        self.read_started.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) type TaskDataEntries = DashMap<TaskKey, TaskEntry>;
 
 #[derive(Clone)]
 pub struct Worker {
     pub(super) runtime: Arc<RuntimeEnv>,
-    /// Shares task state across partition requests. Coordinator-channel termination releases
-    /// the stored task resources; time-to-idle eviction provides fallback cleanup for entries
-    /// left by abandoned setup requests.
+    /// Active task state keyed by [TaskKey]. Entries are inserted once coordinator-channel setup
+    /// succeeds and removed when that coordinator channel terminates.
     pub(crate) task_data_entries: Arc<TaskDataEntries>,
     pub(super) session_builder: Arc<dyn WorkerSessionBuilder + Send + Sync>,
     pub(crate) max_message_size: Option<usize>,
@@ -32,10 +49,9 @@ pub struct Worker {
 
 impl Default for Worker {
     fn default() -> Self {
-        let cache = Cache::builder().time_to_idle(TASK_CACHE_TTI).build();
         Self {
             runtime: Arc::new(RuntimeEnv::default()),
-            task_data_entries: Arc::new(cache),
+            task_data_entries: Arc::new(DashMap::new()),
             session_builder: Arc::new(DefaultSessionBuilder),
             max_message_size: Some(usize::MAX),
             version: Cow::Borrowed(""),
@@ -101,13 +117,10 @@ impl Worker {
         }
     }
 
-    /// Returns the number of cached task entries currently held by this worker.
+    /// Returns the number of active task entries currently held by this worker.
     #[cfg(any(test, feature = "integration"))]
     pub async fn tasks_running(&self) -> usize {
-        // Use `run_pending_tasks()` to migigate inaccuracy from potential stale
-        // `entry_count()` task data.
-        self.task_data_entries.run_pending_tasks().await;
-        self.task_data_entries.entry_count() as usize
+        self.task_data_entries.len()
     }
 
     /// Returns the number of live worker-to-coordinator streams.
