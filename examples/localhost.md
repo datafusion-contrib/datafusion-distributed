@@ -19,11 +19,11 @@ git lfs checkout
 In two different terminals spawn two workers
 
 ```shell
-cargo run --example localhost_worker -- 8080
+cargo run -p datafusion-distributed-examples --example localhost_worker -- 8080
 ```
 
 ```shell
-cargo run --example localhost_worker -- 8081
+cargo run -p datafusion-distributed-examples --example localhost_worker -- 8081
 ```
 
 The positional numeric argument is the port in which each worker will listen to.
@@ -33,7 +33,7 @@ The positional numeric argument is the port in which each worker will listen to.
 Now, DataFusion queries can be issued using these workers as part of the cluster.
 
 ```shell
-cargo run --example localhost_run -- 'SELECT count(*), "MinTemp" FROM weather GROUP BY "MinTemp"' --cluster-ports 8080,8081
+cargo run -p datafusion-distributed-examples --example localhost_run -- 'SELECT count(*), "MinTemp" FROM weather GROUP BY "MinTemp"' --cluster-ports 8080,8081
 ```
 
 The head stage (the one that outputs data to the user) will be executed locally in the same process as that `cargo run`
@@ -42,7 +42,7 @@ command, but further stages will be delegated to the workers running on ports 80
 Additionally, the `--explain` flag can be passed to render the distributed plan:
 
 ```shell
-cargo run --example localhost_run -- 'SELECT count(*), "MinTemp" FROM weather GROUP BY "MinTemp"' --cluster-ports 8080,8081 --show-distributed-plan
+cargo run -p datafusion-distributed-examples --example localhost_run -- 'SELECT count(*), "MinTemp" FROM weather GROUP BY "MinTemp"' --cluster-ports 8080,8081 --show-distributed-plan
 ```
 
 ### Available tables
@@ -95,17 +95,17 @@ For an example of worker version filtering during rolling deployments, see `loca
 ### Spawning versioned workers
 
 ```shell
-cargo run --example localhost_versioned_worker -- 8080 --version v2
+cargo run -p datafusion-distributed-examples --example localhost_versioned_worker -- 8080 --version v2
 ```
 
 ```shell
-cargo run --example localhost_versioned_worker -- 8081 --version v2
+cargo run -p datafusion-distributed-examples --example localhost_versioned_worker -- 8081 --version v2
 ```
 
 ### Running with version filtering
 
 ```shell
-cargo run --example localhost_versioned_run -- 'SELECT count(*), "MinTemp" FROM weather GROUP BY "MinTemp"' --cluster-ports 8080,8081 --version v2
+cargo run -p datafusion-distributed-examples --example localhost_versioned_run -- 'SELECT count(*), "MinTemp" FROM weather GROUP BY "MinTemp"' --cluster-ports 8080,8081 --version v2
 ```
 
 Workers that don't match the requested version are excluded from the cluster.

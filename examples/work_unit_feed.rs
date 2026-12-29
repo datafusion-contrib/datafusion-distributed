@@ -8,8 +8,8 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo run --features integration --example work_unit_feed "SELECT count(*) AS cnt, task FROM scan(2, '3,1', '2', '4', '1,1') GROUP BY task ORDER BY task"
-//! cargo run --features integration --example work_unit_feed "SELECT * FROM scan(2, '3,1', '2', '4', '1,1') ORDER BY task, partition" --show-distributed-plan
+//! cargo run -p datafusion-distributed-examples --example work_unit_feed "SELECT count(*) AS cnt, task FROM scan(2, '3,1', '2', '4', '1,1') GROUP BY task ORDER BY task"
+//! cargo run -p datafusion-distributed-examples --example work_unit_feed "SELECT * FROM scan(2, '3,1', '2', '4', '1,1') ORDER BY task, partition" --show-distributed-plan
 //! ```
 
 use arrow::array::{ArrayRef, Int64Array, RecordBatch};

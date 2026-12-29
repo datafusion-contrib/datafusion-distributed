@@ -35,9 +35,9 @@
 //!
 //! Run this example with (from the repo root, so the `testdata/weather` files resolve):
 //! ```bash
-//! cargo run --features integration --example custom_distributed_partial_reduction_tree "SELECT \"RainToday\", count(*) FROM weather GROUP BY \"RainToday\"" --show-distributed-plan
-//! cargo run --features integration --example custom_distributed_partial_reduction_tree "SELECT \"RainToday\", count(*) FROM weather GROUP BY \"RainToday\""
-//! cargo run --features integration --example custom_distributed_partial_reduction_tree "SELECT \"RainToday\", avg(\"MinTemp\") FROM weather GROUP BY \"RainToday\"" --leaf-tasks 3 --mid-tasks 2
+//! cargo run -p datafusion-distributed-examples --example custom_distributed_partial_reduction_tree "SELECT \"RainToday\", count(*) FROM weather GROUP BY \"RainToday\"" --show-distributed-plan
+//! cargo run -p datafusion-distributed-examples --example custom_distributed_partial_reduction_tree "SELECT \"RainToday\", count(*) FROM weather GROUP BY \"RainToday\""
+//! cargo run -p datafusion-distributed-examples --example custom_distributed_partial_reduction_tree "SELECT \"RainToday\", avg(\"MinTemp\") FROM weather GROUP BY \"RainToday\"" --leaf-tasks 3 --mid-tasks 2
 //! ```
 
 use arrow::util::pretty::pretty_format_batches;

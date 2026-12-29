@@ -2592,7 +2592,6 @@ dependencies = [
  "prost",
  "rand 0.9.5",
  "sketches-ddsketch",
- "structopt",
  "sysinfo",
  "test-case",
  "tokio",
@@ -2662,6 +2661,27 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+ "url",
+]
+
+[[package]]
+name = "datafusion-distributed-examples"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "dashmap",
+ "datafusion",
+ "datafusion-distributed",
+ "datafusion-proto",
+ "futures",
+ "hyper-util",
+ "prost",
+ "structopt",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tower",
  "url",
 ]
 

@@ -22,13 +22,13 @@ git lfs checkout
 The `--show-distributed-plan` flag can be passed to render the distributed plan:
 
 ```shell
-cargo run --example in_memory_cluster -- 'SELECT count(*), "MinTemp" FROM weather GROUP BY "MinTemp"' --show-distributed-plan
+cargo run -p datafusion-distributed-examples --example in_memory_cluster -- 'SELECT count(*), "MinTemp" FROM weather GROUP BY "MinTemp"' --show-distributed-plan
 ```
 
 Not passing the flag will execute the query:
 
 ```shell
-cargo run --example in_memory_cluster -- 'SELECT count(*), "MinTemp" FROM weather GROUP BY "MinTemp"'
+cargo run -p datafusion-distributed-examples --example in_memory_cluster -- 'SELECT count(*), "MinTemp" FROM weather GROUP BY "MinTemp"'
 ```
 
 ### Available tables

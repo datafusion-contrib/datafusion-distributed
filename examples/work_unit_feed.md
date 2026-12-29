@@ -44,7 +44,7 @@ partition.
 
 ```bash
 cargo run \
-  --features integration \
+  -p datafusion-distributed-examples \
   --example work_unit_feed \
   "SELECT * FROM scan(2, '3,1', '2', '4', '1,1') ORDER BY task, partition" \
   --show-distributed-plan
@@ -67,7 +67,7 @@ The four partition arguments are split across the two requested tasks (two parti
 
 ```bash
 cargo run \
-  --features integration \
+  -p datafusion-distributed-examples \
   --example work_unit_feed \
   "SELECT count(*) as cnt, task FROM scan(2, '3,1', '2', '4', '1,1') GROUP BY task ORDER BY task"
 ```
