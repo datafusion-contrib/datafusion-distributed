@@ -12,10 +12,6 @@ inputs:
 runs:
   using: 'composite'
   steps:
-    - name: Free up disk space
-      shell: bash
-      run: ${{ github.action_path }}/free_disk_space.sh
-
     - name: Install mold linker
       if: runner.os == 'Linux'
       uses: taiki-e/install-action@v2
@@ -27,9 +23,8 @@ runs:
       shell: bash
       run: echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
-    - uses: dtolnay/rust-toolchain@stable
+    - uses: dtolnay/rust-toolchain@master
       with:
-        toolchain: stable
         targets: ${{ inputs.targets }}
         components: ${{ inputs.components }}
 
