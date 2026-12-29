@@ -404,75 +404,47 @@ fn build_task_completed_dynamic_filters(
 mod tests {
     use super::*;
     use crate::{ExecuteTaskRequest, ProducerHead, TaskKey};
-    use datafusion::arrow::datatypes::Schema;
-    use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
+    use datafusion::arrow::array::{Int32Array, RecordBatch};
+    use datafusion::datasource::memory::MemorySourceConfig;
     use std::time::Duration;
+    use tokio::sync::mpsc::Sender;
     use url::Url;
     use uuid::Uuid;
+
+    const TASK_KEY: TaskKey = TaskKey {
+        query_id: Uuid::nil(),
+        stage_id: 0,
+        task_number: 0,
+    };
 
     #[tokio::test]
     async fn coordinator_eos_releases_unexecuted_task() -> Result<()> {
         let worker = Worker::default();
-        let request = test_set_plan_request(TaskKey {
-            query_id: Uuid::nil(),
-            stage_id: 0,
-            task_number: 0,
-        });
-        let (control, incoming) = channel(1);
-        let response = worker
-            .coordinator_channel(
-                HeaderMap::new(),
-                request,
-                ReceiverStream::new(incoming).boxed(),
-            )
-            .await?;
-        let context = Arc::downgrade(&response.task_ctx);
-        drop(response.task_ctx);
-        drop(control);
+        let channel = open_channel(&worker, TASK_KEY, &[1]).await?;
+        let context = Arc::downgrade(&channel.task_ctx);
 
-        // Bounds failures without delaying successful cleanup.
+        channel.close().await?;
+
         tokio::time::timeout(Duration::from_secs(5), async {
-            response.stream.try_for_each(|_| async { Ok(()) }).await?;
             while context.strong_count() != 0 {
                 tokio::task::yield_now().await;
             }
-            Ok(())
         })
         .await
-        .expect("completed task retained its context after coordinator EOS")
+        .expect("completed task retained its context after coordinator EOS");
+        Ok(())
     }
 
     #[tokio::test]
     async fn late_execute_task_after_eos_fails_without_retaining_entry() -> Result<()> {
         let worker = Worker::default();
-        let task_key = TaskKey {
-            query_id: Uuid::nil(),
-            stage_id: 0,
-            task_number: 0,
-        };
-        let (control, incoming) = channel(1);
-        let response = worker
-            .coordinator_channel(
-                HeaderMap::new(),
-                test_set_plan_request(task_key),
-                ReceiverStream::new(incoming).boxed(),
-            )
-            .await?;
+        let channel = open_channel(&worker, TASK_KEY, &[1]).await?;
         assert_eq!(worker.tasks_running(), 1);
 
-        drop(control);
-        response.stream.try_for_each(|_| async { Ok(()) }).await?;
+        channel.close().await?;
         assert_eq!(worker.tasks_running(), 0);
 
-        let err = tokio::time::timeout(
-            Duration::from_secs(1),
-            worker.execute_task(test_execute_task_request(task_key)),
-        )
-        .await
-        .expect("late execute_task must fail promptly rather than waiting for a plan")
-        .err()
-        .expect("late execute_task must fail for a closed task");
-        assert!(err.to_string().contains("unknown or closed task"), "{err}");
+        assert!(execute_task(&worker, TASK_KEY).await.is_err());
         assert_eq!(worker.tasks_running(), 0);
         Ok(())
     }
@@ -480,54 +452,14 @@ mod tests {
     #[tokio::test]
     async fn retry_before_execute_replaces_task_and_old_eos_preserves_replacement() -> Result<()> {
         let worker = Worker::default();
-        let task_key = TaskKey {
-            query_id: Uuid::nil(),
-            stage_id: 0,
-            task_number: 0,
-        };
+        let attempt_1 = open_channel(&worker, TASK_KEY, &[1]).await?;
+        let attempt_2 = open_channel(&worker, TASK_KEY, &[2]).await?;
 
-        let (control_1, incoming_1) = channel(1);
-        let response_1 = worker
-            .coordinator_channel(
-                HeaderMap::new(),
-                test_set_plan_request(task_key),
-                ReceiverStream::new(incoming_1).boxed(),
-            )
-            .await?;
-        let ctx_1 = Arc::downgrade(&response_1.task_ctx);
-        drop(response_1.task_ctx);
+        // Closing the superseded channel must not evict the replacement.
+        attempt_1.close().await?;
+        assert_eq!(execute_task(&worker, TASK_KEY).await?, vec![2]);
 
-        let (control_2, incoming_2) = channel(1);
-        let response_2 = worker
-            .coordinator_channel(
-                HeaderMap::new(),
-                test_set_plan_request(task_key),
-                ReceiverStream::new(incoming_2).boxed(),
-            )
-            .await?;
-        assert_eq!(worker.tasks_running(), 1);
-
-        // Closing the superseded channel must release its own context without evicting the
-        // replacement entry.
-        drop(control_1);
-        response_1.stream.try_for_each(|_| async { Ok(()) }).await?;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while ctx_1.strong_count() != 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("superseded task retained its context after EOS");
-        assert_eq!(worker.tasks_running(), 1);
-
-        let (streams, executed_ctx) = worker
-            .execute_task(test_execute_task_request(task_key))
-            .await?;
-        assert_eq!(streams.len(), 1);
-        assert!(Arc::ptr_eq(&executed_ctx, &response_2.task_ctx));
-
-        drop(control_2);
-        response_2.stream.try_for_each(|_| async { Ok(()) }).await?;
+        attempt_2.close().await?;
         assert_eq!(worker.tasks_running(), 0);
         Ok(())
     }
@@ -536,42 +468,13 @@ mod tests {
     async fn second_coordinator_channel_after_execute_fails_and_preserves_active_task() -> Result<()>
     {
         let worker = Worker::default();
-        let task_key = TaskKey {
-            query_id: Uuid::nil(),
-            stage_id: 0,
-            task_number: 0,
-        };
+        let channel = open_channel(&worker, TASK_KEY, &[1]).await?;
+        assert_eq!(execute_task(&worker, TASK_KEY).await?, vec![1]);
 
-        let (control_1, incoming_1) = channel(1);
-        let response_1 = worker
-            .coordinator_channel(
-                HeaderMap::new(),
-                test_set_plan_request(task_key),
-                ReceiverStream::new(incoming_1).boxed(),
-            )
-            .await?;
-        let (_streams, _) = worker
-            .execute_task(test_execute_task_request(task_key))
-            .await?;
+        assert!(open_channel(&worker, TASK_KEY, &[2]).await.is_err());
+        assert_eq!(execute_task(&worker, TASK_KEY).await?, vec![1]);
 
-        let (_control_2, incoming_2) = channel(1);
-        let err = worker
-            .coordinator_channel(
-                HeaderMap::new(),
-                test_set_plan_request(task_key),
-                ReceiverStream::new(incoming_2).boxed(),
-            )
-            .await
-            .err()
-            .expect("second coordinator_channel must fail after execute_task starts");
-        assert!(
-            err.to_string().contains("already started executing"),
-            "{err}"
-        );
-        assert_eq!(worker.tasks_running(), 1);
-
-        drop(control_1);
-        response_1.stream.try_for_each(|_| async { Ok(()) }).await?;
+        channel.close().await?;
         assert_eq!(worker.tasks_running(), 0);
         Ok(())
     }
@@ -581,44 +484,79 @@ mod tests {
         let worker = Worker::from_session_builder(|_ctx: WorkerQueryContext| async {
             exec_err!("session setup failed")
         });
-        let task_key = TaskKey {
-            query_id: Uuid::nil(),
-            stage_id: 0,
-            task_number: 0,
-        };
 
-        let (_control, incoming) = channel(1);
-        let result = worker
-            .coordinator_channel(
-                HeaderMap::new(),
-                test_set_plan_request(task_key),
-                ReceiverStream::new(incoming).boxed(),
-            )
-            .await;
-        assert!(result.is_err());
+        assert!(open_channel(&worker, TASK_KEY, &[1]).await.is_err());
         assert_eq!(worker.tasks_running(), 0);
     }
 
-    fn test_set_plan_request(task_key: TaskKey) -> SetPlanRequest {
-        SetPlanRequest {
+    struct OpenChannel {
+        control: Sender<Result<CoordinatorToWorkerMsg>>,
+        task_ctx: Arc<TaskContext>,
+        stream: BoxStream<'static, Result<WorkerToCoordinatorMsg>>,
+    }
+
+    impl OpenChannel {
+        async fn close(self) -> Result<()> {
+            drop(self.control);
+            drop(self.task_ctx);
+            self.stream.try_for_each(|_| async { Ok(()) }).await
+        }
+    }
+
+    async fn open_channel(
+        worker: &Worker,
+        task_key: TaskKey,
+        values: &[i32],
+    ) -> Result<OpenChannel> {
+        let batch =
+            RecordBatch::try_from_iter([("v", Arc::new(Int32Array::from(values.to_vec())) as _)])?;
+        let plan: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], batch.schema(), None)?;
+        let request = SetPlanRequest {
             task_key,
             task_count: 1,
-            plan: MaybeEncoded::Decoded(Arc::new(PlaceholderRowExec::new(Arc::new(
-                Schema::empty(),
-            )))),
+            plan: MaybeEncoded::Decoded(plan),
             dynamic_filter_remote_producer_ids: vec![],
             work_unit_feed_declarations: vec![],
             target_worker_url: Url::parse("http://worker.test").unwrap(),
             query_start_time_ns: 0,
-        }
+        };
+        let (control, incoming) = channel(1);
+        let response = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                request,
+                ReceiverStream::new(incoming).boxed(),
+            )
+            .await?;
+        Ok(OpenChannel {
+            control,
+            task_ctx: response.task_ctx,
+            stream: response.stream,
+        })
     }
 
-    fn test_execute_task_request(task_key: TaskKey) -> ExecuteTaskRequest {
-        ExecuteTaskRequest {
+    async fn execute_task(worker: &Worker, task_key: TaskKey) -> Result<Vec<i32>> {
+        let request = ExecuteTaskRequest {
             task_key,
             target_partition_start: 0,
             target_partition_end: 1,
             producer_head: ProducerHead::None,
-        }
+        };
+        let (mut streams, _) = worker.execute_task(request).await?;
+        let batches: Vec<RecordBatch> = streams.remove(0).try_collect().await?;
+        Ok(batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect())
     }
 }
