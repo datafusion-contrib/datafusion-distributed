@@ -1,10 +1,9 @@
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
 #[cfg(feature = "s3")]
 use aws_credential_types::provider::ProvideCredentials;
-use datafusion::common::{Result, exec_datafusion_err, exec_err};
+use datafusion::common::{HashMap, Result, exec_datafusion_err, exec_err};
 #[cfg(feature = "s3")]
 use datafusion::object_store::StaticCredentialProvider;
 #[cfg(feature = "s3")]
