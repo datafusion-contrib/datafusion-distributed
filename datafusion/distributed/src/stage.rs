@@ -9,15 +9,16 @@ use crate::{
 use crate::{NetworkBoundary, NetworkBoundaryExt};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::DataFusionError;
+use datafusion::common::format::MetricCategory;
 use datafusion::common::stats::Precision;
-use datafusion::common::{HashMap, Statistics, config_err};
+use datafusion::common::{HashMap, Statistics, config_err, human_readable_size};
 use datafusion::common::{exec_err, plan_err};
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_expr_common::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
-use datafusion::physical_plan::metrics::{Label, Metric, MetricsSet};
+use datafusion::physical_plan::metrics::{Label, Metric, MetricValue, MetricsSet};
 use datafusion::physical_plan::{
     ColumnStatistics, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, StatisticsArgs,
     StatisticsContext, displayable,
@@ -538,6 +539,9 @@ fn aggregate_by_task_id(metrics: &MetricsSet) -> MetricsSet {
                     None, // no partition
                     labels,
                 );
+                if let Some(category) = metric.metric_category() {
+                    accum = accum.with_category(category);
+                }
                 accum.value_mut().aggregate(metric.value());
                 accum
             });
@@ -595,8 +599,8 @@ pub(crate) fn format_each_metric_by_task(metrics: &MetricsSet) -> Vec<String> {
         let name = m.value().name();
         let task_id = find_task_id_label(m).map(|l| l.value());
         let entry = match task_id {
-            Some(id) => format!("{id}:{}", m.value()),
-            None => m.value().to_string(),
+            Some(id) => format!("{id}:{}", format_metric_value(m)),
+            None => format_metric_value(m),
         };
         match groups.last_mut() {
             Some((n, _, entries)) if *n == name => entries.push(entry),
@@ -611,6 +615,20 @@ pub(crate) fn format_each_metric_by_task(metrics: &MetricsSet) -> Vec<String> {
             false => format!("{name}={}", entries.join(", ")),
         })
         .collect()
+}
+
+/// Formats the value of `metric` without its name or labels, rendering byte metrics as sizes
+/// (e.g., "3.0 KB") the same way the [Display](std::fmt::Display) of [Metric] does.
+fn format_metric_value(metric: &Metric) -> String {
+    match (metric.metric_category(), metric.value()) {
+        (Some(MetricCategory::Bytes), MetricValue::Count { count, .. }) => {
+            human_readable_size(count.value())
+        }
+        (Some(MetricCategory::Bytes), MetricValue::Gauge { gauge, .. }) => {
+            human_readable_size(gauge.value())
+        }
+        (_, value) => value.to_string(),
+    }
 }
 
 /// Wraps a formatted metrics string into the `, metrics=[...]` suffix used in plan displays.
@@ -1121,6 +1139,25 @@ mod tests {
         ))
     }
 
+    /// Builds a `bytes_scanned` count tagged as bytes, optionally tagged with a task id.
+    fn bytes_scanned(bytes: usize, task_id: Option<u64>) -> Arc<Metric> {
+        let count = Count::new();
+        count.add(bytes);
+        let labels = task_id
+            .map(|id| {
+                vec![Label::new(
+                    DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
+                    id.to_string(),
+                )]
+            })
+            .unwrap_or_default();
+        let value = MetricValue::Count {
+            name: "bytes_scanned".into(),
+            count,
+        };
+        Arc::new(Metric::new_with_labels(value, None, labels).with_category(MetricCategory::Bytes))
+    }
+
     fn metrics_set(metrics: impl IntoIterator<Item = Arc<Metric>>) -> MetricsSet {
         let mut set = MetricsSet::new();
         for m in metrics {
@@ -1140,6 +1177,21 @@ mod tests {
             format_metrics_by_task(&set),
             "output_rows={0:100, 1:150, 2:200}"
         );
+    }
+
+    #[test]
+    fn format_metrics_by_task_renders_per_task_bytes_as_sizes() {
+        let set = metrics_set([bytes_scanned(2048, Some(0)), bytes_scanned(1034, Some(1))]);
+        assert_eq!(
+            format_metrics_by_task(&set),
+            "bytes_scanned={0:2.0 KB, 1:1034.0 B}"
+        );
+    }
+
+    #[test]
+    fn format_metrics_by_task_renders_total_bytes_as_a_size() {
+        let set = metrics_set([bytes_scanned(2048, None), bytes_scanned(1034, None)]);
+        assert_eq!(format_metrics_by_task(&set), "bytes_scanned=3.0 KB");
     }
 
     #[test]

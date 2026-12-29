@@ -162,11 +162,12 @@ fn extend_with_task_id_label(out: &mut MetricsSet, metrics: &MetricsSet, task_id
         let mut labels = Vec::with_capacity(metric.labels().len() + 1);
         labels.extend_from_slice(metric.labels());
         labels.push(task_id_label.clone());
-        Arc::new(Metric::new_with_labels(
-            metric.value().clone(),
-            metric.partition(),
-            labels,
-        ))
+        let mut labelled =
+            Metric::new_with_labels(metric.value().clone(), metric.partition(), labels);
+        if let Some(category) = metric.metric_category() {
+            labelled = labelled.with_category(category);
+        }
+        Arc::new(labelled)
     }));
 }
 
@@ -332,6 +333,7 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::common::HashMap;
+    use datafusion::common::format::MetricCategory;
     use datafusion::execution::SessionStateBuilder;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::metrics::{Count, Label, Metric, MetricValue, MetricsSet};
@@ -655,11 +657,10 @@ mod tests {
         let count = Count::new();
         count.add(1234);
         let labels = vec![Label::new("operator", "scan")];
-        metrics_set.push(Arc::new(Metric::new_with_labels(
-            MetricValue::OutputRows(count),
-            Some(0),
-            labels,
-        )));
+        metrics_set.push(Arc::new(
+            Metric::new_with_labels(MetricValue::OutputRows(count), Some(0), labels)
+                .with_category(MetricCategory::Rows),
+        ));
 
         let task_id = 42;
         let annotated = annotate_metrics_set_with_task_id(&metrics_set, task_id);
@@ -679,6 +680,9 @@ mod tests {
 
         // Verify partition is preserved
         assert_eq!(metric.partition(), Some(0));
+
+        // Verify category is preserved
+        assert_eq!(metric.metric_category(), Some(MetricCategory::Rows));
 
         // Verify original labels are preserved and task_id label is added
         let labels: Vec<_> = metric.labels().iter().collect();

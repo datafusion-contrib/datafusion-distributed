@@ -14,6 +14,8 @@ pub struct Metric {
     pub labels: ::prost::alloc::vec::Vec<Label>,
     #[prost(uint64, optional, tag = "2")]
     pub partition: ::core::option::Option<u64>,
+    #[prost(string, optional, tag = "3")]
+    pub category: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(
         oneof = "metric::Value",
         tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35"

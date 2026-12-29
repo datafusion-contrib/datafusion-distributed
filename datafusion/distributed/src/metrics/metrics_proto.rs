@@ -1,5 +1,6 @@
 use crate::metrics::generated::metrics as pb;
 use chrono::DateTime;
+use datafusion::common::format::MetricCategory;
 use datafusion::common::{internal_datafusion_err, internal_err};
 use datafusion::error::DataFusionError;
 use datafusion::physical_plan::metrics::{Count, Gauge, Label, Time, Timestamp};
@@ -12,8 +13,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::{
-    AvgLatencyMetric, BytesCounterMetric, FirstLatencyMetric, MaxGaugeMetric, MaxLatencyMetric,
-    MinLatencyMetric, P50LatencyMetric, P75LatencyMetric, P95LatencyMetric, P99LatencyMetric,
+    AvgLatencyMetric, FirstLatencyMetric, MaxGaugeMetric, MaxLatencyMetric, MinLatencyMetric,
+    P50LatencyMetric, P75LatencyMetric, P95LatencyMetric, P99LatencyMetric,
 };
 
 /// df_metrics_set_to_proto converts a [MetricsSet] to a [pb::MetricsSet].
@@ -87,37 +88,44 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
             value: label.value().to_string(),
         })
         .collect();
+    let category = metric.metric_category().map(|p| p.to_string());
 
     match metric.value() {
         MetricValue::OutputRows(rows) => Ok(pb::Metric {
             value: Some(pb::metric::Value::OutputRows(pb::OutputRows { value: rows.value() as u64 })),
             partition,
             labels,
+            category,
         }),
         MetricValue::ElapsedCompute(time) => Ok(pb::Metric {
             value: Some(pb::metric::Value::ElapsedCompute(pb::ElapsedCompute { value: time.value() as u64 })),
             partition,
             labels,
+            category,
         }),
         MetricValue::SpillCount(count) => Ok(pb::Metric {
             value: Some(pb::metric::Value::SpillCount(pb::SpillCount { value: count.value() as u64 })),
             partition,
             labels,
+            category,
         }),
         MetricValue::SpilledBytes(count) => Ok(pb::Metric {
             value: Some(pb::metric::Value::SpilledBytes(pb::SpilledBytes { value: count.value() as u64 })),
             partition,
             labels,
+            category,
         }),
         MetricValue::SpilledRows(count) => Ok(pb::Metric {
             value: Some(pb::metric::Value::SpilledRows(pb::SpilledRows { value: count.value() as u64 })),
             partition,
             labels,
+            category,
         }),
         MetricValue::CurrentMemoryUsage(gauge) => Ok(pb::Metric {
             value: Some(pb::metric::Value::CurrentMemoryUsage(pb::CurrentMemoryUsage { value: gauge.value() as u64 })),
             partition,
             labels,
+            category,
         }),
         MetricValue::Count { name, count } => Ok(pb::Metric {
             value: Some(pb::metric::Value::Count(pb::NamedCount {
@@ -126,6 +134,7 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
             })),
             partition,
             labels,
+            category,
         }),
         MetricValue::Gauge { name, gauge } => Ok(pb::Metric {
             value: Some(pb::metric::Value::Gauge(pb::NamedGauge {
@@ -134,6 +143,7 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
             })),
             partition,
             labels,
+            category,
         }),
         MetricValue::PeakMemoryUsage { name, gauge } => Ok(pb::Metric {
             value: Some(pb::metric::Value::PeakMemoryUsage(pb::PeakMemoryUsage {
@@ -142,6 +152,7 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
             })),
             partition,
             labels,
+            category,
         }),
         MetricValue::Time { name, time } => Ok(pb::Metric {
             value: Some(pb::metric::Value::Time(pb::NamedTime {
@@ -150,6 +161,7 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
             })),
             partition,
             labels,
+            category,
         }),
         MetricValue::StartTimestamp(timestamp) => Ok(pb::Metric {
             value: Some(pb::metric::Value::StartTimestamp(pb::StartTimestamp {
@@ -163,6 +175,7 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
             })),
             partition,
             labels,
+            category,
         }),
         MetricValue::EndTimestamp(timestamp) => Ok(pb::Metric {
             value: Some(pb::metric::Value::EndTimestamp(pb::EndTimestamp {
@@ -176,6 +189,7 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
             })),
             partition,
             labels,
+            category,
         }),
         MetricValue::Custom { name, value } => {
             if let Some(min) = value.as_any().downcast_ref::<MinLatencyMetric>() {
@@ -186,6 +200,7 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
                     })),
                     partition,
                     labels,
+                    category,
                 })
             } else if let Some(max) = value.as_any().downcast_ref::<MaxLatencyMetric>() {
                 Ok(pb::Metric {
@@ -195,6 +210,7 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
                     })),
                     partition,
                     labels,
+                    category,
                 })
             } else if let Some(avg) = value.as_any().downcast_ref::<AvgLatencyMetric>() {
                 Ok(pb::Metric {
@@ -205,6 +221,7 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
                     })),
                     partition,
                     labels,
+                    category,
                 })
             } else if let Some(first) = value.as_any().downcast_ref::<FirstLatencyMetric>() {
                 Ok(pb::Metric {
@@ -214,15 +231,7 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
                     })),
                     partition,
                     labels,
-                })
-            } else if let Some(bytes) = value.as_any().downcast_ref::<BytesCounterMetric>() {
-                Ok(pb::Metric {
-                    value: Some(pb::metric::Value::CustomBytesCount(pb::BytesCount {
-                        name: name.to_string(),
-                        value: bytes.value() as u64,
-                    })),
-                    partition,
-                    labels,
+                    category,
                 })
             } else if let Some(p50) = value.as_any().downcast_ref::<P50LatencyMetric>() {
                 Ok(pb::Metric {
@@ -232,6 +241,7 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
                     })),
                     partition,
                     labels,
+                    category,
                 })
             } else if let Some(p75) = value.as_any().downcast_ref::<P75LatencyMetric>() {
                 Ok(pb::Metric {
@@ -241,6 +251,7 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
                     })),
                     partition,
                     labels,
+                    category,
                 })
             } else if let Some(p95) = value.as_any().downcast_ref::<P95LatencyMetric>() {
                 Ok(pb::Metric {
@@ -250,6 +261,7 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
                     })),
                     partition,
                     labels,
+                    category,
                 })
             } else if let Some(p99) = value.as_any().downcast_ref::<P99LatencyMetric>() {
                 Ok(pb::Metric {
@@ -259,6 +271,7 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
                     })),
                     partition,
                     labels,
+                    category,
                 })
             } else if let Some(max_gauge) = value.as_any().downcast_ref::<MaxGaugeMetric>() {
                 Ok(pb::Metric {
@@ -268,6 +281,7 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
                     })),
                     partition,
                     labels,
+                    category,
                 })
             } else {
                 internal_err!("{}", CUSTOM_METRICS_NOT_SUPPORTED)
@@ -277,11 +291,13 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
             value: Some(pb::metric::Value::OutputBytes(pb::OutputBytes { value: count.value() as u64 })),
             partition,
             labels,
+            category,
         }),
         MetricValue::OutputBatches(count) => Ok(pb::Metric {
             value: Some(pb::metric::Value::OutputBatches(pb::OutputBatches { value: count.value() as u64 })),
             partition,
             labels,
+            category,
         }),
         MetricValue::PruningMetrics { name, pruning_metrics } => Ok(pb::Metric {
             value: Some(pb::metric::Value::PruningMetrics(pb::NamedPruningMetrics {
@@ -291,6 +307,7 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
             })),
             partition,
             labels,
+            category,
         }),
         MetricValue::Ratio { name, ratio_metrics } => Ok(pb::Metric {
             value: Some(pb::metric::Value::Ratio(pb::NamedRatio {
@@ -300,6 +317,7 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
             })),
             partition,
             labels,
+            category,
         }),
     }
 }
@@ -313,294 +331,306 @@ pub fn metric_proto_to_df(metric: pb::Metric) -> Result<Arc<Metric>, DataFusionE
         .map(|proto_label| Label::new(proto_label.name, proto_label.value))
         .collect();
 
-    match metric.value {
+    let metric_category = metric.category;
+    let decoded = match metric.value {
         Some(pb::metric::Value::OutputRows(rows)) => {
             let count = Count::new();
             count.add(rows.value as usize);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::OutputRows(count),
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::ElapsedCompute(elapsed)) => {
             let time = Time::new();
             time.add_duration(std::time::Duration::from_nanos(elapsed.value));
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::ElapsedCompute(time),
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::SpillCount(spill_count)) => {
             let count = Count::new();
             count.add(spill_count.value as usize);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::SpillCount(count),
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::SpilledBytes(spilled_bytes)) => {
             let count = Count::new();
             count.add(spilled_bytes.value as usize);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::SpilledBytes(count),
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::SpilledRows(spilled_rows)) => {
             let count = Count::new();
             count.add(spilled_rows.value as usize);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::SpilledRows(count),
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::CurrentMemoryUsage(memory)) => {
             let gauge = Gauge::new();
             gauge.set(memory.value as usize);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::CurrentMemoryUsage(gauge),
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::Count(named_count)) => {
             let count = Count::new();
             count.add(named_count.value as usize);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::Count {
                     name: Cow::Owned(named_count.name),
                     count,
                 },
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::Gauge(named_gauge)) => {
             let gauge = Gauge::new();
             gauge.set(named_gauge.value as usize);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::Gauge {
                     name: Cow::Owned(named_gauge.name),
                     gauge,
                 },
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::PeakMemoryUsage(peak_memory_usage)) => {
             let gauge = Gauge::new();
             gauge.set(peak_memory_usage.value as usize);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::PeakMemoryUsage {
                     name: Cow::Owned(peak_memory_usage.name),
                     gauge,
                 },
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::Time(named_time)) => {
             let time = Time::new();
             time.add_duration(std::time::Duration::from_nanos(named_time.value));
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::Time {
                     name: Cow::Owned(named_time.name),
                     time,
                 },
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::StartTimestamp(start_ts)) => {
             let timestamp = Timestamp::new();
             if let Some(value) = start_ts.value {
                 timestamp.set(DateTime::from_timestamp_nanos(value));
             }
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::StartTimestamp(timestamp),
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::EndTimestamp(end_ts)) => {
             let timestamp = Timestamp::new();
             if let Some(value) = end_ts.value {
                 timestamp.set(DateTime::from_timestamp_nanos(value));
             }
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::EndTimestamp(timestamp),
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::OutputBytes(output_bytes)) => {
             let count = Count::new();
             count.add(output_bytes.value as usize);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::OutputBytes(count),
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::OutputBatches(output_batches)) => {
             let count = Count::new();
             count.add(output_batches.value as usize);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::OutputBatches(count),
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::PruningMetrics(named_pruning)) => {
             let pruning_metrics = DfPruningMetrics::new();
             pruning_metrics.add_pruned(named_pruning.pruned as usize);
             pruning_metrics.add_matched(named_pruning.matched as usize);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::PruningMetrics {
                     name: Cow::Owned(named_pruning.name),
                     pruning_metrics,
                 },
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::Ratio(named_ratio)) => {
             let ratio_metrics = RatioMetrics::new();
             ratio_metrics.set_part(named_ratio.part as usize);
             ratio_metrics.set_total(named_ratio.total as usize);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::Ratio {
                     name: Cow::Owned(named_ratio.name),
                     ratio_metrics,
                 },
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::CustomMinLatency(min_latency)) => {
             let value = MinLatencyMetric::from_nanos(min_latency.value as usize);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::Custom {
                     name: Cow::Owned(min_latency.name),
                     value: Arc::new(value),
                 },
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::CustomMaxLatency(max_latency)) => {
             let value = MaxLatencyMetric::from_nanos(max_latency.value as usize);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::Custom {
                     name: Cow::Owned(max_latency.name),
                     value: Arc::new(value),
                 },
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::CustomAvgLatency(avg_latency)) => {
             let value = AvgLatencyMetric::from_raw(
                 avg_latency.nanos_sum as usize,
                 avg_latency.count as usize,
             );
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::Custom {
                     name: Cow::Owned(avg_latency.name),
                     value: Arc::new(value),
                 },
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::CustomFirstLatency(first_latency)) => {
             let value = FirstLatencyMetric::from_nanos(first_latency.value as usize);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::Custom {
                     name: Cow::Owned(first_latency.name),
                     value: Arc::new(value),
                 },
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::CustomBytesCount(bytes_count)) => {
-            let value = BytesCounterMetric::from_value(bytes_count.value as usize);
-            Ok(Arc::new(Metric::new_with_labels(
-                MetricValue::Custom {
+            // Only sent by older versions; newer ones send a `Count` with a category.
+            let count = Count::new();
+            count.add(bytes_count.value as usize);
+            Ok(Metric::new_with_labels(
+                MetricValue::Count {
                     name: Cow::Owned(bytes_count.name),
-                    value: Arc::new(value),
+                    count,
                 },
                 partition,
                 labels,
-            )))
+            )
+            .with_category(MetricCategory::Bytes))
         }
         Some(pb::metric::Value::CustomP50Latency(p)) => {
             let sketch = decode_sketch(&p.sketch_bytes)?;
             let value = P50LatencyMetric::from_sketch(sketch);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::Custom {
                     name: Cow::Owned(p.name),
                     value: Arc::new(value),
                 },
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::CustomP75Latency(p)) => {
             let sketch = decode_sketch(&p.sketch_bytes)?;
             let value = P75LatencyMetric::from_sketch(sketch);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::Custom {
                     name: Cow::Owned(p.name),
                     value: Arc::new(value),
                 },
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::CustomP95Latency(p)) => {
             let sketch = decode_sketch(&p.sketch_bytes)?;
             let value = P95LatencyMetric::from_sketch(sketch);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::Custom {
                     name: Cow::Owned(p.name),
                     value: Arc::new(value),
                 },
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::CustomP99Latency(p)) => {
             let sketch = decode_sketch(&p.sketch_bytes)?;
             let value = P99LatencyMetric::from_sketch(sketch);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::Custom {
                     name: Cow::Owned(p.name),
                     value: Arc::new(value),
                 },
                 partition,
                 labels,
-            )))
+            ))
         }
         Some(pb::metric::Value::CustomMaxGauge(gauge)) => {
             let value = MaxGaugeMetric::from_value(gauge.value as usize);
-            Ok(Arc::new(Metric::new_with_labels(
+            Ok(Metric::new_with_labels(
                 MetricValue::Custom {
                     name: Cow::Owned(gauge.name),
                     value: Arc::new(value),
                 },
                 partition,
                 labels,
-            )))
+            ))
         }
         None => internal_err!("proto metric is missing the metric field"),
-    }
+    }?;
+
+    // A category this version doesn't know is dropped, so the metric itself is still reported.
+    let category = metric_category.and_then(|text| text.parse::<MetricCategory>().ok());
+    let decoded = match category {
+        Some(category) => decoded.with_category(category),
+        None => decoded,
+    };
+    Ok(Arc::new(decoded))
 }
 
 /// Decodes a [DDSketch] received from a peer, refusing bytes left over after it.
@@ -650,6 +680,12 @@ mod tests {
                 original.partition(),
                 roundtrip.partition(),
                 "partition mismatch in {test_name}"
+            );
+
+            assert_eq!(
+                original.metric_category(),
+                roundtrip.metric_category(),
+                "metric category mismatch in {test_name}"
             );
 
             assert_eq!(
@@ -1361,42 +1397,34 @@ mod tests {
     }
 
     #[test]
-    fn test_bytes_counter_metric_roundtrip() {
+    fn test_legacy_bytes_count_decodes_as_bytes_category_count() {
+        let metric = metric_proto_to_df(pb::Metric {
+            labels: vec![],
+            partition: Some(0),
+            category: None,
+            value: Some(pb::metric::Value::CustomBytesCount(pb::BytesCount {
+                name: "bytes_transferred".to_string(),
+                value: 2048,
+            })),
+        })
+        .unwrap();
+
+        assert_eq!(metric.metric_category(), Some(MetricCategory::Bytes));
+        assert_eq!(metric.to_string(), "bytes_transferred{partition=0}=2.0 KB");
+    }
+
+    #[test]
+    fn test_bytes_category_count_roundtrip() {
         let mut metrics_set = MetricsSet::new();
-        metrics_set.push(Arc::new(Metric::new(
-            MetricValue::Custom {
-                name: Cow::Borrowed("bytes_transferred"),
-                value: Arc::new(BytesCounterMetric::from_value(1_073_741_824)),
-            },
-            Some(0),
-        )));
-
-        let proto = df_metrics_set_to_proto(&metrics_set).unwrap();
-        assert_eq!(proto.metrics.len(), 1);
-
-        let rt = metrics_set_proto_to_df(proto).unwrap();
-        assert_eq!(rt.iter().count(), 1);
-
-        let orig = metrics_set.iter().next().unwrap();
-        let rt = rt.iter().next().unwrap();
-
-        match (orig.value(), rt.value()) {
-            (
-                MetricValue::Custom {
-                    name: n1,
-                    value: v1,
-                },
-                MetricValue::Custom {
-                    name: n2,
-                    value: v2,
-                },
-            ) => {
-                assert_eq!(n1.as_ref(), n2.as_ref());
-                let v1 = v1.as_any().downcast_ref::<BytesCounterMetric>().unwrap();
-                let v2 = v2.as_any().downcast_ref::<BytesCounterMetric>().unwrap();
-                assert_eq!(v1.value(), v2.value());
-            }
-            _ => panic!("expected Custom metrics"),
-        }
+        let count = Count::new();
+        count.add(512);
+        let value = MetricValue::Count {
+            name: Cow::Borrowed("category_count"),
+            count,
+        };
+        metrics_set.push(Arc::new(
+            Metric::new(value, None).with_category(MetricCategory::Bytes),
+        ));
+        test_roundtrip_helper(metrics_set, "category_count");
     }
 }

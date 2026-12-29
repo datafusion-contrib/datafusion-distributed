@@ -7,12 +7,12 @@ use crate::grpc::errors::tonic_status_to_datafusion_error;
 use crate::grpc::generated::worker::FlightAppMetadata;
 use crate::metrics::metrics_set_proto_to_df;
 use crate::{
-    BytesMetricExt, CoordinatorToWorkerMsg, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
-    ExecuteTaskRequest, FirstLatencyMetric, GetWorkerInfoRequest, GetWorkerInfoResponse,
-    LatencyMetricExt, LoadInfo, MaxLatencyMetric, MaybeEncoded, MinLatencyMetric, P50LatencyMetric,
-    P95LatencyMetric, ProducedDynamicFilter, ProducerHead, SetPlanRequest,
-    TaskCompletedDynamicFilters, TaskDynamicFilter, TaskKey, TaskMetrics, WorkUnitBatch,
-    WorkUnitFeedDeclaration, WorkUnitMsg, WorkerChannel, WorkerToCoordinatorMsg,
+    CoordinatorToWorkerMsg, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL, ExecuteTaskRequest,
+    FirstLatencyMetric, GetWorkerInfoRequest, GetWorkerInfoResponse, LatencyMetricExt, LoadInfo,
+    MaxLatencyMetric, MaybeEncoded, MinLatencyMetric, P50LatencyMetric, P95LatencyMetric,
+    ProducedDynamicFilter, ProducerHead, SetPlanRequest, TaskCompletedDynamicFilters,
+    TaskDynamicFilter, TaskKey, TaskMetrics, WorkUnitBatch, WorkUnitFeedDeclaration, WorkUnitMsg,
+    WorkerChannel, WorkerToCoordinatorMsg,
 };
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::error::FlightError;
@@ -127,12 +127,10 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
             .map(|msg| decode_worker_to_coordinator_msg(msg?))
             .boxed();
 
-        BytesMetricExt::bytes_counter(
-            MetricBuilder::new(&metrics)
-                .with_label(Label::new(DISTRIBUTED_DATAFUSION_TASK_ID_LABEL, "0")),
-            "plan_bytes_sent",
-        )
-        .add_bytes(plan_bytes_sent);
+        MetricBuilder::new(&metrics)
+            .with_label(Label::new(DISTRIBUTED_DATAFUSION_TASK_ID_LABEL, "0"))
+            .global_bytes_counter("plan_bytes_sent")
+            .add(plan_bytes_sent);
 
         // The worker may finish its response before the request ends (e.g. with metrics
         // disabled). Continue observing request-side errors until both streams finish.
@@ -148,7 +146,7 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
     ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
         // Track the total encoded size of all received messages.
         let bytes_transferred =
-            BytesMetricExt::bytes_counter(MetricBuilder::new(&metrics), "bytes_transferred");
+            MetricBuilder::new(&metrics).global_bytes_counter("bytes_transferred");
         let msg_count = MetricBuilder::new(&metrics).global_counter("msg_count");
         // Track end-to-end network latency distribution for messages that actually arrive.
         let latency_metrics = Arc::new(NetworkLatencyMetrics::new(&metrics));
@@ -209,7 +207,7 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                         latency_metrics.add_duration(delta);
                     }
                     msg_count.add(1);
-                    bytes_transferred.add_bytes(flight_data.encoded_len());
+                    bytes_transferred.add(flight_data.encoded_len());
                     Ok(flight_data)
                 })
                 .map_err(|err| FlightError::Tonic(Box::new(err)));

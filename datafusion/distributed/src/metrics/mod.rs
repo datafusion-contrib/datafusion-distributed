@@ -1,5 +1,4 @@
 mod aggregate_by_name;
-mod bytes_metric;
 pub(crate) mod generated;
 mod latency_metric;
 mod max_gauge_metric;
@@ -9,7 +8,6 @@ mod task_metrics_collector;
 mod task_metrics_rewriter;
 
 pub(crate) use aggregate_by_name::aggregate_by_name;
-pub use bytes_metric::{BytesCounterMetric, BytesMetricExt};
 pub use latency_metric::{
     AvgLatencyMetric, FirstLatencyMetric, LatencyMetricExt, MaxLatencyMetric, MinLatencyMetric,
     P50LatencyMetric, P75LatencyMetric, P95LatencyMetric, P99LatencyMetric,

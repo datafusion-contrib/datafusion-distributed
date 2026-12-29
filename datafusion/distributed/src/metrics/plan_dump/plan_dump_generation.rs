@@ -10,6 +10,7 @@ use crate::{
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use datafusion::common::format::MetricCategory;
 use datafusion::common::{Result, config_err, internal_datafusion_err, internal_err};
 use datafusion::physical_expr_common::metrics::MetricValue;
 use datafusion::physical_plan::metrics::{Metric, MetricsSet};
@@ -173,6 +174,10 @@ impl GeneratePlanDumpOptions {
 
     /// The relative accuracy kept of the values of `metric`, depending on what it measures.
     fn relative_accuracy(&self, metric: &pb::Metric) -> f64 {
+        let category = metric.category.as_deref().and_then(|c| c.parse().ok());
+        if category == Some(MetricCategory::Bytes) {
+            return self.bytes_accuracy;
+        }
         match metric.value {
             Some(
                 Value::SpilledBytes(_)
@@ -323,7 +328,10 @@ fn dump_metrics(
             .iter()
             .any(|excluded| excluded == name)
         {
-            columns.extend(metric_column(&tasks, opts)?);
+            let category = (metrics.iter())
+                .find(|metric| metric.value().name() == name)
+                .and_then(|metric| metric.metric_category());
+            columns.extend(metric_column(&tasks, category, opts)?);
         }
     }
     Ok(columns)
@@ -381,6 +389,7 @@ fn aggregate(aggregated: &mut Cow<MetricValue>, value: &MetricValue) {
 /// Metrics that a dump leaves out, like timestamps, have no column.
 fn metric_column(
     tasks: &TaskValues,
+    category: Option<MetricCategory>,
     opts: &GeneratePlanDumpOptions,
 ) -> Result<Option<pb::MetricColumn>> {
     let Some(first) = tasks.values().next() else {
@@ -391,7 +400,11 @@ fn metric_column(
     };
     // Converted as a set, which leaves out the custom metrics it does not support.
     let mut set = MetricsSet::new();
-    set.push(Arc::new(Metric::new(value, None)));
+    let mut column = Metric::new(value, None);
+    if let Some(category) = category {
+        column = column.with_category(category);
+    }
+    set.push(Arc::new(column));
     let Some(mut metric) = df_metrics_set_to_proto(&set)?.metrics.pop() else {
         return Ok(None);
     };

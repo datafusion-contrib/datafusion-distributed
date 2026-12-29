@@ -530,11 +530,11 @@ fn without_task_label(metric: &Metric) -> Arc<Metric> {
         .filter(|label| label.name() != DISTRIBUTED_DATAFUSION_TASK_ID_LABEL)
         .cloned()
         .collect();
-    Arc::new(Metric::new_with_labels(
-        metric.value().clone(),
-        None,
-        labels,
-    ))
+    let mut unlabelled = Metric::new_with_labels(metric.value().clone(), None, labels);
+    if let Some(category) = metric.metric_category() {
+        unlabelled = unlabelled.with_category(category);
+    }
+    Arc::new(unlabelled)
 }
 
 /// Where the parameter name that `before` ends with starts, like `mode` in `…, mode`, if it is a
@@ -760,20 +760,20 @@ mod tests {
         with_settings!({ filters => filters }, {
             assert_snapshot!(display, @r"
             DistributedExec
+            │ stage_output_bytes=<bytes>
             │ stage_output_rows=103
             │ stage_elapsed_compute=<time>
-            │ stage_output_bytes=<bytes>
             │ dynamic_filter_updates_received=0
             │ local_coordinator_channels=0
+            │ plan_bytes_sent=<bytes>
             │ remote_coordinator_channels=3
             │ num_workers=3
             │ plan_send_latency_avg=<time>
             │ plan_send_latency_max=<time>
-            │ plan_bytes_sent=<bytes>
             └─ Stage 1 (Coalesce) tasks=3 partitions=12
+                 stage_output_bytes=<bytes>
                  stage_output_rows=103
                  stage_elapsed_compute={0:<time>, 1:<time>, 2:<time>}
-                 stage_output_bytes=<bytes>
                  plan_added_at={0:<time>, 1:<time>, 2:<time>}
                  plan_executed_at={0:<time>, 1:<time>, 2:<time>}
                  plan_finished_at={0:<time>, 1:<time>, 2:<time>}
@@ -798,20 +798,20 @@ mod tests {
         with_settings!({ filters => filters }, {
             assert_snapshot!(display, @r"
             DistributedExec
+            │ stage_output_bytes=<bytes>
             │ stage_output_rows=103
             │ stage_elapsed_compute=<time>
-            │ stage_output_bytes=<bytes>
             │ dynamic_filter_updates_received=0
             │ local_coordinator_channels=0
+            │ plan_bytes_sent=<bytes>
             │ remote_coordinator_channels=3
             │ num_workers=3
             │ plan_send_latency_avg=<time>
             │ plan_send_latency_max=<time>
-            │ plan_bytes_sent=<bytes>
             └─ Stage 1 (Coalesce) tasks=3 partitions=12
+                 stage_output_bytes=<bytes>
                  stage_output_rows=103
                  stage_elapsed_compute=<time>
-                 stage_output_bytes=<bytes>
                  plan_added_at=<time>
                  plan_executed_at=<time>
                  plan_finished_at=<time>
