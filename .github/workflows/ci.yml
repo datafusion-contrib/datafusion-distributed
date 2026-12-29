@@ -40,7 +40,7 @@ jobs:
       - uses: ./.github/actions/setup
       - run: cargo test -p datafusion-distributed -p datafusion-cost-model
 
-  tpch-correctness-test:
+  single-node-vs-distributed-tpch-correctness-test:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -53,7 +53,7 @@ jobs:
         env:
           ADAPTIVE: ${{ matrix.planning_mode == 'adaptive' }}
 
-  tpcds-correctness-test:
+  single-node-vs-distributed-tpcds-correctness-test:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -66,7 +66,7 @@ jobs:
         env:
           ADAPTIVE: ${{ matrix.planning_mode == 'adaptive' }}
 
-  clickbench-correctness-test:
+  single-node-vs-distributed-clickbench-correctness-test:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -83,7 +83,7 @@ jobs:
         env:
           ADAPTIVE: ${{ matrix.planning_mode == 'adaptive' }}
 
-  plans-test:
+  single-node-vs-distributed-plans-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
