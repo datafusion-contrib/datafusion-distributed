@@ -1,15 +1,17 @@
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
+#[cfg(feature = "s3")]
 use aws_credential_types::provider::ProvideCredentials;
 use datafusion::common::{Result, exec_datafusion_err, exec_err};
+#[cfg(feature = "s3")]
+use datafusion::object_store::StaticCredentialProvider;
+#[cfg(feature = "s3")]
 use datafusion::object_store::aws::{AmazonS3Builder, AwsCredential};
 use datafusion::object_store::buffered::BufWriter;
 use datafusion::object_store::local::LocalFileSystem;
 use datafusion::object_store::path::Path as ObjectPath;
-use datafusion::object_store::{
-    Error as ObjectStoreError, ObjectStore, ObjectStoreExt, StaticCredentialProvider,
-};
+use datafusion::object_store::{Error as ObjectStoreError, ObjectStore, ObjectStoreExt};
 use futures::TryStreamExt;
 use tokio::io::AsyncWriteExt;
 use url::Url;
@@ -54,6 +56,7 @@ impl DatasetOutput {
                     ObjectPath::from_absolute_path(path)?,
                 )
             }
+            #[cfg(feature = "s3")]
             "s3" => {
                 let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
                 let credentials = config.credentials_provider().ok_or_else(|| {
@@ -75,6 +78,10 @@ impl DatasetOutput {
                     })))
                     .build()?;
                 (Arc::new(store), ObjectPath::from_url_path(location.path())?)
+            }
+            #[cfg(not(feature = "s3"))]
+            "s3" => {
+                return exec_err!("S3 output requires the `s3` feature on `datafusion-datasets`");
             }
             scheme => {
                 return exec_err!("Unsupported output scheme: {scheme}");
