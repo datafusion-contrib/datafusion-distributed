@@ -86,6 +86,10 @@ system-metrics = ["sysinfo"]
 sysinfo = ["dep:sysinfo"]
 
 [dev-dependencies]
+# Automatically enable the `integration` feature when running `cargo test`, without enabling it
+# for `cargo build` or downstream consumers. Omitting `version` causes `cargo publish` to strip
+# this entry from the published manifest.
+datafusion-distributed = { path = ".", features = ["integration"] }
 # The crate's own tests drive `SessionContext::sql` and register parquet tables, so they need
 # both features regardless of which ones a consumer selects. Requesting them here keeps
 # `--no-default-features` test runs compiling without forcing either on library consumers.
