@@ -1,16 +1,16 @@
 use async_trait::async_trait;
+use clap::Parser;
 use datafusion::error::DataFusionError;
 use datafusion_distributed::grpc::ServerExt;
 use datafusion_distributed::{Worker, WorkerResolver};
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use structopt::StructOpt;
 use tonic::transport::Server;
 use url::Url;
 
-#[derive(StructOpt)]
-#[structopt(
+#[derive(Parser)]
+#[command(
     name = "console_worker",
     about = "A localhost DataFusion worker with observability"
 )]
@@ -19,13 +19,13 @@ struct Args {
     port: u16,
 
     /// The ports holding Distributed DataFusion workers.
-    #[structopt(long = "cluster-ports", use_delimiter = true)]
+    #[arg(long = "cluster-ports", value_delimiter = ',')]
     cluster_ports: Vec<u16>,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let args = Args::from_args();
+    let args = Args::parse();
 
     let localhost_resolver = Arc::new(LocalhostWorkerResolver {
         ports: args.cluster_ports.clone(),

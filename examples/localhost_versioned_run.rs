@@ -1,5 +1,6 @@
 use arrow::util::pretty::pretty_format_batches;
 use async_trait::async_trait;
+use clap::Parser;
 use datafusion::common::DataFusionError;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
@@ -9,30 +10,28 @@ use datafusion_distributed::{
 };
 use futures::TryStreamExt;
 use std::error::Error;
-use structopt::StructOpt;
 use url::Url;
 
-#[derive(StructOpt)]
-#[structopt(
+#[derive(Parser)]
+#[command(
     name = "versioned_run",
     about = "A localhost Distributed DataFusion runner with worker version filtering"
 )]
 struct Args {
     /// The SQL query to run.
-    #[structopt()]
     query: String,
 
     /// The ports holding Distributed DataFusion workers.
-    #[structopt(long = "cluster-ports", use_delimiter = true)]
+    #[arg(long = "cluster-ports", value_delimiter = ',')]
     cluster_ports: Vec<u16>,
 
     /// Only use workers reporting this version.
     /// When omitted, all workers in --cluster-ports are used.
-    #[structopt(long)]
+    #[arg(long)]
     version: Option<String>,
 
     /// Whether the distributed plan should be rendered instead of executing the query.
-    #[structopt(long)]
+    #[arg(long)]
     show_distributed_plan: bool,
 }
 
@@ -58,7 +57,7 @@ async fn worker_has_version(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let args = Args::from_args();
+    let args = Args::parse();
 
     let ports = if let Some(target_version) = &args.version {
         let channel_resolver = grpc::DefaultChannelResolver::default();

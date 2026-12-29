@@ -1,33 +1,33 @@
 use async_trait::async_trait;
+use clap::Parser;
 use datafusion::error::DataFusionError;
 use datafusion_distributed::grpc::ServerExt;
 use datafusion_distributed::{Worker, WorkerResolver};
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use structopt::StructOpt;
 use tokio::net::TcpListener;
 use tonic::transport::Server;
 use url::Url;
 
-#[derive(StructOpt)]
-#[structopt(
+#[derive(Parser)]
+#[command(
     name = "cluster",
     about = "Start an in-memory cluster of workers with observability"
 )]
 struct Args {
     /// Number of workers to start
-    #[structopt(long, default_value = "16")]
+    #[arg(long, default_value = "16")]
     workers: usize,
 
     /// Starting port. Workers bind to consecutive ports from this value.
-    #[structopt(long, default_value = "9001")]
+    #[arg(long, default_value = "9001")]
     base_port: u16,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let args = Args::from_args();
+    let args = Args::parse();
 
     let mut ports = Vec::new();
     let mut listeners = Vec::new();

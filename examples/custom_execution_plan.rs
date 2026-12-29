@@ -18,6 +18,7 @@
 //! ```
 
 use async_trait::async_trait;
+use clap::Parser;
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatchOptions;
@@ -52,7 +53,6 @@ use prost::Message;
 use std::fmt::{self, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
-use structopt::StructOpt;
 
 /// Table function that generates a sequence of numbers from start to end.
 /// Can be called in SQL as: SELECT * FROM numbers(start, end)
@@ -342,28 +342,27 @@ fn numbers_scale_up_leaf_node_handler(
     ))))
 }
 
-#[derive(StructOpt)]
-#[structopt(
+#[derive(Parser)]
+#[command(
     name = "custom_execution_plan",
     about = "Example demonstrating custom execution plans with Distributed DataFusion"
 )]
 struct Args {
     /// The SQL query to run.
-    #[structopt()]
     query: String,
 
     /// Number of distributed workers to simulate.
-    #[structopt(long, default_value = "4")]
+    #[arg(long, default_value = "4")]
     workers: usize,
 
     /// Whether the distributed plan should be rendered instead of executing the query.
-    #[structopt(long)]
+    #[arg(long)]
     show_distributed_plan: bool,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::from_args();
+    let args = Args::parse();
 
     let worker_resolver = InMemoryWorkerResolver::new(args.workers);
     let channel_resolver =

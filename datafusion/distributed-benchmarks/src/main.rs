@@ -1,5 +1,6 @@
 //! DataFusion Distributed benchmark runner
 
+use clap::Parser;
 use datafusion::error::Result;
 use datafusion_distributed_benchmarks::{
     backend::ParquetBenchmarkBackend, compare, dial9_telemetry, run,
@@ -7,24 +8,23 @@ use datafusion_distributed_benchmarks::{
 use dial9::Dial9TokioHandle;
 use dial9::memory::Dial9Allocator;
 use std::time::Duration;
-use structopt::StructOpt;
 
 #[global_allocator]
 static ALLOC: Dial9Allocator = Dial9Allocator::system();
 
-#[derive(Debug, StructOpt)]
-#[structopt(about = "benchmark command")]
+#[derive(Debug, Parser)]
+#[command(about = "benchmark command")]
 enum Options {
     Run(run::RunOpt),
     /// Compare two saved benchmark states.
     Compare {
         /// Two `dataset[@branch]` states; omitted branches default to the current branch.
         /// With --dataset, both arguments are branch names instead.
-        #[structopt(name = "STATES")]
+        #[arg(value_name = "STATES")]
         states: Vec<String>,
 
         /// Shared dataset for the existing two-branch comparison shorthand.
-        #[structopt(long)]
+        #[arg(long)]
         dataset: Option<String>,
     },
 }
@@ -41,7 +41,7 @@ pub async fn main() -> Result<()> {
     // are spawned as traced tasks instead; `unwrap` re-raises their panics.
     let handle = Dial9TokioHandle::current();
 
-    match Options::from_args() {
+    match Options::parse() {
         Options::Run(opt) => handle
             .spawn(async move { opt.run(ParquetBenchmarkBackend).await })
             .await

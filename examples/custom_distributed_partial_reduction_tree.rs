@@ -41,6 +41,7 @@
 //! ```
 
 use arrow::util::pretty::pretty_format_batches;
+use clap::Parser;
 use datafusion::catalog::memory::DataSourceExec;
 use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -61,7 +62,6 @@ use datafusion_distributed::{
 };
 use futures::TryStreamExt;
 use std::sync::Arc;
-use structopt::StructOpt;
 
 /// Injects a progressive partial-reduction tree in place of the standard two-phase aggregation.
 ///
@@ -219,8 +219,8 @@ fn find_node(
     found
 }
 
-#[derive(StructOpt)]
-#[structopt(
+#[derive(Parser)]
+#[command(
     name = "custom_distributed_partial_reduction_tree",
     about = "Manually injected network boundaries"
 )]
@@ -229,21 +229,21 @@ struct Args {
     query: String,
 
     /// Number of leaf tasks performing the first partial reduction.
-    #[structopt(long, default_value = "3")]
+    #[arg(long, default_value = "3")]
     leaf_tasks: usize,
 
     /// Number of intermediate tasks in the middle of the reduction tree.
-    #[structopt(long, default_value = "2")]
+    #[arg(long, default_value = "2")]
     mid_tasks: usize,
 
     /// Render the distributed plan instead of executing the query.
-    #[structopt(long)]
+    #[arg(long)]
     show_distributed_plan: bool,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::from_args();
+    let args = Args::parse();
 
     let worker_resolver = InMemoryWorkerResolver::new(args.leaf_tasks.max(args.mid_tasks).max(1));
     // The plan is built from standard DataFusion nodes (DataSourceExec, AggregateExec, ...) plus

@@ -1,27 +1,27 @@
+use clap::Parser;
 use datafusion_distributed::Worker;
 use datafusion_distributed::grpc::ServerExt;
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use structopt::StructOpt;
 use tonic::transport::Server;
 
-#[derive(StructOpt)]
-#[structopt(
+#[derive(Parser)]
+#[command(
     name = "localhost_versioned_worker",
     about = "A localhost DataFusion worker with versioning"
 )]
 struct Args {
-    #[structopt(default_value = "8080")]
+    #[arg(default_value = "8080")]
     port: u16,
 
     /// Optional version string.
-    #[structopt(long)]
+    #[arg(long)]
     version: Option<String>,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let args = Args::from_args();
+    let args = Args::parse();
 
     let mut worker = Worker::default();
     if let Some(version) = args.version {

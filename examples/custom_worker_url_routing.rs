@@ -23,6 +23,7 @@
 //! ```
 
 use async_trait::async_trait;
+use clap::Parser;
 use dashmap::DashMap;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::util::pretty::pretty_format_batches;
@@ -56,7 +57,6 @@ use std::fmt;
 use std::hash::{DefaultHasher, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use structopt::StructOpt;
 use tokio::net::TcpListener;
 
 /// Worker-level cache shared across all task invocations on the same worker, keyed by a stable
@@ -314,8 +314,8 @@ impl PhysicalOptimizerRule for CachedFileScanConfigRule {
     }
 }
 
-#[derive(StructOpt)]
-#[structopt(
+#[derive(Parser)]
+#[command(
     name = "custom_worker_url_routing",
     about = "Cache-affine parquet scan: each file always routes to the same worker"
 )]
@@ -324,13 +324,13 @@ struct Args {
     query: String,
 
     /// Render the distributed plan instead of executing the query.
-    #[structopt(long)]
+    #[arg(long)]
     show_distributed_plan: bool,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let args = Args::from_args();
+    let args = Args::parse();
 
     // Spawn three workers. Each gets its own in-memory cache injected as a session extension so
     // that the cache outlives individual task invocations.

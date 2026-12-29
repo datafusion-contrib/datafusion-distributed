@@ -5,14 +5,14 @@ mod ui;
 mod worker;
 
 use app::App;
+use clap::Parser;
 use crossterm::event::{self, Event};
 use ratatui::DefaultTerminal;
 use std::time::{Duration, Instant};
-use structopt::StructOpt;
 use url::Url;
 
-#[derive(StructOpt)]
-#[structopt(
+#[derive(Parser)]
+#[command(
     name = "datafusion-distributed-console",
     about = "Console for monitoring DataFusion distributed workers"
 )]
@@ -22,7 +22,7 @@ struct Args {
     port: u16,
 
     /// Polling interval in milliseconds
-    #[structopt(long = "poll-interval", default_value = "100")]
+    #[arg(long = "poll-interval", default_value = "100")]
     poll_interval: u64,
 }
 
@@ -30,7 +30,7 @@ struct Args {
 async fn main() -> color_eyre::Result<()> {
     color_eyre::install()?;
 
-    let args = Args::from_args();
+    let args = Args::parse();
 
     let seed_url = Url::parse(&format!("http://localhost:{}", args.port)).expect("valid URL");
 

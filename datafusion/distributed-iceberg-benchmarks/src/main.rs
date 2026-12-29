@@ -1,5 +1,6 @@
 //! Local Iceberg benchmark preparation and execution.
 
+use clap::Parser;
 use datafusion::error::Result;
 use datafusion_distributed_benchmarks::{dial9_telemetry, run::RunOpt};
 use datafusion_distributed_iceberg_benchmarks::{
@@ -8,13 +9,12 @@ use datafusion_distributed_iceberg_benchmarks::{
 use dial9::Dial9TokioHandle;
 use dial9::memory::Dial9Allocator;
 use std::time::Duration;
-use structopt::StructOpt;
 
 #[global_allocator]
 static ALLOC: Dial9Allocator = Dial9Allocator::system();
 
-#[derive(Debug, StructOpt)]
-#[structopt(about = "Iceberg benchmark command")]
+#[derive(Debug, Parser)]
+#[command(about = "Iceberg benchmark command")]
 enum Options {
     /// Convert a local Parquet dataset to Iceberg.
     Prepare(PrepareIcebergOpt),
@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
     // are spawned as traced tasks instead; `unwrap` re-raises their panics.
     let handle = Dial9TokioHandle::current();
 
-    match Options::from_args() {
+    match Options::parse() {
         Options::Prepare(options) => options.run().await?,
         Options::Run(options) => handle
             .spawn(async move { options.run(IcebergBenchmarkBackend).await })
