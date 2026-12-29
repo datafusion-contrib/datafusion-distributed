@@ -78,10 +78,10 @@ Integration tests are slower but cover a wide range of functionality.
 
 ```bash
 # Run unit and integration tests
-cargo test --features integration
+cargo test
 
 # Run the integration tests of one file, e.g. tests/udfs.rs
-cargo test --features integration --test integration udfs::
+cargo test --test integration udfs::
 ```
 
 ## Running Extended Tests

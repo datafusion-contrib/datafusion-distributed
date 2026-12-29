@@ -2540,6 +2540,7 @@ dependencies = [
  "dashmap",
  "datafusion",
  "datafusion-cost-model",
+ "datafusion-distributed",
  "datafusion-proto",
  "delegate",
  "futures",

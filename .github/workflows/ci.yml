@@ -38,7 +38,7 @@ jobs:
         with:
           lfs: true
       - uses: ./.github/actions/setup
-      - run: cargo test -p datafusion-distributed -p datafusion-cost-model --features integration
+      - run: cargo test -p datafusion-distributed -p datafusion-cost-model
 
   tpch-correctness-test:
     runs-on: ubuntu-latest
