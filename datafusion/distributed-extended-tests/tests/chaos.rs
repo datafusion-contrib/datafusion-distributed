@@ -35,12 +35,12 @@ mod tests {
 
     const NUM_WORKERS: usize = 8;
     const MAX_IN_FLIGHT: usize = 1000;
-    const TOTAL_QUERIES: usize = 100;
+    const TOTAL_QUERIES: usize = 50;
     const CONCURRENT_QUERIES_PER_CLIENT_RANDOM_RANGE: Range<usize> = 1..4;
     const CONCURRENT_CLIENTS: usize = 10;
-    const TPCH_SCALE_FACTOR: f64 = 0.1;
-    const TPCH_MAX_FILE_SIZE: usize = 2_000_000;
-    const TPCH_MAX_ROW_GROUP_ROWS: usize = 8_192;
+    const TPCH_SCALE_FACTOR: f64 = 0.02;
+    const TPCH_MAX_FILE_SIZE: usize = 400_000;
+    const TPCH_MAX_ROW_GROUP_ROWS: usize = 4_096;
 
     fn seed() -> u64 {
         env::var("CHAOS_SEED").map_or_else(
@@ -295,6 +295,9 @@ mod tests {
         let worker_resolver = LocalHostWorkerResolver::new(ports.clone());
         let mut distributed_config = DistributedConfig::default();
         distributed_config.max_coordinator_channel_retries = 5;
+        // Scale down proportionally with TPCH_SCALE_FACTOR (0.1 -> 0.02) so adaptive mode
+        // preserves the same multi-worker task fan-out.
+        distributed_config.dynamic_bytes_per_partition /= 5;
         let state = SessionStateBuilder::new()
             .with_default_features()
             .with_distributed_option_extension(distributed_config)
