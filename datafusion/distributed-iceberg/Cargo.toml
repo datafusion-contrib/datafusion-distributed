@@ -6,6 +6,13 @@ rust-version = "1.95.0"
 description = "Read-only Apache Iceberg table providers for DataFusion Distributed"
 license = "Apache-2.0"
 repository = "https://github.com/datafusion-contrib/datafusion-distributed"
+autotests = false
+
+# Every integration test is a module of `tests/main.rs`, so they all link into one binary
+# instead of one binary per file.
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [dependencies]
 async-trait = "0.1"

@@ -1,5 +1,5 @@
 mod tests {
-    use crate::common::scan_metric;
+    use crate::dynamic_filtering::common::scan_metric;
     use datafusion::arrow::util::pretty::pretty_format_batches;
     use datafusion::common::Result;
     use datafusion::physical_plan::collect;
