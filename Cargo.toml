@@ -23,6 +23,12 @@ datafusion-proto = { version = "56", default-features = false }
 disallowed_types = "deny"
 disallowed-methods = "deny"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
 [profile.profiling]
 inherits = "release"
 debug = "line-tables-only"
