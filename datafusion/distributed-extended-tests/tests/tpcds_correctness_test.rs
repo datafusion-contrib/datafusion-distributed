@@ -25,7 +25,8 @@ mod tests {
     const FILE_SCAN_CONFIG_BYTES_PER_PARTITION: usize = 1;
     const CARDINALITY_TASK_COUNT_FACTOR: f64 = 2.0;
     const SF: f64 = 1.0;
-    const MAX_FILE_SIZE: usize = 128 * 1024 * 1024;
+    const MAX_FILE_SIZE: usize = 4_000_000;
+    const MAX_ROW_GROUP_ROWS: usize = 16_384;
 
     #[tokio::test]
     async fn test_tpcds_shard01_q1() -> Result<()> {
@@ -551,6 +552,7 @@ mod tests {
             layout: ParquetLayout {
                 max_file_size: MAX_FILE_SIZE,
                 dictionary: Dictionary::Arrow,
+                max_row_group_rows: MAX_ROW_GROUP_ROWS,
                 ..ParquetLayout::default()
             },
         };

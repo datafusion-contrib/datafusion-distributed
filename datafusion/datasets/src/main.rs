@@ -163,6 +163,7 @@ mod tests {
                     max_file_size: 67_108_864,
                     dictionary: Dictionary::Arrow,
                     sorted: true,
+                    max_row_group_rows: 1_048_576,
                 },
             })
         );
