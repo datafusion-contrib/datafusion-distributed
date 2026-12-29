@@ -117,10 +117,7 @@ mod tests {
     async fn assert_no_tasks_running_eventually(workers: &[Worker]) {
         let start = Instant::now();
         loop {
-            let mut tasks_running = 0;
-            for worker in workers {
-                tasks_running += worker.tasks_running().await;
-            }
+            let tasks_running: usize = workers.iter().map(Worker::tasks_running).sum();
             let channels_running = coordinator_channels_running(workers);
             if tasks_running == 0 && channels_running == 0 {
                 return;

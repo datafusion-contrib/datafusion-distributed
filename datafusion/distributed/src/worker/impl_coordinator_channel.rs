@@ -18,7 +18,7 @@ use crate::{
 };
 use dashmap::mapref::entry::Entry;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{DataFusionError, HashMap, Result, exec_err, internal_datafusion_err};
+use datafusion::common::{HashMap, Result, exec_err, internal_datafusion_err};
 use datafusion::execution::{SessionStateBuilder, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
@@ -62,66 +62,62 @@ impl Worker {
         let (dynamic_filters_tx, dynamic_filters_rx) = oneshot::channel();
         let (dynamic_filters_error_tx, dynamic_filters_error_rx) = channel(1);
 
-        let task_data = || async {
-            let mut cfg = SessionConfig::default()
-                .with_extension(Arc::new(remote_work_unit_feed_registry.receivers))
-                .with_extension(Arc::new(DistributedTaskContext {
-                    task_index: request.task_key.task_number,
-                    task_count: request.task_count,
-                }))
-                .with_extension(Arc::new(LocalWorkerContext {
-                    local_worker: self.clone(),
-                    self_url: request.target_worker_url,
-                }))
-                .with_distributed_option_extension_from_headers::<DistributedConfig>(&headers)?;
+        let mut cfg = SessionConfig::default()
+            .with_extension(Arc::new(remote_work_unit_feed_registry.receivers))
+            .with_extension(Arc::new(DistributedTaskContext {
+                task_index: request.task_key.task_number,
+                task_count: request.task_count,
+            }))
+            .with_extension(Arc::new(LocalWorkerContext {
+                local_worker: self.clone(),
+                self_url: request.target_worker_url,
+            }))
+            .with_distributed_option_extension_from_headers::<DistributedConfig>(&headers)?;
 
-            let d_cfg = DistributedConfig::from_config_options(cfg.options())?;
-            let shuffle_batch_size = d_cfg.shuffle_batch_size;
-            let collect_metrics = d_cfg.collect_metrics;
-            let collect_dynamic_filters = d_cfg.collect_dynamic_filters;
-            if shuffle_batch_size != 0 {
-                cfg = cfg.with_batch_size(shuffle_batch_size);
-            }
+        let d_cfg = DistributedConfig::from_config_options(cfg.options())?;
+        let shuffle_batch_size = d_cfg.shuffle_batch_size;
+        let collect_metrics = d_cfg.collect_metrics;
+        let collect_dynamic_filters = d_cfg.collect_dynamic_filters;
+        if shuffle_batch_size != 0 {
+            cfg = cfg.with_batch_size(shuffle_batch_size);
+        }
 
-            let session_state = self
-                .session_builder
-                .build_session_state(WorkerQueryContext {
-                    builder: SessionStateBuilder::new()
-                        .with_default_features()
-                        .with_config(cfg)
-                        .with_runtime_env(Arc::clone(&self.runtime)),
-                    headers,
-                })
-                .await?;
-
-            let task_ctx = session_state.task_ctx();
-            let plan = request.plan.decode(&task_ctx)?;
-
-            let ev = WorkerPlanRewriteEvent {
-                plan,
-                session_config: session_state.config(),
-            };
-            let plan = WorkerPlanRewriteHandlers::handle(ev).await?.plan;
-
-            // Initialize partition count to the number of partitions in the stage
-            Ok::<_, DataFusionError>(TaskData {
-                base_plan: plan,
-                final_plan: Arc::new(OnceLock::new()),
-                task_ctx,
-                metrics_tx: match collect_metrics {
-                    true => Arc::new(std::sync::Mutex::new(Some(metrics_tx))),
-                    false => Arc::new(std::sync::Mutex::new(None)),
-                },
-                completed_dynamic_filters_tx: match collect_dynamic_filters {
-                    true => Arc::new(std::sync::Mutex::new(Some(dynamic_filters_tx))),
-                    false => Arc::new(std::sync::Mutex::new(None)),
-                },
-                task_data_metrics: Arc::new(TaskDataMetrics::new(request.query_start_time_ns)),
-                outcome_tracker: Default::default(),
+        let session_state = self
+            .session_builder
+            .build_session_state(WorkerQueryContext {
+                builder: SessionStateBuilder::new()
+                    .with_default_features()
+                    .with_config(cfg)
+                    .with_runtime_env(Arc::clone(&self.runtime)),
+                headers,
             })
-        };
+            .await?;
 
-        let task_data = task_data().await?;
+        let task_ctx = session_state.task_ctx();
+        let plan = request.plan.decode(&task_ctx)?;
+
+        let ev = WorkerPlanRewriteEvent {
+            plan,
+            session_config: session_state.config(),
+        };
+        let plan = WorkerPlanRewriteHandlers::handle(ev).await?.plan;
+
+        // Initialize partition count to the number of partitions in the stage
+        let task_data = TaskData {
+            base_plan: plan,
+            final_plan: Arc::new(OnceLock::new()),
+            task_ctx,
+            metrics_tx: match collect_metrics {
+                true => Arc::new(std::sync::Mutex::new(Some(metrics_tx))),
+                false => Arc::new(std::sync::Mutex::new(None)),
+            },
+            completed_dynamic_filters_tx: match collect_dynamic_filters {
+                true => Arc::new(std::sync::Mutex::new(Some(dynamic_filters_tx))),
+                false => Arc::new(std::sync::Mutex::new(None)),
+            },
+            task_data_metrics: Arc::new(TaskDataMetrics::new(request.query_start_time_ns)),
+            outcome_tracker: Default::default(),
+        };
         let mut sampler_gate = SamplerExec::gate_for_first_sampler(
             Arc::clone(&task_data.base_plan),
             Arc::clone(&task_data.task_ctx),
@@ -143,7 +139,6 @@ impl Worker {
 
         // Continue reading remaining messages (work unit feed data) in the background.
         let mut work_unit_senders = Some(remote_work_unit_feed_registry.senders);
-        let task_data_entries = Arc::clone(&self.task_data_entries);
         let dynamic_filter_task_ctx = Arc::clone(&task_data.task_ctx);
         let task_finished_task_ctx = Arc::clone(&task_data.task_ctx);
         let d_cfg = DistributedConfig::from_session_config(task_data.task_ctx.session_config())?;
@@ -151,19 +146,13 @@ impl Worker {
 
         // Register the task only after all fallible/async setup has succeeded so failed or
         // cancelled setup requests never leave entries behind.
-        match self.task_data_entries.entry(key) {
-            Entry::Occupied(mut occupied) => {
-                if occupied.get().is_read_started() {
-                    return exec_err!("Task {key:?} already started executing");
-                }
-                occupied.insert(TaskEntry::new(task_data.clone()));
-            }
-            Entry::Vacant(vacant) => {
-                vacant.insert(TaskEntry::new(task_data.clone()));
-            }
+        let entry = self.task_data_entries.entry(key);
+        if matches!(&entry, Entry::Occupied(occupied) if occupied.get().is_read_started()) {
+            return exec_err!("Task {key:?} already started executing");
         }
+        entry.insert(TaskEntry::new(task_data.clone()));
         let cleanup_guard = TaskEntryCleanupGuard {
-            entries: task_data_entries,
+            entries: Arc::clone(&self.task_data_entries),
             key,
             final_plan: Arc::clone(&task_data.final_plan),
         };
@@ -182,7 +171,6 @@ impl Worker {
         //    channel, and then that channel is closed.
         #[allow(clippy::disallowed_methods)]
         tokio::spawn(async move {
-            let _cleanup_guard = cleanup_guard;
             let mut stream = stream.map_ok(set_work_unit_received_time);
             while let Some(Ok(msg)) = stream.next().await {
                 match msg {
@@ -243,6 +231,10 @@ impl Worker {
                     }
                 }
             }
+
+            // Remove the task entry immediately on EOS before finalizing reports so late
+            // ExecuteTask requests cannot attach to a closing task.
+            drop(cleanup_guard);
 
             // Cancel any dynamic filter producce streams that did not complete for any reason.
             // It's expected that dynamic filters should complete and send their updates before
@@ -447,7 +439,7 @@ mod tests {
             Ok(())
         })
         .await
-        .expect("completed task retained its context without cache maintenance")
+        .expect("completed task retained its context after coordinator EOS")
     }
 
     #[tokio::test]
@@ -466,20 +458,22 @@ mod tests {
                 ReceiverStream::new(incoming).boxed(),
             )
             .await?;
-        assert_eq!(worker.tasks_running().await, 1);
+        assert_eq!(worker.tasks_running(), 1);
 
         drop(control);
         response.stream.try_for_each(|_| async { Ok(()) }).await?;
-        wait_for_tasks_running(&worker, 0).await;
+        assert_eq!(worker.tasks_running(), 0);
 
-        let result = tokio::time::timeout(
+        let err = tokio::time::timeout(
             Duration::from_secs(1),
             worker.execute_task(test_execute_task_request(task_key)),
         )
         .await
-        .expect("late execute_task must fail promptly rather than waiting for a plan");
-        assert!(result.is_err());
-        assert_eq!(worker.tasks_running().await, 0);
+        .expect("late execute_task must fail promptly rather than waiting for a plan")
+        .err()
+        .expect("late execute_task must fail for a closed task");
+        assert!(err.to_string().contains("unknown or closed task"), "{err}");
+        assert_eq!(worker.tasks_running(), 0);
         Ok(())
     }
 
@@ -500,6 +494,8 @@ mod tests {
                 ReceiverStream::new(incoming_1).boxed(),
             )
             .await?;
+        let ctx_1 = Arc::downgrade(&response_1.task_ctx);
+        drop(response_1.task_ctx);
 
         let (control_2, incoming_2) = channel(1);
         let response_2 = worker
@@ -509,21 +505,30 @@ mod tests {
                 ReceiverStream::new(incoming_2).boxed(),
             )
             .await?;
-        assert_eq!(worker.tasks_running().await, 1);
+        assert_eq!(worker.tasks_running(), 1);
 
-        // Closing the superseded channel must not evict the replacement entry.
+        // Closing the superseded channel must release its own context without evicting the
+        // replacement entry.
         drop(control_1);
         response_1.stream.try_for_each(|_| async { Ok(()) }).await?;
-        assert_eq!(worker.tasks_running().await, 1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ctx_1.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("superseded task retained its context after EOS");
+        assert_eq!(worker.tasks_running(), 1);
 
-        let (streams, _) = worker
+        let (streams, executed_ctx) = worker
             .execute_task(test_execute_task_request(task_key))
             .await?;
         assert_eq!(streams.len(), 1);
+        assert!(Arc::ptr_eq(&executed_ctx, &response_2.task_ctx));
 
         drop(control_2);
         response_2.stream.try_for_each(|_| async { Ok(()) }).await?;
-        wait_for_tasks_running(&worker, 0).await;
+        assert_eq!(worker.tasks_running(), 0);
         Ok(())
     }
 
@@ -550,19 +555,24 @@ mod tests {
             .await?;
 
         let (_control_2, incoming_2) = channel(1);
-        let result = worker
+        let err = worker
             .coordinator_channel(
                 HeaderMap::new(),
                 test_set_plan_request(task_key),
                 ReceiverStream::new(incoming_2).boxed(),
             )
-            .await;
-        assert!(result.is_err());
-        assert_eq!(worker.tasks_running().await, 1);
+            .await
+            .err()
+            .expect("second coordinator_channel must fail after execute_task starts");
+        assert!(
+            err.to_string().contains("already started executing"),
+            "{err}"
+        );
+        assert_eq!(worker.tasks_running(), 1);
 
         drop(control_1);
         response_1.stream.try_for_each(|_| async { Ok(()) }).await?;
-        wait_for_tasks_running(&worker, 0).await;
+        assert_eq!(worker.tasks_running(), 0);
         Ok(())
     }
 
@@ -586,7 +596,7 @@ mod tests {
             )
             .await;
         assert!(result.is_err());
-        assert_eq!(worker.tasks_running().await, 0);
+        assert_eq!(worker.tasks_running(), 0);
     }
 
     fn test_set_plan_request(task_key: TaskKey) -> SetPlanRequest {
@@ -610,15 +620,5 @@ mod tests {
             target_partition_end: 1,
             producer_head: ProducerHead::None,
         }
-    }
-
-    async fn wait_for_tasks_running(worker: &Worker, expected: usize) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while worker.tasks_running().await != expected {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("worker did not reach expected task count in time");
     }
 }

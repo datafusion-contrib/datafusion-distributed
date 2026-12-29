@@ -108,8 +108,7 @@ impl MemoryWorkerHandle {
             task_ctx,
             plan,
             test_task_key_with_query(query_id, self.task_index as _),
-        )
-        .await;
+        );
         Ok(())
     }
 }
@@ -174,8 +173,7 @@ impl TcpWorkerHandle {
             task_ctx,
             plan,
             test_task_key_with_query(query_id, self.task_index as _),
-        )
-        .await;
+        );
         Ok(())
     }
 }
@@ -200,7 +198,7 @@ fn benchmark_task_ctx(
         .task_ctx()
 }
 
-pub async fn register_plan_on_worker(
+pub fn register_plan_on_worker(
     worker: &Worker,
     task_ctx: Arc<datafusion::execution::TaskContext>,
     plan: Arc<dyn ExecutionPlan>,

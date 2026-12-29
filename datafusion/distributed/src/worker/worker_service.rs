@@ -119,7 +119,7 @@ impl Worker {
 
     /// Returns the number of active task entries currently held by this worker.
     #[cfg(any(test, feature = "integration"))]
-    pub async fn tasks_running(&self) -> usize {
+    pub fn tasks_running(&self) -> usize {
         self.task_data_entries.len()
     }
 

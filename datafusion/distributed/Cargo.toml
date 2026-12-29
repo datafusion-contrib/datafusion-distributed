@@ -41,7 +41,6 @@ bytes = "1.11"
 pin-project = "1.1.10"
 tokio-stream = { version = "0.1.17", features = ["sync"] }
 tokio-util = "0.7"
-moka = { version = "0.12", features = ["sync", "future"] }
 crossbeam-queue = "0.3"
 sysinfo = { version = "0.30", optional = true }
 sketches-ddsketch = { version = "0.3", features = ["use_serde"] }
@@ -53,6 +52,7 @@ tonic-prost = "0.14.2"
 arrow-flight = { version = "60", optional = true }
 arrow-select = { version = "60", optional = true }
 arrow-ipc = { version = "60", features = ["zstd"], optional = true }
+moka = { version = "0.12", features = ["sync"], optional = true }
 tonic = { version = "0.14.9", features = ["transport"], optional = true }
 tower = { version = "0.5.2", optional = true }
 
@@ -75,6 +75,7 @@ grpc = [
     "arrow-flight",
     "arrow-select",
     "arrow-ipc",
+    "dep:moka",
     "tonic",
     "tower"
 ]
