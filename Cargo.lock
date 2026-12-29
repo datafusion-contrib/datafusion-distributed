@@ -2575,7 +2575,6 @@ dependencies = [
  "dashmap",
  "datafusion",
  "datafusion-cost-model",
- "datafusion-datasets",
  "datafusion-proto",
  "delegate",
  "futures",
@@ -2678,6 +2677,28 @@ dependencies = [
  "hyper-util",
  "prost",
  "structopt",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tower",
+ "url",
+]
+
+[[package]]
+name = "datafusion-distributed-extended-tests"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "datafusion",
+ "datafusion-datasets",
+ "datafusion-distributed",
+ "futures",
+ "http",
+ "insta",
+ "moka",
+ "pretty_assertions",
+ "rand 0.9.5",
+ "test-case",
  "tokio",
  "tokio-stream",
  "tonic",

@@ -1,4 +1,3 @@
-#[cfg(all(feature = "integration", feature = "tpcds", test))]
 mod tests {
     use datafusion::arrow::array::RecordBatch;
     use datafusion::common::plan_err;
@@ -387,11 +386,8 @@ mod tests {
     #[tokio::test]
     // For some reason this test takes a ridiculous amount of time to execute. There might be
     // nothing wrong with it, and it just might be too heavy. The test passes, but it takes so
-    // long to execute that it's not worth the time. Gated behind the `slow-tests` feature.
-    #[cfg_attr(
-        not(feature = "slow-tests"),
-        ignore = "Query takes too long to execute"
-    )]
+    // long to execute that it's not worth the time.
+    #[ignore = "Query takes too long to execute"]
     async fn test_tpcds_shard08_q72() -> Result<()> {
         test_tpcds_query("q72").await
     }
@@ -530,11 +526,8 @@ mod tests {
     #[tokio::test]
     // For some reason this test takes a ridiculous amount of time to execute. There might be
     // nothing wrong with it, and it just might be too heavy. The test passes, but it takes so
-    // long to execute that it's not worth the time. Gated behind the `slow-tests` feature.
-    #[cfg_attr(
-        not(feature = "slow-tests"),
-        ignore = "Query takes too long to execute"
-    )]
+    // long to execute that it's not worth the time.
+    #[ignore = "Query takes too long to execute"]
     async fn test_tpcds_shard10_q99() -> Result<()> {
         test_tpcds_query("q99").await
     }

@@ -6,6 +6,7 @@ members = [
     "datafusion/distributed-benchmarks",
     "datafusion/distributed-cli",
     "datafusion/distributed-console",
+    "datafusion/distributed-extended-tests",
     "datafusion/distributed-iceberg",
     "datafusion/distributed-iceberg-benchmarks",
     "datafusion/distributed-iceberg-test-tools",
