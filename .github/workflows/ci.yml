@@ -49,36 +49,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
-      - run: "cargo test -p datafusion-distributed-extended-tests --test extended_tests tpch_correctness_test::"
+      - run: "cargo test -p datafusion-distributed-extended-tests --test extended_tests -- tpch_correctness_test:: tpch_sorted_correctness_test:: stateful_data_cleanup::"
         env:
           ADAPTIVE: ${{ matrix.planning_mode == 'adaptive' }}
-
-  tpch-sorted-correctness-test:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        planning_mode: [ "adaptive", "static" ]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup
-      - run: "cargo test -p datafusion-distributed-extended-tests --test extended_tests tpch_sorted_correctness_test::"
-        env:
-          ADAPTIVE: ${{ matrix.planning_mode == 'adaptive' }}
-
-  tpch-plans-test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup
-      - run: "cargo test -p datafusion-distributed-extended-tests --test extended_tests tpch_plans_test::"
-
-  tpch-sorted-plans-test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup
-      - run: "cargo test -p datafusion-distributed-extended-tests --test extended_tests tpch_sorted_plans_test::"
 
   tpcds-correctness-test:
     runs-on: ubuntu-latest
@@ -92,13 +65,6 @@ jobs:
       - run: "cargo test -p datafusion-distributed-extended-tests --test extended_tests tpcds_correctness_test::"
         env:
           ADAPTIVE: ${{ matrix.planning_mode == 'adaptive' }}
-
-  tpcds-plans-test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup
-      - run: "cargo test -p datafusion-distributed-extended-tests --test extended_tests tpcds_plans_test::"
 
   clickbench-correctness-test:
     runs-on: ubuntu-latest
@@ -117,7 +83,7 @@ jobs:
         env:
           ADAPTIVE: ${{ matrix.planning_mode == 'adaptive' }}
 
-  clickbench-plans-test:
+  plans-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -126,7 +92,7 @@ jobs:
         with:
           path: testdata/clickbench_parquet/
           key: "clickbench_parquet"
-      - run: "cargo test -p datafusion-distributed-extended-tests --test extended_tests clickbench_plans_test::"
+      - run: "cargo test -p datafusion-distributed-extended-tests --test extended_tests -- tpch_plans_test:: tpch_sorted_plans_test:: tpch_shuffle_test:: tpcds_plans_test:: clickbench_plans_test::"
 
   iceberg-test:
     runs-on: ubuntu-latest
@@ -152,8 +118,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup
+      - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: stable
           components: rustfmt
       - run: cargo fmt --all -- --check
 

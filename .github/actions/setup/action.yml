@@ -15,10 +15,17 @@ runs:
     - name: Free up disk space
       shell: bash
       run: ${{ github.action_path }}/free_disk_space.sh
-    - shell: bash
-      run: |
-        echo $HOME
-        echo ${{ runner.os }}
+
+    - name: Install mold linker
+      if: runner.os == 'Linux'
+      uses: taiki-e/install-action@v2
+      with:
+        tool: mold
+
+    - name: Configure mold linker
+      if: runner.os == 'Linux'
+      shell: bash
+      run: echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
     - uses: dtolnay/rust-toolchain@stable
       with:
