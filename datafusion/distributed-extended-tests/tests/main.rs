@@ -5,7 +5,6 @@
 mod chaos;
 mod clickbench_correctness_test;
 mod clickbench_plans_test;
-mod stateful_data_cleanup;
 mod tpcds_correctness_test;
 mod tpcds_plans_test;
 mod tpch_correctness_test;

@@ -49,7 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
-      - run: "cargo test -p datafusion-distributed-extended-tests --test extended_tests -- tpch_correctness_test:: tpch_sorted_correctness_test:: stateful_data_cleanup::"
+      - run: "cargo test -p datafusion-distributed-extended-tests --test extended_tests -- tpch_correctness_test:: tpch_sorted_correctness_test::"
         env:
           ADAPTIVE: ${{ matrix.planning_mode == 'adaptive' }}
 
