@@ -5,6 +5,10 @@ edition = "2024"
 description = "TPC-H, TPC-DS and ClickBench dataset generation for DataFusion Distributed benchmarks and tests"
 publish = false
 
+[features]
+default = ["s3"]
+s3 = ["dep:aws-config", "dep:aws-credential-types", "dep:object_store", "object_store/aws"]
+
 [dependencies]
 datafusion = { workspace = true, features = ["parquet"] }
 tokio = { version = "1.48", features = ["full"] }
@@ -18,8 +22,8 @@ tpchgen-arrow = { git = "https://github.com/clflushopt/tpchgen-rs", rev = "024df
 tpcdsgen = { git = "https://github.com/clflushopt/tpchgen-rs", rev = "024dfbe439c4e51287f58eaef4beb517c96dd1f4" }
 tpcdsgen-arrow = { git = "https://github.com/clflushopt/tpchgen-rs", rev = "024dfbe439c4e51287f58eaef4beb517c96dd1f4" }
 reqwest = "0.12"
-object_store = { version = "0.14", features = ["aws"] }
-aws-config = "1"
-aws-credential-types = "1"
+object_store = { version = "0.14", optional = true }
+aws-config = { version = "1", optional = true }
+aws-credential-types = { version = "1", optional = true }
 url = "2"
 tempfile = "3"
