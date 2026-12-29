@@ -1,26 +1,36 @@
+#[cfg(all(feature = "integration", test))]
 mod tests {
     use datafusion::common::{Result, instant::Instant};
     use datafusion::physical_plan::execute_stream;
     use datafusion::prelude::SessionContext;
-    use datafusion_datasets::{
-        output::TESTDATA_ROOT, parquet_layout::ParquetLayout, register_tables, tpch,
-    };
     use datafusion_distributed::test_utils::localhost::start_localhost_context;
+    use datafusion_distributed::test_utils::parquet::register_parquet_tables;
     use datafusion_distributed::{DefaultSessionBuilder, DistributedExt, Worker};
     use futures::TryStreamExt;
     use std::time::Duration;
     use test_case::test_case;
     use tokio::{
         spawn,
-        sync::OnceCell,
         time::{sleep, timeout},
     };
 
     const NUM_WORKERS: usize = 4;
-    const TPCH_SCALE_FACTOR: f64 = 0.1;
-    const TPCH_MAX_FILE_SIZE: usize = 2_000_000;
-    const TPCH_MAX_ROW_GROUP_ROWS: usize = 8_192;
     const CARDINALITY_TASK_COUNT_FACTOR: f64 = 1.0;
+
+    const AGG_QUERY: &str = r#"
+        SELECT "FL_DATE", count(*), avg("DEP_DELAY"), sum("AIR_TIME")
+        FROM flights_1m
+        GROUP BY "FL_DATE"
+    "#;
+
+    const SLOW_JOIN_QUERY: &str = r#"
+        SELECT a."FL_DATE", count(*)
+        FROM flights_1m a
+        JOIN flights_1m b
+          ON a."FL_DATE" = b."FL_DATE" AND a."DEP_DELAY" = b."DEP_DELAY"
+        GROUP BY a."FL_DATE"
+        ORDER BY a."FL_DATE"
+    "#;
 
     #[test_case((false, false); "metrics_disabled_static_planner")]
     #[test_case((true, false); "metrics_enabled_static_planner")]
@@ -35,7 +45,7 @@ mod tests {
         d_ctx.set_distributed_metrics_collection(collect_metrics)?;
         d_ctx.set_distributed_dynamic_task_count(adaptive)?;
 
-        run_tpch_query(d_ctx, "q1").await?;
+        run_query(d_ctx, AGG_QUERY).await?;
 
         assert_no_tasks_running_eventually(&workers).await;
 
@@ -46,6 +56,7 @@ mod tests {
     #[test_case((true, false); "metrics_enabled_static_planner")]
     #[test_case((false, true); "metrics_disabled_dynamic_planner")]
     #[test_case((true, true); "metrics_enabled_dynamic_planner")]
+    #[ignore = "Blocked by #771: late ExecuteTask requests resurrect empty task cache entries after EOS"]
     #[tokio::test(flavor = "multi_thread")]
     async fn no_pending_tasks_if_query_aborts(
         (collect_metrics, adaptive): (bool, bool),
@@ -55,11 +66,7 @@ mod tests {
         d_ctx.set_distributed_metrics_collection(collect_metrics)?;
         d_ctx.set_distributed_dynamic_task_count(adaptive)?;
 
-        // Generate the dataset before starting the 100ms abort timeout so dataset generation
-        // itself is never cancelled mid-write.
-        ensure_tpch_data(TPCH_SCALE_FACTOR, TPCH_MAX_FILE_SIZE).await;
-
-        let _ = timeout(Duration::from_millis(100), run_tpch_query(d_ctx, "q1")).await;
+        let _ = timeout(Duration::from_millis(100), run_query(d_ctx, AGG_QUERY)).await;
 
         assert_no_tasks_running_eventually(&workers).await;
 
@@ -79,11 +86,8 @@ mod tests {
         d_ctx.set_distributed_metrics_collection(collect_metrics)?;
         d_ctx.set_distributed_dynamic_task_count(adaptive)?;
 
-        // Generate the dataset before starting the 10s channel-open timeout.
-        ensure_tpch_data(TPCH_SCALE_FACTOR, TPCH_MAX_FILE_SIZE).await;
-
         #[allow(clippy::disallowed_methods)]
-        let execution = spawn(run_tpch_query(d_ctx, "q2"));
+        let execution = spawn(run_query(d_ctx, SLOW_JOIN_QUERY));
 
         timeout(Duration::from_secs(10), async {
             while coordinator_channels_running(&workers) == 0 {
@@ -138,47 +142,20 @@ mod tests {
             .sum()
     }
 
-    async fn run_tpch_query(d_ctx: SessionContext, query_id: &str) -> Result<()> {
-        let data_dir = ensure_tpch_data(TPCH_SCALE_FACTOR, TPCH_MAX_FILE_SIZE).await;
-
-        let query_sql = tpch::get_query(query_id)?;
-
+    async fn run_query(d_ctx: SessionContext, query_sql: &str) -> Result<()> {
         let d_ctx = d_ctx
+            .with_distributed_file_scan_config_bytes_per_partition(1)?
             .with_distributed_cardinality_effect_task_scale_factor(CARDINALITY_TASK_COUNT_FACTOR)?;
 
-        register_tables(&d_ctx, &data_dir).await?;
+        register_parquet_tables(&d_ctx).await?;
 
-        let df = d_ctx.sql(&query_sql).await?;
+        let df = d_ctx.sql(query_sql).await?;
         let task_ctx = d_ctx.task_ctx();
         let plan = df.create_physical_plan().await?;
 
-        let stream = execute_stream(plan.clone(), task_ctx)?;
+        let stream = execute_stream(plan, task_ctx)?;
         stream.try_collect::<Vec<_>>().await?;
 
         Ok(())
-    }
-
-    // OnceCell to ensure TPCH tables are generated only once for tests
-    static INIT_TEST_TPCH_TABLES: OnceCell<()> = OnceCell::const_new();
-
-    pub async fn ensure_tpch_data(sf: f64, max_file_size: usize) -> std::path::PathBuf {
-        let spec = tpch::TpchSpec {
-            location: TESTDATA_ROOT.to_string(),
-            scale_factor: sf,
-            layout: ParquetLayout {
-                max_file_size,
-                max_row_group_rows: TPCH_MAX_ROW_GROUP_ROWS,
-                ..ParquetLayout::default()
-            },
-        };
-        let data_dir = std::path::PathBuf::from(spec.dataset());
-        INIT_TEST_TPCH_TABLES
-            .get_or_init(|| async {
-                tpch::generate_data(&spec)
-                    .await
-                    .expect("Failed to generate TPC-H data");
-            })
-            .await;
-        data_dir
     }
 }

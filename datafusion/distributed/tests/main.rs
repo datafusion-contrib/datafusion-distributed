@@ -20,6 +20,7 @@ mod passthrough_headers;
 mod shuffle;
 mod sorted_data_source;
 mod sorted_merge_shared_connection;
+mod stateful_data_cleanup;
 mod stateful_execution_plan;
 mod task_estimator_test;
 mod task_finished_handler;
