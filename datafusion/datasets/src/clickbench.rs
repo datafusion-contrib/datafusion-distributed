@@ -162,6 +162,7 @@ pub async fn generate_data(spec: &ClickBenchSpec) -> Result<()> {
         return exec_err!("ClickBench requires a non-empty partition range within 0..100");
     }
     let output = DatasetOutput::new(&spec.dataset()).await?;
+    let _guard = output.lock().await;
     eprintln!("Preparing {}", output.location());
     if output.is_complete().await? {
         return Ok(());

@@ -55,6 +55,10 @@ mod tests {
         d_ctx.set_distributed_metrics_collection(collect_metrics)?;
         d_ctx.set_distributed_dynamic_task_count(adaptive)?;
 
+        // Generate the dataset before starting the 100ms abort timeout so dataset generation
+        // itself is never cancelled mid-write.
+        ensure_tpch_data(TPCH_SCALE_FACTOR, TPCH_MAX_FILE_SIZE).await;
+
         let _ = timeout(Duration::from_millis(100), run_tpch_query(d_ctx, "q1")).await;
 
         assert_no_tasks_running_eventually(&workers).await;
@@ -74,6 +78,9 @@ mod tests {
             start_localhost_context(NUM_WORKERS, DefaultSessionBuilder).await;
         d_ctx.set_distributed_metrics_collection(collect_metrics)?;
         d_ctx.set_distributed_dynamic_task_count(adaptive)?;
+
+        // Generate the dataset before starting the 10s channel-open timeout.
+        ensure_tpch_data(TPCH_SCALE_FACTOR, TPCH_MAX_FILE_SIZE).await;
 
         #[allow(clippy::disallowed_methods)]
         let execution = spawn(run_tpch_query(d_ctx, "q2"));

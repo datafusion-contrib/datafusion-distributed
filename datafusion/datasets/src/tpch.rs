@@ -79,6 +79,7 @@ pub async fn generate_data(spec: &TpchSpec) -> Result<()> {
         return exec_err!("scale factor must be positive");
     }
     let output = &DatasetOutput::new(&spec.dataset()).await?;
+    let _guard = output.lock().await;
     eprintln!("Generating {}", output.location());
     if output.is_complete().await? {
         return Ok(());

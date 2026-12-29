@@ -1,9 +1,9 @@
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 #[cfg(feature = "s3")]
 use aws_credential_types::provider::ProvideCredentials;
-use datafusion::common::{Result, exec_datafusion_err, exec_err};
+use datafusion::common::{HashMap, Result, exec_datafusion_err, exec_err};
 #[cfg(feature = "s3")]
 use datafusion::object_store::StaticCredentialProvider;
 #[cfg(feature = "s3")]
@@ -14,11 +14,15 @@ use datafusion::object_store::path::Path as ObjectPath;
 use datafusion::object_store::{Error as ObjectStoreError, ObjectStore, ObjectStoreExt};
 use futures::TryStreamExt;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use url::Url;
 
 use crate::common::workspace_root;
 
 const SUCCESS: &str = "_SUCCESS";
+
+static GENERATION_LOCKS: LazyLock<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The repository's testdata directory, the default location under which datasets are generated.
 pub static TESTDATA_ROOT: LazyLock<String> = LazyLock::new(|| {
@@ -102,6 +106,19 @@ impl DatasetOutput {
 
     pub fn location(&self) -> String {
         self.location.as_str().trim_end_matches('/').to_owned()
+    }
+
+    /// Serializes concurrent in-process dataset generation targeting the same location.
+    pub async fn lock(&self) -> OwnedMutexGuard<()> {
+        let mutex = {
+            let mut locks = GENERATION_LOCKS.lock().unwrap();
+            Arc::clone(
+                locks
+                    .entry(self.location())
+                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+            )
+        };
+        mutex.lock_owned().await
     }
 
     pub fn register(&self, ctx: &datafusion::prelude::SessionContext) {
