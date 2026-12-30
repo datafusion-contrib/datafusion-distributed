@@ -544,7 +544,7 @@ impl<'a> StageCoordinator<'a> {
             };
 
             if let Some(ciu) = plan.downcast_ref::<ChildrenIsolatorUnionExec>() {
-                let ciu = ciu.to_task_specialized(d_ctx.task_index)?;
+                let ciu = ciu.to_task_specialized(d_ctx.task_index, self.task_ctx)?;
                 return Ok(Transformed::yes(Arc::new(ciu)));
             };
 

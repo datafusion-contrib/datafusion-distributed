@@ -808,7 +808,7 @@ mod tests {
     use datafusion::{
         physical_expr::{
             Partitioning, PhysicalSortExpr,
-            expressions::{Column, col, lit},
+            expressions::{Column, NoOp, col, lit},
         },
         physical_plan::{
             ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions, displayable,
@@ -1166,7 +1166,7 @@ mod tests {
                 expected
             );
             for task in 0..2 {
-                let specialized = Arc::new(union.to_task_specialized(task)?);
+                let specialized = Arc::new(union.to_task_specialized(task, &ctx)?);
                 let bytes = encode_execution_plan(specialized, &ctx)?;
                 let decoded = decode_execution_plan(&bytes, &ctx)?;
                 let rebuilt = Arc::clone(&decoded).replace_children(
@@ -1188,6 +1188,42 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn specialized_union_skips_orderings_the_codec_cannot_encode() -> Result<()> {
+        let ctx = create_context();
+        let schema = schema_i32("a");
+        let by_a = LexOrdering::new([PhysicalSortExpr::new_default(col("a", &schema)?)]).unwrap();
+        // NoOp has no protobuf form. It stands in for an expression that only a user's plan
+        // node knows how to send.
+        let unencodable =
+            LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(NoOp::new()))]).unwrap();
+        let child = || -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(DataSourceExec::from_data_source(
+                MemorySourceConfig::try_new(&[vec![]], schema.clone(), None)?
+                    .try_with_sort_information(vec![unencodable.clone(), by_a.clone()])?,
+            ))
+        };
+        let union = ChildrenIsolatorUnionExec::from_children_and_annotations(
+            [child()?, child()?],
+            [TaskCountAnnotation::soft(1.0); 2],
+            2,
+        )?;
+        assert_eq!(
+            union.properties().eq_properties.oeq_class().to_vec(),
+            [unencodable, by_a.clone()]
+        );
+
+        // Task 0 skips the second child.
+        let specialized = union.to_task_specialized(0, &ctx)?;
+        let skipped = Arc::clone(specialized.children()[1]);
+        assert_eq!(
+            skipped.properties().eq_properties.oeq_class().to_vec(),
+            [by_a]
+        );
+        encode_execution_plan(skipped, &ctx)?;
         Ok(())
     }
 
