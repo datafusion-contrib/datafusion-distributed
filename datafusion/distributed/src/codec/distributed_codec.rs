@@ -793,18 +793,22 @@ mod tests {
     use super::super::physical_plan::new_proto_converter as default_proto_converter;
     use super::*;
 
+    use crate::codec::{decode_execution_plan, encode_execution_plan};
     use crate::execution_plans::PRODUCER_SALT_DEFAULT;
 
     const DEFAULT_MODE: ShuffleMode = ShuffleMode::Direct;
     use datafusion::arrow::datatypes::{DataType, Field};
     use datafusion::common::ScalarValue;
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::datasource::source::DataSourceExec;
     use datafusion::physical_expr::{LexOrdering, PhysicalExpr};
     use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::prelude::SessionContext;
     use datafusion::{
         physical_expr::{
             Partitioning, PhysicalSortExpr,
-            expressions::{Column, col},
+            expressions::{Column, col, lit},
         },
         physical_plan::{
             ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions, displayable,
@@ -1111,6 +1115,68 @@ mod tests {
         )?;
         assert_eq!(repr(&decoded), repr(&rebuilt));
 
+        Ok(())
+    }
+
+    #[test]
+    fn specialized_union_ordering_survives_roundtrip() -> Result<()> {
+        let ctx = create_context();
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new("first", DataType::Int32, true),
+                Field::new("b", DataType::Int32, true),
+            ],
+            [("source", "left")],
+        ));
+        let ordering = LexOrdering::new([
+            PhysicalSortExpr::new_default(col("first", &schema)?)
+                .desc()
+                .nulls_last(),
+            PhysicalSortExpr::new_default(col("b", &schema)?),
+        ])
+        .unwrap();
+        // Ordered and incremental, so a placeholder that blocks would show in the union.
+        let left: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
+            MemorySourceConfig::try_new(&[vec![], vec![]], schema, None)?
+                .try_with_sort_information(vec![ordering.clone()])?,
+        );
+        // Constant columns satisfy both keys without advertising an ordering of their own.
+        let constants: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+            [(lit(7), "other".to_string()), (lit(1), "b".to_string())],
+            Arc::new(EmptyExec::new(schema_i32("x")).with_partitions(4)),
+        )?);
+        let unordered: Arc<dyn ExecutionPlan> =
+            Arc::new(EmptyExec::new(constants.schema()).with_partitions(4));
+
+        for (right, expected) in [(unordered, None), (constants, Some(&ordering))] {
+            let union = ChildrenIsolatorUnionExec::from_children_and_annotations(
+                [Arc::clone(&left), right],
+                [TaskCountAnnotation::soft(1.0); 2],
+                2,
+            )?;
+            assert_eq!(union.properties().output_ordering(), expected);
+            for task in 0..2 {
+                let specialized = Arc::new(union.to_task_specialized(task)?);
+                let bytes = encode_execution_plan(specialized, &ctx)?;
+                let decoded = decode_execution_plan(&bytes, &ctx)?;
+                let rebuilt = Arc::clone(&decoded).replace_children(
+                    decoded.children().into_iter().cloned().collect(),
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )?;
+                for plan in [decoded, rebuilt] {
+                    assert_eq!(plan.properties().output_ordering(), expected, "task {task}");
+                    assert_eq!(plan.properties().emission_type, EmissionType::Incremental);
+                    assert_eq!(plan.schema(), union.schema());
+                    assert_eq!(plan.properties().partitioning.partition_count(), 4);
+                    let partitions = plan
+                        .children()
+                        .into_iter()
+                        .map(|c| c.properties().partitioning.partition_count())
+                        .collect_vec();
+                    assert_eq!(partitions, [2, 4]);
+                }
+            }
+        }
         Ok(())
     }
 

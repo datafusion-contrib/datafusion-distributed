@@ -1,5 +1,5 @@
-//! Reproducers for joins that collect their build (left) side producing wrong results when
-//! placed in a multi-task stage without the build side being broadcast.
+//! Reproducers for joins that lose matches across tasks, either because the build side
+//! is incomplete or because a sort-merge join receives unordered rows.
 //!
 //! A CollectLeft HashJoin, a NestedLoopJoin, and a CrossJoin all require the *complete* build
 //! side in every task. `insert_broadcast_execs` only guarantees that for join types that don't
@@ -18,22 +18,24 @@
 //! PartitionMode::Partitioned and swaps build-side-emitting NestedLoopJoins so the emitting
 //! side becomes the probe side, while the task-count gate in `inject_network_boundaries`
 //! caps whatever has no distributed rewrite (Full NestedLoopJoins, null-aware anti joins,
-//! and any of these joins when broadcasts are disabled) to a single task. Every test here
-//! asserts distributed results match single-node execution.
+//! and any of these joins when broadcasts are disabled) to a single task.
 
 #[cfg(all(feature = "integration", test))]
 mod tests {
-    use arrow::array::{Int64Array, RecordBatch};
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::array::{AsArray, Int64Array, RecordBatch};
+    use arrow::datatypes::{DataType, Field, Int64Type, Schema};
+    use datafusion::common::tree_node::TreeNode;
     use datafusion::error::Result;
+    use datafusion::physical_plan::joins::SortMergeJoinExec;
     use datafusion::physical_plan::{ExecutionPlan, collect};
-    use datafusion::prelude::{ParquetReadOptions, SessionContext};
+    use datafusion::prelude::{ParquetReadOptions, SessionContext, col};
     use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
     use datafusion_distributed::test_utils::insta::settings;
     use datafusion_distributed::test_utils::property_based::compare_result_set;
     use datafusion_distributed::test_utils::workspace_root;
     use datafusion_distributed::{
-        DefaultSessionBuilder, DistributedExt, assert_snapshot, display_plan_ascii,
+        ChildrenIsolatorUnionExec, DefaultSessionBuilder, DistributedExt, NetworkShuffleExec,
+        assert_snapshot, display_plan_ascii,
     };
     use parquet::arrow::ArrowWriter;
     use std::fs;
@@ -427,6 +429,62 @@ mod tests {
         "));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sort_merge_join_over_ordered_union() -> Result<()> {
+        ensure_data().await;
+        let ctx = start_in_memory_cluster(NUM_WORKERS, DefaultSessionBuilder)
+            .await
+            .with_distributed_file_scan_config_bytes_per_partition(1)?
+            .with_distributed_broadcast_joins(false)?
+            .with_distributed_children_isolator_unions(true)?;
+        {
+            let state = ctx.state_ref();
+            let mut state = state.write();
+            let options = state.config_mut().options_mut();
+            options.execution.target_partitions = 4;
+            options.optimizer.prefer_hash_join = false;
+            options.optimizer.prefer_existing_sort = true;
+        }
+        // Each file is sorted by id, even though probe_side rotates the files.
+        let options =
+            ParquetReadOptions::default().file_sort_order(vec![vec![col("id").sort(true, true)]]);
+        register_tables(&ctx, options).await?;
+
+        let (plan, batches) = run(
+            &ctx,
+            "SELECT u.id FROM (SELECT id FROM probe_side UNION ALL SELECT id FROM build_side) u \
+             JOIN build_side b ON u.id = b.id",
+        )
+        .await?;
+
+        // A sort after the shuffle would hide a loss of ordering on the producer.
+        assert!(plan.exists(|node| {
+            Ok(node.is::<SortMergeJoinExec>()
+                && node
+                    .children()
+                    .iter()
+                    .all(|input| input.is::<NetworkShuffleExec>()))
+        })?);
+        assert!(plan.exists(|node| {
+            let Some(union) = node.downcast_ref::<ChildrenIsolatorUnionExec>() else {
+                return Ok(false);
+            };
+            Ok((0..NUM_WORKERS).all(|task| union.children_in_task(task).len() == 1))
+        })?);
+
+        // Each id matches the build row once for each probe copy and once for the second arm.
+        let mut counts = [0; (FILES_PER_TABLE * IDS_PER_FILE) as usize];
+        for batch in batches {
+            for id in batch.column(0).as_primitive::<Int64Type>() {
+                counts[id.unwrap() as usize] += 1;
+            }
+        }
+        for (id, count) in counts.into_iter().enumerate() {
+            assert_eq!(count, PROBE_DUPLICATES + 1, "id {id}");
+        }
+        Ok(())
+    }
+
     fn data_dir() -> PathBuf {
         workspace_root().join("target/multi_task_collect_join_repros")
     }
@@ -467,12 +525,12 @@ mod tests {
         writer.close().unwrap();
     }
 
-    async fn register_tables(ctx: &SessionContext) -> Result<()> {
+    async fn register_tables(ctx: &SessionContext, options: ParquetReadOptions<'_>) -> Result<()> {
         for table in ["build_side", "probe_side"] {
             ctx.register_parquet(
                 table,
                 data_dir().join(table).to_str().unwrap(),
-                ParquetReadOptions::default(),
+                options.clone(),
             )
             .await?;
         }
@@ -490,7 +548,7 @@ mod tests {
         let ctx = ctx
             .with_distributed_file_scan_config_bytes_per_partition(1)?
             .with_distributed_broadcast_joins(broadcast_joins)?;
-        register_tables(&ctx).await?;
+        register_tables(&ctx, ParquetReadOptions::default()).await?;
         Ok(ctx)
     }
 
@@ -529,7 +587,7 @@ mod tests {
             .options_mut()
             .execution
             .target_partitions = PARTITIONS;
-        register_tables(&s_ctx).await?;
+        register_tables(&s_ctx, ParquetReadOptions::default()).await?;
         let d_ctx = make_distributed_ctx(broadcast_joins).await?;
 
         let (_, s_batches) = run(&s_ctx, query).await?;
