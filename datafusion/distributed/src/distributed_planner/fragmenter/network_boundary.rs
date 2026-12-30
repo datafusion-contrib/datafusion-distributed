@@ -4,7 +4,7 @@ use crate::{
     Stage,
 };
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::common::Result;
+use datafusion::common::{Result, internal_err};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -44,7 +44,8 @@ pub enum ProducerHead {
     /// The head node should be a [RepartitionExec].
     RepartitionExec {
         partitioning: MaybeEncoded<Partitioning>,
-        /// Whether the producer must preserve its input's output ordering.
+        /// Whether the consumer relies on the ordering of the producer's output. The stage must
+        /// then have an output ordering to preserve; inserting this head fails otherwise.
         preserve_order: bool,
     },
 }
@@ -88,7 +89,8 @@ impl ProducerHead {
     }
 
     /// Ensures the head of the provided plan complies with the passed [ProducerHead] definition. This
-    /// can be called both during planning and lazily at runtime.
+    /// can be called both during planning and lazily at runtime. Returns an error if the head must
+    /// preserve an ordering that `input` does not have.
     pub(crate) fn insert(self, input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
         let input = Arc::clone(Self::strip(&input));
         let plan = match self {
@@ -101,6 +103,15 @@ impl ProducerHead {
                 partitioning,
                 preserve_order,
             } => {
+                // The consumer merges the streams of all producer tasks by this ordering, and
+                // the planner may have dropped a sort because of it. `with_preserve_order` is a
+                // no-op on an unordered input, so fail here instead of returning wrong results.
+                if preserve_order && input.output_ordering().is_none() {
+                    return internal_err!(
+                        "The consumer of this stage expects ordered partitions, but the stage head {} has no output ordering",
+                        input.name()
+                    );
+                }
                 let repartition = RepartitionExec::try_new(input, partitioning.try_decoded()?)?;
                 Arc::new(if preserve_order {
                     repartition.with_preserve_order()
@@ -140,5 +151,30 @@ impl ProducerHead {
         } else {
             Ok(input)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::assert_contains;
+    use datafusion::physical_plan::empty::EmptyExec;
+
+    #[test]
+    fn preserve_order_rejects_an_unordered_input() {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let unordered = Arc::new(EmptyExec::new(schema).with_partitions(2));
+        let head = ProducerHead::RepartitionExec {
+            partitioning: MaybeEncoded::Decoded(Partitioning::RoundRobinBatch(2)),
+            preserve_order: true,
+        };
+
+        let err = head.insert(unordered).unwrap_err();
+
+        assert_contains!(
+            err.to_string(),
+            "expects ordered partitions, but the stage head EmptyExec has no output ordering"
+        );
     }
 }

@@ -55,6 +55,9 @@ physical optimizer rules that retain the stage topology are appropriate uses. A 
 Intermediate nodes may change their output schema. If a handler returns an error, the distributed
 query fails when the coordinating context tries to execute that task.
 
+When a `NetworkShuffleExec` reads the stage and relies on its ordering, and the plan a handler
+returns no longer reports one, the task fails with an error instead of producing unordered rows.
+
 ```{note}
 A worker plan rewrite handler acts on a single worker's copy of a stage, after distribution has
 already been decided. It is **not** a way to change how a query is split across
