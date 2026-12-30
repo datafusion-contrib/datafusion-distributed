@@ -241,6 +241,9 @@ impl ChildrenIsolatorUnionExec {
         for (child_i, _) in &self.task_idx_map[task_i] {
             children_to_keep.push(*child_i);
         }
+        // Every ordering the union declares. `output_ordering()` joins them into one ordering,
+        // which does not imply each of them on its own.
+        let orderings = self.properties.eq_properties.oeq_class().to_vec();
         let new_children = self
             .children
             .iter()
@@ -251,12 +254,12 @@ impl ChildrenIsolatorUnionExec {
                         return Ok(Arc::clone(plan));
                     }
                     let partitions = plan.output_partitioning().partition_count();
-                    let Some(ordering) = self.properties.output_ordering() else {
+                    if orderings.is_empty() {
                         let empty = EmptyExec::new(plan.schema()).with_partitions(partitions);
                         return Ok(Arc::new(empty));
-                    };
+                    }
 
-                    // Workers recompute the common ordering from all inputs, even skipped ones.
+                    // Workers recompute the common orderings from all inputs, even skipped ones.
                     // Use the union's keys and schema: a child can omit constant keys or use
                     // aliases. EmptyExec cannot declare an ordering, and sorting it would make the
                     // union look blocking, so the placeholder is an in-memory source with no rows.
@@ -264,7 +267,7 @@ impl ChildrenIsolatorUnionExec {
                     // lets it report an ordering.
                     let no_batches: Vec<Vec<RecordBatch>> = vec![vec![]; partitions];
                     let source = MemorySourceConfig::try_new(&no_batches, self.schema(), None)?
-                        .try_with_sort_information(vec![ordering.clone()])?;
+                        .try_with_sort_information(orderings.clone())?;
                     Ok(DataSourceExec::from_data_source(source))
                 },
             )

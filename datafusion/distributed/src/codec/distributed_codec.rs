@@ -1125,6 +1125,7 @@ mod tests {
             vec![
                 Field::new("first", DataType::Int32, true),
                 Field::new("b", DataType::Int32, true),
+                Field::new("c", DataType::Int32, true),
             ],
             [("source", "left")],
         ));
@@ -1135,26 +1136,35 @@ mod tests {
             PhysicalSortExpr::new_default(col("b", &schema)?),
         ])
         .unwrap();
+        // A second ordering that the first one does not imply.
+        let by_c = LexOrdering::new([PhysicalSortExpr::new_default(col("c", &schema)?)]).unwrap();
         // Ordered and incremental, so a placeholder that blocks would show in the union.
         let left: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
             MemorySourceConfig::try_new(&[vec![], vec![]], schema, None)?
-                .try_with_sort_information(vec![ordering.clone()])?,
+                .try_with_sort_information(vec![ordering.clone(), by_c.clone()])?,
         );
-        // Constant columns satisfy both keys without advertising an ordering of their own.
+        // Constant columns satisfy both orderings without advertising an ordering of their own.
         let constants: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
-            [(lit(7), "other".to_string()), (lit(1), "b".to_string())],
+            [
+                (lit(7), "other".to_string()),
+                (lit(1), "b".to_string()),
+                (lit(2), "c".to_string()),
+            ],
             Arc::new(EmptyExec::new(schema_i32("x")).with_partitions(4)),
         )?);
         let unordered: Arc<dyn ExecutionPlan> =
             Arc::new(EmptyExec::new(constants.schema()).with_partitions(4));
 
-        for (right, expected) in [(unordered, None), (constants, Some(&ordering))] {
+        for (right, expected) in [(unordered, vec![]), (constants, vec![ordering, by_c])] {
             let union = ChildrenIsolatorUnionExec::from_children_and_annotations(
                 [Arc::clone(&left), right],
                 [TaskCountAnnotation::soft(1.0); 2],
                 2,
             )?;
-            assert_eq!(union.properties().output_ordering(), expected);
+            assert_eq!(
+                union.properties().eq_properties.oeq_class().to_vec(),
+                expected
+            );
             for task in 0..2 {
                 let specialized = Arc::new(union.to_task_specialized(task)?);
                 let bytes = encode_execution_plan(specialized, &ctx)?;
@@ -1164,7 +1174,8 @@ mod tests {
                     ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
                 )?;
                 for plan in [decoded, rebuilt] {
-                    assert_eq!(plan.properties().output_ordering(), expected, "task {task}");
+                    let orderings = plan.properties().eq_properties.oeq_class().to_vec();
+                    assert_eq!(orderings, expected, "task {task}");
                     assert_eq!(plan.properties().emission_type, EmissionType::Incremental);
                     assert_eq!(plan.schema(), union.schema());
                     assert_eq!(plan.properties().partitioning.partition_count(), 4);
