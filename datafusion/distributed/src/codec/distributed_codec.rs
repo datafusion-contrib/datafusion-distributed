@@ -1166,7 +1166,7 @@ mod tests {
                 expected
             );
             for task in 0..2 {
-                let specialized = Arc::new(union.to_task_specialized(task, &ctx)?);
+                let specialized = Arc::new(union.to_task_specialized(task)?);
                 let bytes = encode_execution_plan(specialized, &ctx)?;
                 let decoded = decode_execution_plan(&bytes, &ctx)?;
                 let rebuilt = Arc::clone(&decoded).replace_children(
@@ -1192,18 +1192,19 @@ mod tests {
     }
 
     #[test]
-    fn specialized_union_skips_orderings_the_codec_cannot_encode() -> Result<()> {
+    fn specialized_union_keeps_orderings_the_codec_cannot_encode() -> Result<()> {
         let ctx = create_context();
         let schema = schema_i32("a");
         let by_a = LexOrdering::new([PhysicalSortExpr::new_default(col("a", &schema)?)]).unwrap();
-        // NoOp has no protobuf form. It stands in for an expression that only a user's plan
-        // node knows how to send.
+        // NoOp has no protobuf form. It stands in for a custom sort expression that cannot be
+        // sent to a worker on its own.
         let unencodable =
             LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(NoOp::new()))]).unwrap();
+        let orderings = vec![unencodable, by_a];
         let child = || -> Result<Arc<dyn ExecutionPlan>> {
             Ok(DataSourceExec::from_data_source(
                 MemorySourceConfig::try_new(&[vec![]], schema.clone(), None)?
-                    .try_with_sort_information(vec![unencodable.clone(), by_a.clone()])?,
+                    .try_with_sort_information(orderings.clone())?,
             ))
         };
         let union = ChildrenIsolatorUnionExec::from_children_and_annotations(
@@ -1213,17 +1214,19 @@ mod tests {
         )?;
         assert_eq!(
             union.properties().eq_properties.oeq_class().to_vec(),
-            [unencodable, by_a.clone()]
+            orderings
         );
 
-        // Task 0 skips the second child.
-        let specialized = union.to_task_specialized(0, &ctx)?;
+        // Task 0 skips the second child. Its placeholder declares every ordering of the union,
+        // so sending it fails. Leaving the ordering out would let the task lose it silently.
+        let specialized = union.to_task_specialized(0)?;
         let skipped = Arc::clone(specialized.children()[1]);
         assert_eq!(
             skipped.properties().eq_properties.oeq_class().to_vec(),
-            [by_a]
+            orderings
         );
-        encode_execution_plan(skipped, &ctx)?;
+        let err = encode_execution_plan(skipped, &ctx).unwrap_err();
+        assert!(err.to_string().contains("Expr: NoOp"), "{err}");
         Ok(())
     }
 

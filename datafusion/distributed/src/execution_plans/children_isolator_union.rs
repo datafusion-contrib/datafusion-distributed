@@ -1,4 +1,3 @@
-use crate::codec::encode_physical_expr;
 use crate::common::task_ctx_with_extension;
 use crate::events::TaskCountRestriction;
 use crate::{DistributedTaskContext, TaskCountAnnotation};
@@ -237,13 +236,7 @@ impl ChildrenIsolatorUnionExec {
     }
 
     /// Replaces children this task skips with empty inputs that declare the union's orderings.
-    ///
-    /// `task_ctx` holds the codecs that will encode the returned plan for its worker.
-    pub(crate) fn to_task_specialized(
-        &self,
-        task_i: usize,
-        task_ctx: &TaskContext,
-    ) -> Result<Self, DataFusionError> {
+    pub(crate) fn to_task_specialized(&self, task_i: usize) -> Result<Self, DataFusionError> {
         let mut children_to_keep = vec![];
         for (child_i, _) in &self.task_idx_map[task_i] {
             children_to_keep.push(*child_i);
@@ -251,21 +244,9 @@ impl ChildrenIsolatorUnionExec {
         // Every ordering the union declares. `output_ordering()` joins them into one ordering,
         // which does not imply each of them on its own.
         //
-        // An ordering can use an expression the codecs cannot encode, such as one that only a
-        // user's plan node knows how to send. A placeholder that declared it would make the plan
-        // fail to encode, so the task's union does not declare that ordering.
-        let orderings = self
-            .properties
-            .eq_properties
-            .oeq_class()
-            .iter()
-            .filter(|ordering| {
-                ordering
-                    .iter()
-                    .all(|sort_expr| encode_physical_expr(&sort_expr.expr, task_ctx).is_ok())
-            })
-            .cloned()
-            .collect_vec();
+        // None is left out, even one whose expressions cannot be sent to a worker: a consumer
+        // may rely on it, so the task's plan must fail to encode rather than lose it silently.
+        let orderings = self.properties.eq_properties.oeq_class().to_vec();
         let new_children = self
             .children
             .iter()
