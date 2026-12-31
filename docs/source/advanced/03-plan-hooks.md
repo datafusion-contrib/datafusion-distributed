@@ -56,7 +56,8 @@ Intermediate nodes may change their output schema. If a handler returns an error
 query fails when the coordinating context tries to execute that task.
 
 When a `NetworkShuffleExec` reads the stage and relies on its ordering, and the plan a handler
-returns no longer reports one, the task fails with an error instead of producing unordered rows.
+returns reports neither an ordering nor a constant column, the task fails with an error instead of
+producing unordered rows.
 
 ```{note}
 A worker plan rewrite handler acts on a single worker's copy of a stage, after distribution has
