@@ -17,8 +17,11 @@ pub(crate) use cost_model::calculate_cost;
 pub use distributed_config::DistributedConfig;
 pub use distributed_query_planner::create_distributed_plan;
 pub(crate) use fragmenter::{
-    AnnotationHashMap, NetworkBoundaryBuilder, NetworkBoundaryBuilderResult,
-    PendingNetworkBoundaryContext, fragmentation_loop, max_tasks, seal_task_counts,
+    AnnotationHashMap, FragmentationControlFlow, FragmentationResult, NetworkBoundaryBuilder,
+    NetworkBoundaryBuilderResult, NoopFragmentationControlFlow, NoopRemainderReplanner,
+    PendingNetworkBoundaryContext, PendingNetworkBoundaryExec, RemainderReplanner,
+    fragmentation_loop, max_tasks, seal_task_counts,
 };
 pub use fragmenter::{NetworkBoundary, NetworkBoundaryExt, ProducerHead};
+pub(crate) use insert_broadcast::is_left_broadcast_safe;
 pub use session_state_builder_ext::SessionStateBuilderExt;
