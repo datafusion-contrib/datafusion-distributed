@@ -5,6 +5,8 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{internal_err, plan_err};
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::DataFusionError;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
@@ -233,34 +235,53 @@ impl ChildrenIsolatorUnionExec {
             .map_or(&[], |children| children.as_slice())
     }
 
-    /// Trims out all the children that are going to be ignored based on the provided
-    /// task index. These children are replaced by [EmptyExec] as placeholders.
-    pub(crate) fn to_task_specialized(&self, task_i: usize) -> Self {
+    /// Replaces children this task skips with empty inputs that declare the union's orderings.
+    pub(crate) fn to_task_specialized(&self, task_i: usize) -> Result<Self, DataFusionError> {
         let mut children_to_keep = vec![];
         for (child_i, _) in &self.task_idx_map[task_i] {
             children_to_keep.push(*child_i);
         }
+        // Every ordering the union declares. `output_ordering()` joins them into one ordering,
+        // which does not imply each of them on its own.
+        //
+        // None is left out, even one whose expressions cannot be sent to a worker: a consumer
+        // may rely on it, so the task's plan must fail to encode rather than lose it silently.
+        let orderings = self.properties.eq_properties.oeq_class().to_vec();
         let new_children = self
             .children
             .iter()
             .enumerate()
             .map(
-                |(child_i, plan)| match children_to_keep.contains(&child_i) {
-                    true => Arc::clone(plan),
-                    false => Arc::new(
-                        EmptyExec::new(plan.schema())
-                            .with_partitions(plan.output_partitioning().partition_count()),
-                    ) as Arc<dyn ExecutionPlan>,
+                |(child_i, plan)| -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+                    if children_to_keep.contains(&child_i) {
+                        return Ok(Arc::clone(plan));
+                    }
+                    let partitions = plan.output_partitioning().partition_count();
+                    if orderings.is_empty() {
+                        let empty = EmptyExec::new(plan.schema()).with_partitions(partitions);
+                        return Ok(Arc::new(empty));
+                    }
+
+                    // Workers recompute the common orderings from all inputs, even skipped ones.
+                    // Use the union's keys and schema: a child can omit constant keys or use
+                    // aliases. EmptyExec cannot declare an ordering, and sorting it would make the
+                    // union look blocking, so the placeholder is an in-memory source with no rows.
+                    // TODO: use EmptyExec once https://github.com/apache/datafusion/issues/28912
+                    // lets it report an ordering.
+                    let no_batches: Vec<Vec<RecordBatch>> = vec![vec![]; partitions];
+                    let source = MemorySourceConfig::try_new(&no_batches, self.schema(), None)?
+                        .try_with_sort_information(orderings.clone())?;
+                    Ok(DataSourceExec::from_data_source(source))
                 },
             )
-            .collect_vec();
-        Self {
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
             children: new_children,
             properties: self.properties.clone(),
             metrics: self.metrics.clone(),
             child_annotations: self.child_annotations.clone(),
             task_idx_map: self.task_idx_map.clone(),
-        }
+        })
     }
 }
 
