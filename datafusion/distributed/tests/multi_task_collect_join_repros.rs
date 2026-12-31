@@ -24,9 +24,7 @@
 mod tests {
     use arrow::array::{AsArray, Int64Array, RecordBatch};
     use arrow::datatypes::{DataType, Field, Int64Type, Schema};
-    use datafusion::common::tree_node::TreeNode;
     use datafusion::error::Result;
-    use datafusion::physical_plan::joins::SortMergeJoinExec;
     use datafusion::physical_plan::{ExecutionPlan, collect};
     use datafusion::prelude::{ParquetReadOptions, SessionContext, col};
     use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
@@ -34,8 +32,7 @@ mod tests {
     use datafusion_distributed::test_utils::property_based::compare_result_set;
     use datafusion_distributed::test_utils::workspace_root;
     use datafusion_distributed::{
-        ChildrenIsolatorUnionExec, DefaultSessionBuilder, DistributedExt, NetworkShuffleExec,
-        assert_snapshot, display_plan_ascii,
+        DefaultSessionBuilder, DistributedExt, assert_snapshot, display_plan_ascii,
     };
     use parquet::arrow::ArrowWriter;
     use std::fs;
@@ -457,20 +454,37 @@ mod tests {
         )
         .await?;
 
-        // A sort after the shuffle would hide a loss of ordering on the producer.
-        assert!(plan.exists(|node| {
-            Ok(node.is::<SortMergeJoinExec>()
-                && node
-                    .children()
-                    .iter()
-                    .all(|input| input.is::<NetworkShuffleExec>()))
-        })?);
-        assert!(plan.exists(|node| {
-            let Some(union) = node.downcast_ref::<ChildrenIsolatorUnionExec>() else {
-                return Ok(false);
-            };
-            Ok((0..NUM_WORKERS).all(|task| union.children_in_task(task).len() == 1))
-        })?);
+        // The join reads both shuffles directly: a sort in between would hide a loss of ordering
+        // on the producer. Every task of the union runs one child and skips the other.
+        assert_snapshot!(display_plan_ascii(plan.as_ref(), false), @"
+        ┌───── DistributedExec
+        │ CoalescePartitionsExec
+        │   [Stage 3] => NetworkCoalesceExec: output_partitions=16, input_tasks=4
+        └──────────────────────────────────────────────────
+          ┌───── Stage 3 ── tasks=4, partitions=4
+          │ SortMergeJoinExec: join_type=Inner, on=[(id@0, id@0)], projection=[id@0]
+          │   [Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=4, sort_exprs=[id@0 ASC]
+          │   [Stage 2] => NetworkShuffleExec: output_partitions=4, input_tasks=4, sort_exprs=[id@0 ASC]
+          └──────────────────────────────────────────────────
+            ┌───── Stage 1 ── tasks=4, partitions=16
+            │ RepartitionExec: partitioning=Hash([id@0], 16), input_partitions=4, preserve_order=true, sort_exprs=id@0 ASC
+            │   DistributedUnionExec: t0:[c0(0/2)] t1:[c0(1/2)] t2:[c1(0/2)] t3:[c1(1/2)]
+            │     DistributedLeafExec:
+            │       t0: DataSourceExec: file_groups={4 groups: [[/target/multi_task_collect_join_repros/probe_side/part-0.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/probe_side/part-1.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/probe_side/part-2.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/probe_side/part-3.parquet:<int>..<int>]]}, projection=[id], output_ordering=[id@0 ASC], file_type=parquet
+            │       t1: DataSourceExec: file_groups={4 groups: [[/target/multi_task_collect_join_repros/probe_side/part-0.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/probe_side/part-1.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/probe_side/part-2.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/probe_side/part-3.parquet:<int>..<int>]]}, projection=[id], output_ordering=[id@0 ASC], file_type=parquet
+            │     DistributedLeafExec:
+            │       t0: DataSourceExec: file_groups={4 groups: [[/target/multi_task_collect_join_repros/build_side/part-0.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-1.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-2.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-3.parquet:<int>..<int>]]}, projection=[id], output_ordering=[id@0 ASC], file_type=parquet
+            │       t1: DataSourceExec: file_groups={4 groups: [[/target/multi_task_collect_join_repros/build_side/part-0.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-1.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-2.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-3.parquet:<int>..<int>]]}, projection=[id], output_ordering=[id@0 ASC], file_type=parquet
+            └──────────────────────────────────────────────────
+            ┌───── Stage 2 ── tasks=4, partitions=16
+            │ RepartitionExec: partitioning=Hash([id@0], 16), input_partitions=4, preserve_order=true, sort_exprs=id@0 ASC
+            │   DistributedLeafExec:
+            │     t0: DataSourceExec: file_groups={4 groups: [[/target/multi_task_collect_join_repros/build_side/part-0.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-1.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-2.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-3.parquet:<int>..<int>]]}, projection=[id], output_ordering=[id@0 ASC], file_type=parquet
+            │     t1: DataSourceExec: file_groups={4 groups: [[/target/multi_task_collect_join_repros/build_side/part-0.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-1.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-2.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-3.parquet:<int>..<int>]]}, projection=[id], output_ordering=[id@0 ASC], file_type=parquet
+            │     t2: DataSourceExec: file_groups={4 groups: [[/target/multi_task_collect_join_repros/build_side/part-0.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-1.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-2.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-3.parquet:<int>..<int>]]}, projection=[id], output_ordering=[id@0 ASC], file_type=parquet
+            │     t3: DataSourceExec: file_groups={4 groups: [[/target/multi_task_collect_join_repros/build_side/part-0.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-1.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-2.parquet:<int>..<int>], [/target/multi_task_collect_join_repros/build_side/part-3.parquet:<int>..<int>]]}, projection=[id], output_ordering=[id@0 ASC], file_type=parquet
+            └──────────────────────────────────────────────────
+        ");
 
         // Each id matches the build row once for each probe copy and once for the second arm.
         let mut counts = [0; (FILES_PER_TABLE * IDS_PER_FILE) as usize];
