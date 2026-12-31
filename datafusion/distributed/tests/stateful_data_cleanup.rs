@@ -56,7 +56,6 @@ mod tests {
     #[test_case((true, false); "metrics_enabled_static_planner")]
     #[test_case((false, true); "metrics_disabled_dynamic_planner")]
     #[test_case((true, true); "metrics_enabled_dynamic_planner")]
-    #[ignore = "Blocked by #771: late ExecuteTask requests resurrect empty task cache entries after EOS"]
     #[tokio::test(flavor = "multi_thread")]
     async fn no_pending_tasks_if_query_aborts(
         (collect_metrics, adaptive): (bool, bool),
@@ -118,10 +117,7 @@ mod tests {
     async fn assert_no_tasks_running_eventually(workers: &[Worker]) {
         let start = Instant::now();
         loop {
-            let mut tasks_running = 0;
-            for worker in workers {
-                tasks_running += worker.tasks_running().await;
-            }
+            let tasks_running: usize = workers.iter().map(Worker::tasks_running).sum();
             let channels_running = coordinator_channels_running(workers);
             if tasks_running == 0 && channels_running == 0 {
                 return;

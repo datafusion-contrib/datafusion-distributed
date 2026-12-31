@@ -316,11 +316,7 @@ mod tests {
     async fn assert_no_tasks_running_eventually(workers: &[Worker]) {
         let start = Instant::now();
         loop {
-            let tasks_running =
-                futures::future::join_all(workers.iter().map(Worker::tasks_running))
-                    .await
-                    .into_iter()
-                    .sum::<usize>();
+            let tasks_running: usize = workers.iter().map(Worker::tasks_running).sum();
             if tasks_running == 0 {
                 return;
             }
