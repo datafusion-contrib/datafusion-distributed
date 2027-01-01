@@ -205,6 +205,10 @@ message ExecuteTaskRequest {
     // The boundary executing the task is a NetworkShuffleExec.
     RepartitionExecHead repartition = 8;
   }
+
+  // If true, nobody will read these partitions. The worker discards what it buffers for them
+  // and returns an empty stream. Ignored if the task is no longer open.
+  bool release_only = 9;
 }
 
 // Head needed by a NetworkCoalesceExec.
