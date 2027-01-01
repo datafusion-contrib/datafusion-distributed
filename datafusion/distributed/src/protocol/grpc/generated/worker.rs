@@ -234,6 +234,10 @@ pub struct ExecuteTaskRequest {
     /// The end of the partition range of the specified task that is going to be executed.
     #[prost(uint64, tag = "3")]
     pub target_partition_end: u64,
+    /// If true, nobody will read these partitions. The worker discards what it buffers for them
+    /// and returns an empty stream. Ignored if the task is no longer open.
+    #[prost(bool, tag = "9")]
+    pub release_only: bool,
     /// The head node the requested task should have. Depending on the network boundary executing
     /// the task, the head node should be prepared differently, for example:
     ///

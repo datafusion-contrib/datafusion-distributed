@@ -35,6 +35,7 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::runtime::Handle;
 use tokio::sync::mpsc::channel;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::{AsciiMetadataValue, MetadataMap};
@@ -157,6 +158,8 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         let mut metadata = MetadataMap::from_headers(headers);
         set_task_key_headers(&mut metadata, &request.task_key);
         let task_key = encode_task_key(request.task_key);
+        // Repartition and broadcast heads buffer output for partitions until they are claimed.
+        let buffers_output = !matches!(request.producer_head, ProducerHead::None);
         let producer_head = encode_producer_head(request.producer_head, ctx)?;
 
         // Every partition is requested over its own gRPC call. HTTP/2 gives each call its own
@@ -170,17 +173,31 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                     target_partition_start: partition as u64,
                     target_partition_end: partition as u64 + 1,
                     producer_head: Some(producer_head.clone()),
+                    release_only: false,
                 };
+                let mut release = ReleaseOnDrop(buffers_output.then(|| {
+                    let mut client = self.clone();
+                    let request = pb::ExecuteTaskRequest {
+                        release_only: true,
+                        ..request.clone()
+                    };
+                    let metadata = metadata.clone();
+                    let request = Request::from_parts(metadata, Extensions::default(), request);
+                    async move {
+                        let _ = client.execute_task(request).await;
+                    }
+                }));
                 let request = Request::from_parts(metadata.clone(), Extensions::default(), request);
                 let mut client = self.clone();
                 let bytes_transferred = bytes_transferred.clone();
                 let msg_count = msg_count.clone();
                 let latency_metrics = Arc::clone(&latency_metrics);
 
-                // The call is only issued when the stream is first polled, so a partition that is
-                // dropped unpolled (e.g. the probe side of a join with an empty build side) never
-                // makes the worker execute it.
+                // The call is only issued when the stream is first polled. If the stream is
+                // dropped unpolled (e.g. the probe side of a join with an empty build side), the
+                // worker is asked to release the partition.
                 let flight_data = async move {
+                    release.disarm();
                     client
                         .execute_task(request)
                         .await
@@ -566,6 +583,30 @@ pub fn create_worker_client(channel: BoxCloneSyncChannel) -> Box<dyn WorkerChann
             .max_decoding_message_size(usize::MAX)
             .max_encoding_message_size(usize::MAX),
     )
+}
+
+/// Runs a best-effort release call in the background if dropped while armed.
+struct ReleaseOnDrop<F: Future<Output = ()> + Send + 'static>(Option<F>);
+
+impl<F> ReleaseOnDrop<F>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    // A method, so that the enclosing async block captures the whole guard.
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: Future<Output = ()> + Send + 'static> Drop for ReleaseOnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.take()
+            && Handle::try_current().is_ok()
+        {
+            #[allow(clippy::disallowed_methods)]
+            tokio::spawn(release);
+        }
+    }
 }
 
 trait ElapsedComputeStreamExt: Stream + Sized {

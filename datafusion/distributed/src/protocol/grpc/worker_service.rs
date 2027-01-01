@@ -146,8 +146,15 @@ impl pb::worker_service_server::WorkerService for Worker {
         request: Request<pb::ExecuteTaskRequest>,
     ) -> Result<Response<Self::ExecuteTaskStream>, Status> {
         let (metadata, _ext, body) = request.into_parts();
+        let release_only = body.release_only;
         let request = decode_execute_task_request(body).await?;
         check_task_key_headers(&metadata, &request.task_key)?;
+        if release_only {
+            self.release_partitions(request)
+                .await
+                .map_err(datafusion_error_to_tonic_status)?;
+            return Ok(Response::new(futures::stream::empty().boxed()));
+        }
         let partition_range = request.target_partition_start..request.target_partition_end;
 
         let (arrow_streams, task_ctx) = self
